@@ -349,6 +349,7 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
       <div class="f"><label for="connectivityTimeout">每次连通性测试超时（毫秒）</label><input type="number" id="connectivityTimeout" min="1000" max="30000"></div>
       <div class="f"><label for="connectivityRounds">每个节点连续检测次数</label><select id="connectivityRounds"><option value="3">3 次，至少通过 2 次</option><option value="5">5 次，至少通过 3 次</option></select><small>全部采样完成后按严格多数判定；同一静态节点在同一前置链路上计数。两次采样至少间隔 0.5 秒。</small></div>
       <div class="f wide"><label>排除以下协议（可多选）</label><div id="excludedProtocols" class="opts"></div><small>勾选的协议不检测、不返回。列表包含常用协议和本轮订阅实际发现的协议；未勾选表示允许。</small></div>
+      <div class="f wide"><label for="skipKeywords">跳过连通性测试的节点关键字</label><input type="text" id="skipKeywords" placeholder="例如 racknerd" autocomplete="off" spellcheck="false"><small>多个用逗号分隔，不区分大小写。名称包含任一关键字的节点不做连通性测试，直接视为连通，只检测纯净度；这类节点不会被选作后置节点的前置。留空表示全部节点都测连通性。</small></div>
     </div>
     <div class="opts">
       <label class="opt"><input type="checkbox" role="switch" id="purity"><span class="opt-body"><span class="opt-title">启用纯净度检测</span>
@@ -530,6 +531,7 @@ function fillForm(c){
   $('fetchFallback').checked = c.fetch_direct_fallback !== false;
   $('fetchProxy').value = c.fetch_proxy_url||'';
   $('minNodes').value = c.min_nodes_per_subscription ?? 5;
+  $('skipKeywords').value = (c.connectivity_skip_keywords||[]).join(', ');
   $('frontJson').value = '';
   $('clearFront').checked = false;
   $('webhook').value = '';
@@ -640,6 +642,7 @@ function renderRun(lr){
     : 'ini 中未找到名字含 LinuxDo 的 url-test 分组'));
   if(has('connectivity_passed')) rows.push(kv('本轮连通性', '通过 '+lr.connectivity_passed+' / '+lr.connectivity_total+' 个 · 排除 '+lr.connectivity_excluded+' 个'));
   if(!has('connectivity_passed') && lr.kind !== 'reapply') rows.push(kv('连通性记录', '旧版本结果未单独验证连通性，请完成新版检测后更新订阅', 'err'));
+  if(lr.connectivity_skipped_count) rows.push(kv('跳过连通性', lr.connectivity_skipped_count+' 个（名称含关键字，只测纯净度）'));
   if(has('purity_unscored_connected')) rows.push(kv('连通但未取得评分', lr.purity_unscored_connected+' 个（不影响连通性判定）'));
   if(lr.source_routes) rows.push(kv('订阅下载链路', lr.source_routes.map(s => (s.id||'订阅')+'：'+({'proxy':'代理','direct':'直连','direct-fallback':'代理失败后直连','failed':'失败','local':'本机解析节点链接'}[s.route]||s.route)).join('；')));
   if(has('front_candidates_count')) rows.push(kv('自动前置候选', lr.front_candidates_count+' 个'));
@@ -853,7 +856,13 @@ async function saveSettings(runNow = true){
     say($('setMsg'), '订阅地址最少节点数必须是 0–5000 之间的整数。', 'bad');
     $('minNodes').focus(); return;
   }
+  const skipKeywords = $('skipKeywords').value.split(/[,，]/).map(k => k.trim()).filter(Boolean);
+  if(skipKeywords.length > 50 || skipKeywords.some(k => k.length > 64)){
+    say($('setMsg'), '跳过连通性的关键字最多 50 个，每个不超过 64 个字符。', 'bad');
+    $('skipKeywords').focus(); return;
+  }
   const body = {run_now: runNow, interval_seconds: parseInt($('interval').value,10),
+    connectivity_skip_keywords: skipKeywords,
     connectivity_url: $('connectivityUrl').value.trim(),
     connectivity_timeout_ms: parseInt($('connectivityTimeout').value,10),
     connectivity_rounds: parseInt($('connectivityRounds').value,10),

@@ -9,7 +9,8 @@ Pipeline order (hard requirement):
 2. merge + dedup
 3. pre-filter by the ini's exclude_remarks (nodes the converter
    would drop anyway are never tested)
-4. mandatory per-node connectivity, then optional purity (history on score failure)
+4. mandatory per-node connectivity, then optional purity (history on score failure);
+   nodes matching ``connectivity_skip_keywords`` skip connectivity and are only scored
 5. omit every node without a current-round connectivity pass
 6. optional filter: current or last successful scores <= configured threshold;
    normalize display names (flag + Chinese country name; static
@@ -501,6 +502,10 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
                 "attempts": purity[dedup_key(p)].get("connectivity_attempts", 0),
                 "samples_ms": purity[dedup_key(p)].get("connectivity_samples_ms", [])}
                 for p in to_test]
+            report["connectivity_skip_keywords"] = cfg.connectivity_skip_keywords
+            report["connectivity_skipped"] = [p["name"] for p in to_test
+                                              if purity[dedup_key(p)].get("connectivity_skipped")]
+            report["connectivity_skipped_count"] = len(report["connectivity_skipped"])
 
             step = "purity-filter"
             kept, filter_stats = filter_by_purity(cfg, kept, purity)

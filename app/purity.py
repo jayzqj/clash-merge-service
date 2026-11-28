@@ -365,8 +365,12 @@ class MihomoChecker:
         return {p["name"]: data[p["name"]] for p in proxies
                 if p["name"] in http_ok and type(data.get(p["name"])) is int and data[p["name"]] > 0}
 
-    def check_one(self, proxy, attempts=2, timeout=10):
-        """Only the score lookup. A failure here never changes connected=True."""
+    def check_one(self, proxy, attempts=2, timeout=10, count_failure=True):
+        """Only the score lookup. A failure here never changes connected=True.
+
+        ``count_failure=False`` for nodes that skipped connectivity: their
+        failure may just mean the node is down, not that scoring is broken,
+        so it must not pause scoring for the rest of the shard."""
         empty = {"measured": False, "score": None, "attempts": 0}
         if not self.cfg.data.get("purity_enabled", True):
             return {**empty, "score_error": "纯净度检测已关闭"}
@@ -390,7 +394,8 @@ class MihomoChecker:
                         "ippure_url": ippure_url(data.get("ip")), "attempts": attempt + 1}
             except Exception as exc:
                 last = type(exc).__name__
-        self.score_failures += 1
+        if count_failure:
+            self.score_failures += 1
         return {**empty, "attempts": attempts, "score_error": last}
 
     def _check_shard(self, shard, worker_id, front=None):
@@ -401,23 +406,31 @@ class MihomoChecker:
             raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
         results = {}
         try:
-            passed = checker.connection_batch(shard)
-            log.info("worker %d: connectivity passed %d/%d; front=%s", worker_id,
-                     len(passed), len(shard), front.get("name") if front else "direct")
+            # Keyword-matched nodes skip connectivity sampling (never passed to
+            # connection_batch) and count as connected; they only get scored.
+            skipped = {p["name"] for p in shard if self.cfg.skips_connectivity(p)}
+            tested = [p for p in shard if p["name"] not in skipped]
+            passed = checker.connection_batch(tested) if tested else {}
+            log.info("worker %d: connectivity passed %d/%d, skipped %d; front=%s", worker_id,
+                     len(passed), len(tested), len(skipped),
+                     front.get("name") if front else "direct")
             for p in shard:
                 if STOPPING.is_set():
                     raise RuntimeError("application is shutting down")
                 if checker.proc.poll() is not None:
                     raise RuntimeError("检测内核在本轮中途退出")
-                connected = p["name"] in passed
+                skip = p["name"] in skipped
+                connected = skip or p["name"] in passed
                 rec = {"connected": connected, "delay_ms": passed.get(p["name"]),
                        "measured": False, "score": None, "attempts": 0}
-                if isinstance(checker.connection_samples, dict):
+                if skip:
+                    rec["connectivity_skipped"] = True
+                elif isinstance(checker.connection_samples, dict):
                     rec.update(checker.connection_samples.get(p["name"], {}))
                 if front is not None:
                     rec["front_key"] = dedup_key(front)
                 if connected:
-                    rec.update(checker.check_one(p))
+                    rec.update(checker.check_one(p, count_failure=not skip))
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
@@ -445,13 +458,17 @@ class MihomoChecker:
 
     def check_all(self, proxies):
         units = int(self.cfg.data.get("connectivity_rounds", 3)) + 1
-        self.progress(total=len(proxies) * units, phase="检测普通节点")
+        # Skipped nodes only cost the scoring unit.
+        self.progress(total=sum(1 if self.cfg.skips_connectivity(p) else units for p in proxies),
+                      phase="检测普通节点")
         direct = [p for p in proxies if not is_backend(p) or is_udp(p)]
         backends = [p for p in proxies if is_backend(p) and not is_udp(p)]
         results = self._run_stage(direct)
         # Prefer fronts eligible for publication. Scores cannot prevent the
         # backend connectivity test; dependency filtering happens later.
-        candidates = [p for p in direct if not is_backend(p) and results[dedup_key(p)].get("connected")]
+        # A node that skipped connectivity was never verified: never a front.
+        candidates = [p for p in direct if not is_backend(p) and results[dedup_key(p)].get("connected")
+                      and not results[dedup_key(p)].get("connectivity_skipped")]
         scored = apply_history(self.cfg, direct, results)
         eligible, _ = filter_by_purity(self.cfg, candidates, scored)
         eligible_keys = {dedup_key(p) for p in eligible}
@@ -466,7 +483,8 @@ class MihomoChecker:
         for index, front in enumerate(candidates):
             if not pending:
                 break
-            self.progress(add_total=len(pending) * units if index else 0, phase="检测静态节点链路")
+            self.progress(add_total=sum(1 if self.cfg.skips_connectivity(p) else units for p in pending)
+                          if index else 0, phase="检测静态节点链路")
             checked = self._run_stage(pending, front)
             results.update(checked)
             pending = [p for p in pending if not checked[dedup_key(p)].get("connected")]

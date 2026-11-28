@@ -28,6 +28,8 @@ from app.runtime import (default_output_path, defaults_for_platform, desktop_mod
 # sensible interval.
 MAX_PURITY_WORKERS = 8
 MAX_INTERVAL_SECONDS = 86400
+MAX_SKIP_KEYWORDS = 50
+MAX_SKIP_KEYWORD_LENGTH = 64
 
 # Published file name rules: plain name, .yaml, never the pipeline's temp file.
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.yaml")
@@ -72,6 +74,9 @@ DEFAULTS: dict = {
     "connectivity_timeout_ms": 10000,
     "connectivity_rounds": 3,
     "excluded_protocols": [],
+    # Nodes whose name contains one of these (case-insensitive) skip the
+    # connectivity test and only get a purity score; they count as connected.
+    "connectivity_skip_keywords": ["racknerd"],
     # Score ceiling for the ini's linux.do url-test group (docs/adr/0006).
     "linuxdo_purity_threshold": 15,
 }
@@ -191,6 +196,18 @@ class Config:
                 or not math.isfinite(value)):
             return 15
         return value
+
+    @property
+    def connectivity_skip_keywords(self) -> list[str]:
+        """Lower-cased, non-empty keywords; malformed values mean none."""
+        value = self.data.get("connectivity_skip_keywords", [])
+        if not isinstance(value, list):
+            return []
+        return [k.strip().lower() for k in value if isinstance(k, str) and k.strip()]
+
+    def skips_connectivity(self, proxy: dict) -> bool:
+        name = str(proxy.get("name", "")).lower()
+        return any(k in name for k in self.connectivity_skip_keywords)
 
     @property
     def check_front(self) -> dict | None:
@@ -316,6 +333,12 @@ class Config:
         protocols = self.data.get("excluded_protocols", [])
         if not isinstance(protocols, list) or any(not isinstance(p, str) or not re.fullmatch(r"[a-z0-9-]{1,32}", p) for p in protocols):
             errors.append("排除协议须为协议名称列表")
+        skip = self.data.get("connectivity_skip_keywords", [])
+        if (not isinstance(skip, list) or len(skip) > MAX_SKIP_KEYWORDS
+                or any(not isinstance(k, str) or not k.strip()
+                       or len(k) > MAX_SKIP_KEYWORD_LENGTH for k in skip)):
+            errors.append(f"跳过连通性的关键字须为非空字符串列表（最多 {MAX_SKIP_KEYWORDS} 个，"
+                          f"每个不超过 {MAX_SKIP_KEYWORD_LENGTH} 个字符）")
         if type(timeout) is not int or not 1000 <= timeout <= 30000:
             errors.append("连通性超时必须为 1000–30000 毫秒")
         if proxy and not re.fullmatch(r"https?://\S+", proxy):

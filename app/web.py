@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from app.config import Config
+from app.config import Config, MAX_SKIP_KEYWORDS
 from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
 from app import runtime
 from app.node_links import validate_source, PROTOCOLS
@@ -466,6 +466,7 @@ class SettingsIn(BaseModel):
     connectivity_timeout_ms: int | None = None
     connectivity_rounds: int | None = Field(default=None, strict=True)
     excluded_protocols: list[str] | None = Field(default=None, max_length=_MAX_PROTOCOLS)
+    connectivity_skip_keywords: list[str] | None = Field(default=None, max_length=MAX_SKIP_KEYWORDS)
     check_front: dict | None = None
 
 
@@ -539,6 +540,14 @@ async def api_put_config(body: SettingsIn, request: Request,
     for key in ("fetch_direct_fallback", "min_nodes_per_subscription", "linuxdo_purity_threshold", "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds", "excluded_protocols"):
         if getattr(body, key) is not None:
             data[key] = getattr(body, key)
+    if body.connectivity_skip_keywords is not None:
+        # Trim, drop blanks and case-insensitive duplicates; validate() checks the rest.
+        keywords = []
+        for k in body.connectivity_skip_keywords:
+            k = k.strip()
+            if k and k.lower() not in {x.lower() for x in keywords}:
+                keywords.append(k)
+        data["connectivity_skip_keywords"] = keywords
     if "check_front" in body.model_fields_set:
         data["check_front"] = body.check_front
     trial = Config(data=data, path=cfg.path)

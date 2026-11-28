@@ -102,6 +102,77 @@ class ConnectivityTests(unittest.TestCase):
         self.assertTrue(records[dedup_key(back)]['connected'])
 
 
+class SkipConnectivityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.cfg = Config(data=copy.deepcopy(DEFAULTS), path=Path(self.temp.name)/'config.json')
+        (Path(self.temp.name)/'output').mkdir()
+        self.cfg.data.update(output_path=str(Path(self.temp.name)/'output'/'out.yaml'), notify_enabled=False)
+
+    def test_default_matches_racknerd_case_insensitively(self):
+        self.assertTrue(self.cfg.skips_connectivity(node('美国 RackNerd 01')))
+        self.assertFalse(self.cfg.skips_connectivity(node('美国 01')))
+        self.cfg.data['connectivity_skip_keywords'] = []
+        self.assertFalse(self.cfg.skips_connectivity(node('美国 RackNerd 01')))
+
+    def test_skipped_node_is_not_sampled_but_connected_and_scored(self):
+        normal, rn = node('normal', 1), node('US racknerd', 2)
+        fake = Mock()
+        fake.proc.poll.return_value = None
+        fake.connection_batch.return_value = {}
+        fake.check_one.return_value = {'measured': True, 'score': 3, 'attempts': 1}
+        with patch('app.purity.MihomoChecker', return_value=fake):
+            records = MihomoChecker(self.cfg)._check_shard([normal, rn], 0)
+        fake.connection_batch.assert_called_once_with([normal])
+        self.assertFalse(records[dedup_key(normal)]['connected'])
+        rec = records[dedup_key(rn)]
+        self.assertTrue(rec['connected'])
+        self.assertTrue(rec['connectivity_skipped'])
+        self.assertEqual(rec['score'], 3)
+        fake.check_one.assert_called_once_with(rn, count_failure=False)
+
+    def test_shard_of_only_skipped_nodes_never_runs_connectivity(self):
+        rn = node('racknerd', 2)
+        fake = Mock()
+        fake.proc.poll.return_value = None
+        fake.check_one.return_value = {'measured': False, 'score': None, 'attempts': 2}
+        with patch('app.purity.MihomoChecker', return_value=fake):
+            rec = MihomoChecker(self.cfg)._check_shard([rn], 0)[dedup_key(rn)]
+        fake.connection_batch.assert_not_called()
+        self.assertTrue(rec['connected'])
+
+    def test_skipped_score_failure_does_not_pause_shard_scoring(self):
+        checker = MihomoChecker(self.cfg)
+        with patch.object(checker, '_select'), patch.object(checker, '_info_once', side_effect=httpx.ConnectError('x')):
+            for _ in range(3):
+                checker.check_one(node('racknerd'), count_failure=False)
+        self.assertEqual(checker.score_failures, 0)
+
+    def test_skipped_node_is_never_a_front(self):
+        rn, a, back = node('racknerd', 1), node('front', 2), node('静态 backend', 3)
+        calls = []
+        def stage(nodes, front=None):
+            calls.append(front)
+            if front is None:
+                return {dedup_key(rn): {'connected': True, 'connectivity_skipped': True, 'delay_ms': None, 'measured': False},
+                        dedup_key(a): {'connected': True, 'delay_ms': 50, 'measured': False}}
+            return {dedup_key(p): {'connected': True, 'measured': False, 'front_key': dedup_key(front)} for p in nodes}
+        checker = MihomoChecker(self.cfg)
+        with patch.object(checker, '_run_stage', side_effect=stage):
+            records = checker.check_all([rn, a, back])
+        self.assertEqual(calls, [None, a])
+        self.assertEqual(checker.summary['front_candidates'], ['front'])
+        self.assertTrue(records[dedup_key(rn)]['connected'])
+
+    def test_validation(self):
+        for bad in ('racknerd', [''], ['  '], [1], ['x' * 65], ['k'] * 51):
+            self.cfg.data['connectivity_skip_keywords'] = bad
+            self.assertTrue(any('跳过连通性' in e for e in self.cfg.validate()), bad)
+        self.cfg.data['connectivity_skip_keywords'] = ['racknerd', 'BWG']
+        self.assertFalse(any('跳过连通性' in e for e in self.cfg.validate()))
+
+
 FIVE_NODES = 'proxies:\n' + ''.join(
     f' - {{name: fixture{i}, type: http, server: 127.0.0.1, port: {80 + i}}}\n' for i in range(5))
 
