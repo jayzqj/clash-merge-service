@@ -3,6 +3,7 @@ import base64
 import json
 import re
 import copy
+import textwrap
 import yaml
 from urllib.parse import unquote, urlsplit, parse_qs
 
@@ -11,6 +12,9 @@ PROTOCOLS = {"ss", "ssr", "socks5", "http", "vmess", "vless", "snell", "trojan",
 ALIASES = {"hy2": "hysteria2", "hy": "hysteria", "wg": "wireguard", "socks": "socks5", "socks5h": "socks5",
            "http-proxy": "http", "https-proxy": "https"}
 SCHEMES = PROTOCOLS | set(ALIASES) | {"https"}
+MAX_SOURCE_LENGTH = 1024 * 1024
+MAX_SOURCE_NODES = 5000
+MAX_SUBSCRIPTION_URL_LENGTH = 2048
 
 
 class LinkImportError(ValueError):
@@ -54,24 +58,55 @@ def is_node_source(value):
 
 def parse_clash_nodes(value):
     """Lossless import for every core protocol, including future protocol fields."""
-    data = yaml.safe_load(value)
+    data = _load_document(value)
     nodes = data.get("proxies", [data]) if isinstance(data, dict) else data
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("请输入节点分享链接或 Clash YAML/JSON 节点配置")
     result = []
     for index, raw in enumerate(nodes, 1):
-        if not isinstance(raw, dict) or not isinstance(raw.get("type"), str):
-            raise ValueError(f"第 {index} 个节点缺少协议 type")
-        node = copy.deepcopy(raw)
-        node.setdefault("name", f"{node['type']}-{index}")
-        special = node['type'] in ('direct', 'dns', 'reject')
-        peers = node['type'] == 'wireguard' and node.get('peers')
-        if not special and not peers and not node.get('server'):
-            raise ValueError(f"第 {index} 个节点缺少 server")
-        if not special and not peers and not (node.get('port') or node.get('port-range')):
-            raise ValueError(f"第 {index} 个节点缺少 port / port-range")
-        result.append(node)
+        result.append(_clash_node(raw, index))
     return result
+
+
+def _load_document(value):
+    # JSON surrogate pairs (e.g. country flags) must be decoded as Unicode;
+    # treating JSON as YAML leaves those pairs as invalid UTF-8 surrogates.
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return yaml.safe_load(value)
+
+
+def _clash_node(raw, index):
+    if not isinstance(raw, dict) or not isinstance(raw.get("type"), str) or not raw["type"].strip():
+        raise ValueError(f"第 {index} 个节点缺少协议 type")
+    node = copy.deepcopy(raw)
+    if not node.get("name"):
+        node["name"] = f"{node['type']}-{index}"
+    if not isinstance(node["name"], str):
+        raise ValueError(f"第 {index} 个节点名称必须是文本")
+    special = node['type'] in ('direct', 'dns', 'reject')
+    peers = node['type'] == 'wireguard' and node.get('peers')
+    if not special and not peers:
+        if not isinstance(node.get('server'), str) or not node['server'].strip():
+            raise ValueError(f"第 {index} 个节点缺少 server")
+        port = node.get('port')
+        if port is not None:
+            if isinstance(port, str) and port.isascii() and port.isdigit():
+                port = node['port'] = int(port)
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError(f"第 {index} 个节点端口必须是 1–65535 的整数")
+        elif not isinstance(node.get('port-range'), str) or not re.fullmatch(r'\d+-\d+', node['port-range']):
+            raise ValueError(f"第 {index} 个节点缺少 port / port-range")
+        else:
+            start, end = map(int, node['port-range'].split('-'))
+            if not 1 <= start <= end <= 65535:
+                raise ValueError(f"第 {index} 个节点端口范围无效")
+    try:
+        json.dumps(node, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise ValueError(f"第 {index} 个节点包含无法保存的字段") from None
+    return node
 
 
 def _transport(node, network, host="", path="", service=""):
@@ -259,9 +294,111 @@ def parse_node_source(value):
     return result
 
 
+def _normalize_node_text(value):
+    # Decode only copied indentation/Markdown syntax. Never HTML-unescape
+    # arbitrary values: passwords and URLs may intentionally contain entities.
+    lines = []
+    for line in value.lstrip('\ufeff').splitlines():
+        line = re.sub(r'^(?:[ \t]|&#(?:x20|32|xa0|160);|&nbsp;)+',
+                      lambda m: re.sub(r'&#(?:x20|32|xa0|160);|&nbsp;', ' ', m[0], flags=re.I),
+                      line, flags=re.I)
+        line = re.sub(r'^(\s*)\\-(?=\s)', r'\1-', line)
+        # Markdown hard breaks after structural tokens or a complete share URI.
+        if re.search(r'[:}\]]\\\s*$', line) or re.match(r'\s*[\w+.-]+\\?://.*\\\s*$', line):
+            line = re.sub(r'\\\s*$', '', line)
+        lines.append(line)
+    return textwrap.dedent('\n'.join(lines)).strip()
+
+
+def extract_node_source(value, *, _depth=0):
+    """Return (valid nodes, skipped entries), without echoing credentials.
+
+    Native YAML/JSON is tried before repairing copied Markdown. Extraction is
+    bounded, and only node-shaped lines are recovered from surrounding prose.
+    """
+    if _depth > 3:
+        raise ValueError('节点内容嵌套过深')
+    text = value.lstrip('\ufeff').strip()
+    candidates = [text, _normalize_node_text(value)]
+    for candidate in dict.fromkeys(candidates):
+        try:
+            data = _load_document(candidate)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            continue
+        entries = data.get('proxies', [data]) if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            continue
+        nodes, skipped = [], 0
+        for index, entry in enumerate(entries, 1):
+            try:
+                nodes.append(parse_link(entry) if isinstance(entry, str) else _clash_node(entry, index))
+            except Exception:
+                skipped += 1
+        if nodes:
+            return nodes, skipped
+
+    text = candidates[-1]
+    # Fences may be surrounded by explanatory text, and there may be several.
+    blocks = re.findall(r'^\s*(`{3,}|~{3,})[^\n]*\n(.*?)^\s*\1\s*$', text, re.M | re.S)
+    if blocks:
+        nodes, skipped = [], 0
+        for _, block in blocks:
+            try:
+                found, ignored = extract_node_source(block, _depth=_depth + 1)
+                nodes.extend(found)
+                skipped += ignored
+            except ValueError:
+                skipped += 1
+        if nodes:
+            return nodes, skipped
+
+    nodes, skipped = [], 0
+    for line in text.splitlines():
+        line = re.sub(r'^\s*(?:[-*+]\s+|\d+[.)]\s+)?', '', line).strip()
+        if line.startswith('{'):
+            try:
+                nodes.append(_clash_node(_load_document(line), len(nodes) + skipped + 1))
+            except (ValueError, yaml.YAMLError, RecursionError):
+                skipped += 1
+        elif re.match(r'^[\w+.-]+\\?://', line):
+            for link in line.split('|'):
+                try:
+                    nodes.append(parse_link(link))
+                except Exception:
+                    skipped += 1
+    if nodes:
+        return nodes, skipped
+
+    compact = re.sub(r'\s+', '', text)
+    if compact and re.fullmatch(r'[A-Za-z0-9+/_-]+={0,2}', compact):
+        try:
+            return extract_node_source(decode64(compact), _depth=_depth + 1)
+        except (ValueError, UnicodeError):
+            pass
+    # Retain the existing useful, sanitized single-link diagnostics.
+    parse_node_source(text)
+    raise ValueError('未提取到有效节点，请输入分享链接或 Clash YAML/JSON 节点配置')
+
+
+def import_source(value):
+    """Normalize one stored source and return import counts for the UI."""
+    if len(value) > MAX_SOURCE_LENGTH:
+        raise ValueError(f'节点配置最多 {MAX_SOURCE_LENGTH} 个字符')
+    normalized = normalize_links(value)
+    if not is_node_source(normalized):
+        if len(normalized) > MAX_SUBSCRIPTION_URL_LENGTH:
+            raise ValueError(f'订阅地址最多 {MAX_SUBSCRIPTION_URL_LENGTH} 个字符')
+        return normalized, {}
+    nodes, skipped = extract_node_source(value)
+    if len(nodes) > MAX_SOURCE_NODES:
+        raise ValueError(f'节点数超过单个订阅源上限 {MAX_SOURCE_NODES}')
+    # Store only extracted nodes; full configs can contain unrelated rules,
+    # proxies can contain arbitrary future fields that must survive unchanged.
+    normalized = json.dumps({'proxies': nodes}, ensure_ascii=False)
+    if len(normalized) > MAX_SOURCE_LENGTH:
+        raise ValueError(f'提取后的节点配置最多 {MAX_SOURCE_LENGTH} 个字符')
+    return normalized, {'imported_nodes': len(nodes), 'skipped_entries': skipped}
+
+
 def validate_source(value):
-    value = normalize_links(value)
-    if not is_node_source(value):
-        return value
-    parse_node_source(value)
-    return value
+    return import_source(value)[0]

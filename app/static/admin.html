@@ -313,10 +313,10 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
       <input type="text" id="newName" maxlength="100" placeholder="例如：主用机场、备用订阅" autocomplete="off">
     </div>
     <div class="f">
-      <label for="newUrl">新增订阅地址或单节点链接（必填）</label>
-      <div class="add-row"><textarea id="newUrl" rows="3" placeholder="https://… 或 vless://…|vmess://…" autocomplete="off" spellcheck="false"></textarea>
+      <label for="newUrl">新增订阅地址或节点配置（必填）</label>
+      <div class="add-row"><textarea id="newUrl" rows="6" maxlength="1048576" placeholder="粘贴 https://… 订阅地址、分享链接，或 proxies: YAML / JSON 节点配置" autocomplete="off" spellcheck="false"></textarea>
       <button type="button" class="btn" id="btnAddSub">新增并立即执行</button></div>
-      <small>支持常见协议分享链接，多个用 | 或换行分隔；也可粘贴 Clash YAML/JSON 单节点、节点数组或 proxies 配置，覆盖当前内核支持的全部协议并保留完整参数。全部在本机解析并执行相同检测。</small>
+      <small>支持分享链接（用 | 或换行分隔）、Clash YAML/JSON 单节点、节点数组、完整 proxies 配置，以及 Base64 和 Markdown 代码块。自动提取有效节点并提示跳过数量，保留完整连接参数。节点配置最多 1,048,576 字符、5000 个有效节点；订阅地址最多 2048 字符。全部在本机解析并执行相同检测。</small>
     </div>
     <div id="subMsg" class="msg" aria-live="polite"></div>
   </div>
@@ -789,9 +789,10 @@ function startedMsg(r, what){
 async function addSub(){
   const url = $('newUrl').value.trim();
   const name = $('newName').value.trim();
-  if(!url){ say($('subMsg'), '请填写订阅 URL。', 'bad'); $('newUrl').focus(); return; }
+  if(!url){ say($('subMsg'), '请填写订阅地址、分享链接或节点配置。', 'bad'); $('newUrl').focus(); return; }
   try{ const r = await api('/api/subscriptions', jsonOpts('POST', {url, name}));
-    say($('subMsg'), startedMsg(r, '已新增'), 'ok'); $('newUrl').value=''; $('newName').value=''; await tick();
+    const imported = r.imported_nodes == null ? '已新增订阅地址' : '已导入 '+r.imported_nodes+' 个节点'+(r.skipped_entries ? '，跳过 '+r.skipped_entries+' 项无效内容' : '');
+    say($('subMsg'), startedMsg(r, imported), 'ok'); $('newUrl').value=''; $('newName').value=''; await tick();
   }catch(e){ say($('subMsg'), '失败：'+e.message, 'bad'); }
 }
 function editSubName(sub){

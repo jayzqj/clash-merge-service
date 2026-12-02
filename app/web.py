@@ -30,12 +30,12 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
 from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
 from app import runtime
-from app.node_links import validate_source, PROTOCOLS
+from app.node_links import import_source, is_node_source, normalize_links, MAX_SOURCE_LENGTH, PROTOCOLS
 
 log = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
@@ -470,15 +470,26 @@ class SettingsIn(BaseModel):
     check_front: dict | None = None
 
 
-class SubscriptionIn(BaseModel):
-    url: str = Field(min_length=8, max_length=_MAX_URL)
-    name: str = Field(default="", max_length=100)
-
-
 class SubscriptionPatch(BaseModel):
     enabled: bool | None = None
-    url: str | None = Field(default=None, max_length=_MAX_URL)
+    url: str | None = Field(default=None, min_length=1, max_length=MAX_SOURCE_LENGTH)
     name: str | None = Field(default=None, max_length=100)
+
+    @field_validator('url')
+    @classmethod
+    def check_source_length(cls, value):
+        if value is not None:
+            normalized = normalize_links(value)
+            if not normalized:
+                raise ValueError('请输入订阅地址或节点配置')
+            if not is_node_source(normalized) and len(normalized) > _MAX_URL:
+                raise ValueError(f'订阅地址最多 {_MAX_URL} 个字符')
+        return value
+
+
+class SubscriptionIn(SubscriptionPatch):
+    url: str = Field(min_length=1, max_length=MAX_SOURCE_LENGTH)
+    name: str = Field(default="", max_length=100)
 
 
 def _changed_response(**extra) -> dict:
@@ -574,7 +585,7 @@ async def api_add_subscription(body: SubscriptionIn,
         raise HTTPException(status_code=400,
                             detail=f"订阅源数量已达上限 {MAX_SUBSCRIPTIONS}")
     try:
-        url = validate_source(body.url)
+        url, imported = import_source(body.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if any(s.get("url") == url for s in cfg.subscriptions):
@@ -584,7 +595,7 @@ async def api_add_subscription(body: SubscriptionIn,
          "name": body.name.strip(), "enabled": True})
     cfg.save()
     reschedule(_state(), cfg)
-    return _changed_response()
+    return {**_changed_response(), **imported}
 
 
 @app.delete("/api/subscriptions/{sub_id}")
@@ -608,9 +619,10 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
     target = next((s for s in cfg.subscriptions if s.get("id") == sub_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="subscription not found")
+    imported = {}
     if body.url:
         try:
-            url = validate_source(body.url)
+            url, imported = import_source(body.url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if any(s.get("url") == url and s is not target
@@ -627,7 +639,7 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
         return {"ok": True, "run_started": False,
                 "next_run": _state().next_run}
     reschedule(_state(), cfg)
-    return _changed_response()
+    return {**_changed_response(), **imported}
 
 
 @app.post("/api/run")

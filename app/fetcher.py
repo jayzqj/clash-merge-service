@@ -16,8 +16,6 @@ never in the WeChat notification.
 """
 from __future__ import annotations
 
-import base64
-import binascii
 import asyncio
 import ipaddress
 import re
@@ -25,7 +23,7 @@ import socket
 
 import httpx
 import yaml
-from app.node_links import is_node_source, parse_node_source, decode64, parse_clash_nodes, normalize_links
+from app.node_links import is_node_source, extract_node_source
 
 # httpx must NOT read proxy settings from the environment implicitly:
 # this dev VM's NO_PROXY contains bracketed IPv6 entries that httpx
@@ -266,35 +264,24 @@ def _parse_proxies(text: str) -> list[dict]:
 
 
 def parse_subscription_body(content: bytes) -> list[dict]:
-    """Parse raw subscription bytes; handles plain YAML and base64 YAML."""
-    text = normalize_links(content.decode("utf-8", errors="replace"))
+    """Use the same format extraction for downloaded and pasted nodes."""
+    text = content.decode("utf-8-sig", errors="replace")
     if not text:
         raise FetchError("fetch", "empty response body")
     for marker in PLAIN_TEXT_ERROR_MARKERS:
         if marker in text[:500]:
             raise FetchError("fetch", f"provider error text in body ({marker!r})")
-    for candidate in (text,):
-        if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', candidate):
-            try:
-                return parse_node_source(candidate)
-            except ValueError as exc:
-                raise FetchError("fetch", str(exc)) from None
     try:
-        return parse_clash_nodes(text)
-    except (ValueError, yaml.YAMLError):
-        pass
-    try:
-        decoded = decode64(text)
-        return parse_node_source(decoded)
-    except (ValueError, binascii.Error, UnicodeDecodeError, yaml.YAMLError, FetchError):
-        raise FetchError("fetch", "响应不是有效的 Clash YAML 或节点分享链接") from None
+        return extract_node_source(text)[0]
+    except ValueError as exc:
+        raise FetchError("fetch", str(exc)) from None
 
 
 async def fetch_subscription(url: str, client: httpx.AsyncClient,
                             timeout: float = 60.0) -> list[dict]:
     if is_node_source(url):
         try:
-            nodes = _check_node_count(parse_node_source(url))
+            nodes = _check_node_count(extract_node_source(url)[0])
         except ValueError as exc:
             raise FetchError("fetch", str(exc)) from None
         if hasattr(client, "merge_routes"):
