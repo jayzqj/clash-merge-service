@@ -102,7 +102,6 @@ class CloudflareRiskClient:
             CF_SUMMARY_URL,
             proxy=proxy_url,
             timeout=self.timeout,
-            trust_env=False,
             impersonate="chrome",
             headers={"Referer": "https://cf.999831.xyz/page/test-page"},
         )

@@ -38,7 +38,7 @@ class IppureTests(unittest.TestCase):
         make_request.assert_called_once_with(
             "https://cf.999831.xyz/api/cf-summary",
             proxy="http://127.0.0.1:7890", timeout=10,
-            trust_env=False, impersonate="chrome",
+            impersonate="chrome",
             headers={"Referer": "https://cf.999831.xyz/page/test-page"})
         api.post_binary.assert_called_once_with(CF_GATEWAY_URL, b"encrypted summary")
 
