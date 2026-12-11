@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 from app.dialer import is_backend, is_udp
+from app.ippure import CloudflareIPMismatch, CloudflareRiskClient
 from app.purity_history import apply_history, filter_by_purity
 from app.names import CC_TO_CN
 
@@ -191,6 +192,8 @@ class MihomoChecker:
         self.controller_secret = secrets.token_urlsafe(24)
         self.front_internal_name = "__merge_front_" + secrets.token_hex(8)
         self.score_failures = 0
+        self.cf_failures = 0
+        self.cf_client = None
         self.summary = {}
         self.connection_samples = {}
         self.progress = lambda **values: None
@@ -398,6 +401,31 @@ class MihomoChecker:
             self.score_failures += 1
         return {**empty, "attempts": attempts, "score_error": last}
 
+    def check_cloudflare(self, proxy, exit_ip=None):
+        """Measure the CF risk score without changing purity or connectivity."""
+        empty = {"cf_measured": False, "cf_score": None}
+        if not self.cfg.data.get("cloudflare_enabled", True):
+            return {**empty, "cf_error": "Cloudflare 检测已关闭"}
+        if self.cf_failures >= 3:
+            return {**empty, "cf_error": "该检测链路连续三次 CF 检测失败，本分片暂停检测"}
+        if self.cf_client is None:
+            self.cf_client = CloudflareRiskClient()
+        try:
+            self._select(str(proxy["name"]))
+            result = self.cf_client.check(
+                f"http://127.0.0.1:{self.mixed_port}", expected_ip=exit_ip)
+            self.cf_failures = 0
+            return result
+        except CloudflareIPMismatch:
+            self.cf_failures += 1
+            return {**empty, "cf_error": "Cloudflare 检测出口 IP 不匹配",
+                    "cf_ip_mismatch": True}
+        except Exception as exc:
+            self.cf_failures += 1
+            log.warning("worker %d: Cloudflare risk check failed for %s: %s",
+                        self.worker_id, proxy.get("name", ""), type(exc).__name__)
+            return {**empty, "cf_error": type(exc).__name__}
+
     def _check_shard(self, shard, worker_id, front=None):
         checker = MihomoChecker(self.cfg, worker_id=worker_id)
         checker.check_front = front
@@ -431,15 +459,20 @@ class MihomoChecker:
                     rec["front_key"] = dedup_key(front)
                 if connected:
                     rec.update(checker.check_one(p, count_failure=not skip))
+                    rec.update(checker.check_cloudflare(p, rec.get("exit_ip")))
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
-                self.progress(units=1, phase="纯净度检测")
+                score_units = (int(bool(self.cfg.data.get("purity_enabled", True)))
+                               + int(bool(self.cfg.data.get("cloudflare_enabled", True))))
+                self.progress(units=score_units, phase="纯净度与 Cloudflare 检测")
             log.info("worker %d: scoring complete, measured %d/%d", worker_id,
                      sum(bool(rec.get("measured")) for rec in results.values()), len(passed))
             return results
         finally:
             checker.stop()
+            if checker.cf_client is not None:
+                checker.cf_client.close()
 
     def _run_stage(self, proxies, front=None):
         if not proxies:
@@ -457,9 +490,11 @@ class MihomoChecker:
         return results
 
     def check_all(self, proxies):
-        units = int(self.cfg.data.get("connectivity_rounds", 3)) + 1
-        # Skipped nodes only cost the scoring unit.
-        self.progress(total=sum(1 if self.cfg.skips_connectivity(p) else units for p in proxies),
+        score_units = (int(bool(self.cfg.data.get("purity_enabled", True)))
+                       + int(bool(self.cfg.data.get("cloudflare_enabled", True))))
+        units = int(self.cfg.data.get("connectivity_rounds", 3)) + score_units
+        self.progress(total=sum(score_units if self.cfg.skips_connectivity(p) else units
+                                for p in proxies),
                       phase="检测普通节点")
         direct = [p for p in proxies if not is_backend(p) or is_udp(p)]
         backends = [p for p in proxies if is_backend(p) and not is_udp(p)]
@@ -483,7 +518,8 @@ class MihomoChecker:
         for index, front in enumerate(candidates):
             if not pending:
                 break
-            self.progress(add_total=sum(1 if self.cfg.skips_connectivity(p) else units for p in pending)
+            self.progress(add_total=sum(
+                score_units if self.cfg.skips_connectivity(p) else units for p in pending)
                           if index else 0, phase="检测静态节点链路")
             checked = self._run_stage(pending, front)
             results.update(checked)
@@ -492,4 +528,13 @@ class MihomoChecker:
             results.setdefault(dedup_key(p), {"connected": False, "connectivity_attempts": 0,
                                "connectivity_error": "本轮没有测通的前置节点，无法验证后置链路",
                                "measured": False, "score": None, "attempts": 0})
+        self.summary.update({
+            "cloudflare_enabled": bool(self.cfg.data.get("cloudflare_enabled", True)),
+            "cloudflare_measured": sum(bool(r.get("cf_measured")) for r in results.values()),
+            "cloudflare_unmeasured": sum(
+                bool(r.get("connected")) and not r.get("cf_measured")
+                for r in results.values()),
+            "cloudflare_ip_mismatched": sum(bool(r.get("cf_ip_mismatch"))
+                                             for r in results.values()),
+        })
         return results

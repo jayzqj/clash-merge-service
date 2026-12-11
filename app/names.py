@@ -54,7 +54,7 @@ CN_TO_CC["印度尼西亚"] = "ID"
 _CN_WORDS = sorted(CN_TO_CC, key=len, reverse=True)
 
 _FLAG_RX = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
-_SCORE_RX = re.compile(r"^\d+%[- ]")
+_SCORE_RX = re.compile(r"^(?:\d+-(?:\d+%[- ]| )|\d+%[- ])")
 _STATIC_RX = re.compile(r"^([A-Z]{2})-静态(\d+)\s*(.*?)\s*$")
 _IP_RX = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _CITY_RX = re.compile(r"「[^」]*」")
@@ -70,11 +70,24 @@ def flag_for_cc(cc: str) -> str:
 
 
 def parse_score(name: str) -> int | None:
-    """Score from a display name: accepts both the old ``5%-`` and
-    the new ``5% `` prefix (re-apply reads files written by either
-    version)."""
-    m = re.match(r"^(\d+)%[- ]", str(name or ""))
-    return int(m.group(1)) if m else None
+    """Purity score from legacy or ``CF-purity%`` display prefixes."""
+    value = str(name or "")
+    m = re.match(r"^\d+-(\d+)%[- ]", value)
+    if not m:
+        m = re.match(r"^(\d+)%[- ]", value)
+    if not m:
+        return None
+    score = int(m.group(1))
+    return score if 0 <= score <= 100 else None
+
+
+def parse_cf_score(name: str) -> int | None:
+    """Cloudflare risk score from ``84-35%`` or ``84-`` prefixes."""
+    m = re.match(r"^(\d+)-(?:\d+%[- ]| )", str(name or ""))
+    if not m:
+        return None
+    score = int(m.group(1))
+    return score if 0 <= score <= 100 else None
 
 
 def strip_score_prefix(name: str) -> str:

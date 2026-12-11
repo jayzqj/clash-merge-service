@@ -16,6 +16,7 @@ from app.config import Config, DEFAULTS
 from app.fetcher import FetchError
 from app.merge import dedup_key, prefix_purity_names, sort_by_purity
 from app.purity_history import apply_history, filter_by_purity
+from app.ippure import CF_SCORE_METHOD
 
 
 def node(index=0, **extra):
@@ -42,6 +43,39 @@ class ConfigFixture:
 
 
 class HistoryTests(ConfigFixture, unittest.TestCase):
+    def test_cf_history_discards_old_tls_scores_and_reuses_chrome_scores(self):
+        p = node()
+        key = dedup_key(p)
+        current = {key: {"measured": True, "score": 35,
+                         "cf_measured": True, "cf_score": 84,
+                         "cf_method": CF_SCORE_METHOD}}
+        rec = apply_history(self.cfg, [p], current)[key]
+        self.assertEqual(rec["cf_score"], 84)
+
+        history_path = self.root / "purity_history.json"
+        cached = json.loads(history_path.read_text(encoding="utf-8"))
+        entry = next(iter(cached.values()))
+        entry["cf_score"] = 99
+        entry["cf_method"] = "httpx"
+        history_path.write_text(json.dumps(cached), encoding="utf-8")
+
+        rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
+        self.assertEqual(rec["score"], 35)
+        self.assertIsNone(rec["cf_score"])
+        cleaned = json.loads(history_path.read_text(encoding="utf-8"))
+        self.assertNotIn("cf_score", next(iter(cleaned.values())))
+
+        current[key] = {"measured": False, "score": None,
+                        "cf_measured": True, "cf_score": 69,
+                        "cf_method": CF_SCORE_METHOD}
+        rec = apply_history(self.cfg, [p], current)[key]
+        self.assertEqual(rec["cf_score"], 69)
+        self.assertEqual(rec["cf_score_source"], "current")
+
+        rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
+        self.assertEqual(rec["cf_score"], 69)
+        self.assertEqual(rec["cf_score_source"], "history")
+
     def test_failure_reuses_score_across_restart_and_rename_without_resetting_failures(self):
         p = node()
         apply_history(self.cfg, [p], result(p, 5))
@@ -141,6 +175,14 @@ class SettingsTests(ConfigFixture, unittest.TestCase):
         saved = self.client.get("/api/config").json()
         self.assertFalse(saved["purity_filter_enabled"])
         self.assertEqual(saved["purity_threshold"], 100)
+
+    def test_cloudflare_setting_defaults_on_and_can_be_disabled(self):
+        self.assertTrue(self.client.get("/api/config").json()["cloudflare_enabled"])
+        response = self.client.put("/api/config", json={
+            "cloudflare_enabled": False, "run_now": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(Config.load(self.cfg.path).data["cloudflare_enabled"])
+        self.start.assert_not_called()
 
     def test_invalid_settings_never_mutate_live_or_saved_config(self):
         original = copy.deepcopy(self.cfg.data)

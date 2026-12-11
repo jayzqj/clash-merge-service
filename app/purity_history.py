@@ -15,6 +15,7 @@ from pathlib import Path
 import yaml
 
 from app.merge import dedup_key
+from app.ippure import CF_SCORE_METHOD
 from app.names import parse_score
 
 log = logging.getLogger(__name__)
@@ -34,15 +35,28 @@ def load_history(cfg) -> dict:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("invalid history")
-        return {k: v for k, v in raw.items()
-                if isinstance(v, dict) and _valid_score(v.get("score"))}
+        history = {}
+        for key, value in raw.items():
+            if not isinstance(value, dict):
+                continue
+            entry = dict(value)
+            if (entry.get("cf_method") != CF_SCORE_METHOD
+                    or not _valid_score(entry.get("cf_score"))):
+                entry.pop("cf_score", None)
+                entry.pop("cf_method", None)
+            if _valid_score(entry.get("score")) or _valid_score(entry.get("cf_score")):
+                history[key] = entry
+        return history
     except FileNotFoundError:
         # First upgrade: recover scores already present in the published file.
         try:
             doc = yaml.safe_load(Path(cfg.output_path).read_text(encoding="utf-8")) or {}
-            return {_key(p): {"score": parse_score(str(p.get("name", "")))}
-                    for p in doc.get("proxies", [])
-                    if _valid_score(parse_score(str(p.get("name", ""))))}
+            history = {}
+            for p in doc.get("proxies", []):
+                purity_score = parse_score(str(p.get("name", "")))
+                if _valid_score(purity_score):
+                    history[_key(p)] = {"score": purity_score}
+            return history
         except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
             return {}
     except (OSError, ValueError):
@@ -59,14 +73,35 @@ def apply_history(cfg, proxies: list[dict], purity: dict) -> dict:
         key = dedup_key(p)
         rec = results.setdefault(key, {"measured": False, "attempts": 0})
         cached_key = _key(p)
+        cached = history.get(cached_key, {})
         if rec.get("measured") and _valid_score(rec.get("score")):
             rec["score_source"] = "current"
-            history[cached_key] = {"score": rec["score"], "measured_at": now}
-        elif cached_key in history:
-            rec["score"] = history[cached_key]["score"]
+            cached["score"] = rec["score"]
+        elif _valid_score(cached.get("score")):
+            rec["score"] = cached["score"]
             rec["score_source"] = "history"
         else:
             rec["score"] = None
+        if (rec.get("cf_measured") and rec.get("cf_method") == CF_SCORE_METHOD
+                and _valid_score(rec.get("cf_score"))):
+            rec["cf_score_source"] = "current"
+            cached["cf_score"] = rec["cf_score"]
+            cached["cf_method"] = CF_SCORE_METHOD
+        elif (cached.get("cf_method") == CF_SCORE_METHOD
+              and _valid_score(cached.get("cf_score"))):
+            rec["cf_score"] = cached["cf_score"]
+            rec["cf_score_source"] = "history"
+        else:
+            rec["cf_score"] = None
+            cached.pop("cf_score", None)
+            cached.pop("cf_method", None)
+        if cached:
+            cached["measured_at"] = now if (
+                rec.get("score_source") == "current"
+                or rec.get("cf_score_source") == "current") else cached.get("measured_at", now)
+            history[cached_key] = cached
+        else:
+            history.pop(cached_key, None)
     path = cfg.path.parent / "purity_history.json"
     tmp = path.with_suffix(".json.tmp")
     try:

@@ -164,7 +164,7 @@ def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
 
 
 def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], dict]:
-    """Prepend the measured purity score to each node's display name:
+    """Prepend CF risk and purity scores to each node's display name:
     ``"日本02 三网高速"`` with fraudScore 5 becomes
     ``"5% 🇹🇼 日本02 三网高速"`` (the base name is normalized by
     ``names.normalize_name`` before this runs, so the flag and the
@@ -175,19 +175,32 @@ def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], 
     names are made unique: two same-name nodes with the same score
     get a ``" (n)"`` suffix on the later one.
     """
-    stats = {"purity_prefixed": 0, "unmeasured_kept": 0, "purity_reused": 0}
+    stats = {"purity_prefixed": 0, "unmeasured_kept": 0, "purity_reused": 0,
+             "cf_prefixed": 0, "cf_reused": 0}
     used_names: set[str] = set()
     out: list[dict] = []
     for p in proxies:
         node = copy.deepcopy(p)
         rec = purity.get(dedup_key(p))
-        if rec and rec.get("score") is not None:
-            node["name"] = f"{int(rec['score'])}% {node.get('name', '')}"
+        purity_score = rec.get("score") if rec else None
+        cf_score = rec.get("cf_score") if rec else None
+        has_purity = type(purity_score) is int and 0 <= purity_score <= 100
+        has_cf = type(cf_score) is int and 0 <= cf_score <= 100
+        if has_purity or has_cf:
+            prefix = f"{int(cf_score)}-" if has_cf else ""
+            if has_purity:
+                prefix += f"{int(purity_score)}%"
+            node["name"] = f"{prefix} {node.get('name', '')}"
+        if has_purity:
             stats["purity_prefixed"] += 1
             if rec.get("score_source") == "history":
                 stats["purity_reused"] += 1
         else:
             stats["unmeasured_kept"] += 1
+        if has_cf:
+            stats["cf_prefixed"] += 1
+            if rec.get("cf_score_source") == "history":
+                stats["cf_reused"] += 1
         node["name"] = unique_name(str(node.get("name", "")), used_names)
         used_names.add(node["name"])
         out.append(node)

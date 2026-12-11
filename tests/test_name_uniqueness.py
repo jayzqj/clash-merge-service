@@ -4,6 +4,7 @@ import unittest
 
 from app.fetcher import FetchError
 from app.merge import merge_proxies, prefix_purity_names, dedup_key, unique_name
+from app.names import parse_cf_score, parse_score, strip_score_prefix
 from app.output_names import append_ipv4_names
 
 
@@ -34,6 +35,22 @@ class UniqueNameTests(unittest.TestCase):
         names = [p["name"] for p in out]
         self.assertEqual(len(set(names)), 3, names)
         self.assertEqual(names[0], "5% X")
+
+    def test_cf_score_precedes_purity_and_keeps_purity_parseable(self):
+        ps = [node("🇺🇸 美国 X", "2.2.2.1"), node("unmeasured", "2.2.2.2")]
+        purity = {
+            dedup_key(ps[0]): {"score": 35, "cf_score": 84},
+            dedup_key(ps[1]): {"score": None, "cf_score": 9},
+        }
+
+        out, _ = prefix_purity_names(ps, purity)
+
+        self.assertEqual(out[0]["name"], "84-35% 🇺🇸 美国 X")
+        self.assertEqual(parse_cf_score(out[0]["name"]), 84)
+        self.assertEqual(parse_score(out[0]["name"]), 35)
+        self.assertEqual(strip_score_prefix(out[0]["name"]), "🇺🇸 美国 X")
+        self.assertEqual(out[1]["name"], "9- unmeasured")
+        self.assertEqual(parse_cf_score(out[1]["name"]), 9)
 
 
 class Ipv4NameTests(unittest.TestCase):

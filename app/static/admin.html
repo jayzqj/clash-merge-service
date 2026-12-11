@@ -354,6 +354,8 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
     <div class="opts">
       <label class="opt"><input type="checkbox" role="switch" id="purity"><span class="opt-body"><span class="opt-title">启用纯净度检测</span>
         <span class="opt-desc">本轮未测到分数时沿用历史分数；关闭此项仍检测连通性</span></span></label>
+      <label class="opt"><input type="checkbox" role="switch" id="cloudflare"><span class="opt-body"><span class="opt-title">启用 Cloudflare 风险检测</span>
+        <span class="opt-desc">通过当前节点查询 CF 风险分，显示在纯净度分数前</span></span></label>
       <label class="opt"><input type="checkbox" role="switch" id="delayScreen"><span class="opt-body"><span class="opt-title">检测前先做延迟筛选</span>
         <span class="opt-desc">开启时使用内核批量并发，关闭时使用受限线程池逐节点请求；两种模式都按多数通过判定</span></span></label>
     </div>
@@ -543,6 +545,7 @@ function fillForm(c){
   $('subconv').value = c.subconverter_base||'';
   $('output').value = c.output_path||'';
   $('purity').checked = !!c.purity_enabled;
+  $('cloudflare').checked = c.cloudflare_enabled !== false;
   $('purityFilter').checked = !!c.purity_filter_enabled;
   $('purityThreshold').value = c.purity_threshold ?? 15;
   $('linuxdoThreshold').value = c.linuxdo_purity_threshold ?? 15;
@@ -875,6 +878,7 @@ async function saveSettings(runNow = true){
     ini_url: $('ini').value.trim(),
     subconverter_base: $('subconv').value.trim(),
     purity_enabled: $('purity').checked,
+    cloudflare_enabled: $('cloudflare').checked,
     purity_filter_enabled: $('purityFilter').checked,
     purity_delay_screen: $('delayScreen').checked,
     purity_workers: parseInt($('workers').value,10)||1,

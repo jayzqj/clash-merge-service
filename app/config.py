@@ -51,6 +51,7 @@ DEFAULTS: dict = {
     # inside the output directory.
     "output_path": "",
     "purity_enabled": True,
+    "cloudflare_enabled": True,
     "purity_filter_enabled": False,
     "purity_threshold": 15,
     "purity_info_url": "https://my.123169.xyz/v1/info",

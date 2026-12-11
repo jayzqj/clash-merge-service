@@ -131,6 +131,7 @@ def build(dist_dir=None):
                     "--distpath", str(dist_dir),
                     "--name", "ClashMerge", "--specpath", "build", "--add-data", str(ROOT / "app/static") + ";app/static",
                     "--add-data", str(VENDOR) + ";vendor", "--hidden-import", "pystray._win32",
+                    "--collect-all", "curl_cffi",
                     "--collect-submodules", "uvicorn", "desktop.py"], cwd=ROOT, check=True)
     output = dist_dir / "ClashMerge"
     shutil.copyfile(ROOT / "WINDOWS.md", output / "Windows使用说明.md")

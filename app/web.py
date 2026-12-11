@@ -451,6 +451,7 @@ class SettingsIn(BaseModel):
     subconverter_base: str | None = Field(default=None, max_length=_MAX_URL)
     output_path: str | None = None  # read-only: accepted only when unchanged
     purity_enabled: bool | None = None
+    cloudflare_enabled: bool | None = None
     purity_filter_enabled: bool | None = None
     purity_threshold: float | None = Field(default=None, ge=0, le=100, strict=True)
     purity_workers: int | None = None
@@ -532,6 +533,8 @@ async def api_put_config(body: SettingsIn, request: Request,
             "errors": ["输出文件路径只能在服务器的 config.json 中修改"]})
     if body.purity_enabled is not None:
         data["purity_enabled"] = body.purity_enabled
+    if body.cloudflare_enabled is not None:
+        data["cloudflare_enabled"] = body.cloudflare_enabled
     if body.purity_filter_enabled is not None:
         data["purity_filter_enabled"] = body.purity_filter_enabled
     if body.purity_threshold is not None:
