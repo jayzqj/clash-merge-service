@@ -48,7 +48,7 @@ import httpx
 import yaml
 
 from app.fetcher import FetchError
-from app.names import strip_front_marker
+from app.names import strip_front_marker, strip_score_prefix
 
 log = logging.getLogger(__name__)
 
@@ -228,7 +228,6 @@ def parse_ini(text: str) -> IniData:
     return ini
 
 
-_SCORE_PREFIX = re.compile(r"^(?:\d+-(?:\d+%[- ]| )|\d+%[- ])")
 _DUP_SUFFIX = re.compile(r" \(\d+\)$")
 _IPV4_SUFFIX = re.compile(r"\s+\d+\.\d+\.\d+\.\d+$")
 
@@ -241,7 +240,7 @@ def exclude_match_name(name: str) -> str:
     converter / reapply match final names through this function, so
     all three paths see the same string — an exclude word like
     "美国" or a ``^`` anchor gives the same result everywhere."""
-    return _DUP_SUFFIX.sub("", _SCORE_PREFIX.sub("", strip_front_marker(name)))
+    return _DUP_SUFFIX.sub("", strip_score_prefix(strip_front_marker(name)))
 
 
 def apply_exclude(proxies: list[dict], ini: IniData,

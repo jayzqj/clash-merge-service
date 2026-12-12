@@ -56,14 +56,15 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         cached = json.loads(history_path.read_text(encoding="utf-8"))
         entry = next(iter(cached.values()))
         entry["cf_score"] = 99
-        entry["cf_method"] = "httpx"
-        history_path.write_text(json.dumps(cached), encoding="utf-8")
-
-        rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
-        self.assertEqual(rec["score"], 35)
-        self.assertIsNone(rec["cf_score"])
-        cleaned = json.loads(history_path.read_text(encoding="utf-8"))
-        self.assertNotIn("cf_score", next(iter(cleaned.values())))
+        for method in ("httpx", "chrome-tls"):
+            with self.subTest(method=method):
+                entry["cf_method"] = method
+                history_path.write_text(json.dumps(cached), encoding="utf-8")
+                rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
+                self.assertEqual(rec["score"], 35)
+                self.assertIsNone(rec["cf_score"])
+                cleaned = json.loads(history_path.read_text(encoding="utf-8"))
+                self.assertNotIn("cf_score", next(iter(cleaned.values())))
 
         current[key] = {"measured": False, "score": None,
                         "cf_measured": True, "cf_score": 69,
@@ -137,11 +138,11 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         p = node()
         current = {dedup_key(p): {"connected": True, "measured": False,
                                   "score": None, "cf_measured": True,
-                                  "cf_score": 84, "cf_method": "chrome-tls"}}
+                                  "cf_score": 84, "cf_method": CF_SCORE_METHOD}}
         rec = apply_history(self.cfg, [p], current)[dedup_key(p)]
         self.assertEqual(rec["cf_score"], 84)
         self.assertEqual(rec["cf_score_source"], "current")
-        self.assertEqual(rec["cf_method"], "chrome-tls")
+        self.assertEqual(rec["cf_method"], CF_SCORE_METHOD)
 
         missing = {dedup_key(p): {"connected": True, "measured": False,
                                   "score": None, "cf_measured": False,
@@ -213,7 +214,15 @@ class SettingsTests(ConfigFixture, unittest.TestCase):
         self.assertEqual(saved["purity_threshold"], 100)
 
     def test_cloudflare_setting_defaults_on_and_can_be_disabled(self):
-        self.assertTrue(self.client.get("/api/config").json()["cloudflare_enabled"])
+        current = self.client.get("/api/config").json()
+        self.assertTrue(current["cloudflare_enabled"])
+        self.assertTrue(current["cloudflare_ig_enabled"])
+        response = self.client.put("/api/config", json={
+            "cloudflare_ig_enabled": False, "run_now": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = Config.load(self.cfg.path).data
+        self.assertTrue(saved["cloudflare_enabled"])
+        self.assertFalse(saved["cloudflare_ig_enabled"])
         response = self.client.put("/api/config", json={
             "cloudflare_enabled": False, "run_now": False})
         self.assertEqual(response.status_code, 200, response.text)
@@ -251,6 +260,20 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
         self.assertTrue(report["ok"], report)
         return report, yaml.safe_load(Path(self.cfg.output_path).read_text(encoding="utf-8"))
+
+    async def test_ig_only_displays_current_results_and_never_filters_by_ig(self):
+        proxy = node(server="1.1.1.1")
+        records = result(proxy, 5)
+        records[dedup_key(proxy)].update(cf_measured=True, cf_score=84,
+                                         cf_method=CF_SCORE_METHOD,
+                                         ig_measured=True, ig_score=99)
+        self.cfg.data.update(purity_filter_enabled=True, purity_threshold=5)
+        report, doc = await self.run_round([proxy], records)
+        self.assertEqual(report["ig_prefixed"], 1)
+        self.assertTrue(doc["proxies"][0]["name"].startswith("84-IG99-5% "))
+        report, doc = await self.run_round([proxy], result(proxy))
+        self.assertEqual(report["ig_prefixed"], 0)
+        self.assertTrue(doc["proxies"][0]["name"].startswith("84-5% "))
 
     async def test_full_round_reuses_then_filters_and_restores_on_success(self):
         ps = [node(i) for i in range(3)]

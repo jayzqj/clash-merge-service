@@ -166,7 +166,7 @@ def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
 def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], dict]:
     """Prepend CF risk and purity scores to each node's display name:
     ``"日本02 三网高速"`` with fraudScore 5 becomes
-    ``"84-5% 🇹🇼 日本02 三网高速"`` when CF risk is 84 (the base name is normalized by
+    ``"84-IG47-5% 🇯🇵 日本02 三网高速"`` for IPPure 84 and IG 47 (the base name is normalized by
     ``names.normalize_name`` before this runs, so the flag and the
     Chinese country name are already in place). Cached scores also get
     a prefix; nodes with no score keep their name. Run AFTER the round (records
@@ -176,7 +176,7 @@ def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], 
     get a ``" (n)"`` suffix on the later one.
     """
     stats = {"purity_prefixed": 0, "unmeasured_kept": 0, "purity_reused": 0,
-             "cf_prefixed": 0, "cf_reused": 0}
+             "cf_prefixed": 0, "cf_reused": 0, "ig_prefixed": 0}
     used_names: set[str] = set()
     out: list[dict] = []
     for p in proxies:
@@ -184,12 +184,17 @@ def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], 
         rec = purity.get(dedup_key(p))
         purity_score = rec.get("score") if rec else None
         cf_score = rec.get("cf_score") if rec else None
+        ig_score = rec.get("ig_score") if rec else None
         has_purity = type(purity_score) is int and 0 <= purity_score <= 100
         has_cf = type(cf_score) is int and 0 <= cf_score <= 100
-        if has_purity or has_cf:
-            prefix = f"{int(cf_score)}-" if has_cf else ""
+        has_ig = type(ig_score) is int and 1 <= ig_score <= 99
+        if has_purity or has_cf or has_ig:
+            prefix = f"{cf_score}-" if has_cf else ""
+            if has_ig:
+                prefix += f"IG{ig_score}-"
+                stats["ig_prefixed"] += 1
             if has_purity:
-                prefix += f"{int(purity_score)}%"
+                prefix += f"{purity_score}%"
             node["name"] = f"{prefix} {node.get('name', '')}"
         if has_purity:
             stats["purity_prefixed"] += 1

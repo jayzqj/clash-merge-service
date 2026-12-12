@@ -123,6 +123,8 @@ class PipelineLinuxDoTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
     async def test_full_round_and_reapply_use_current_threshold(self):
         ps = [node(i) for i in range(4)]
         records = {k: v for p, s in zip(ps, [5, 15, 40, None]) for k, v in result(p, s).items()}
+        records[dedup_key(ps[0])].update(ig_measured=True, ig_score=99)
+        records[dedup_key(ps[3])].update(ig_measured=True, ig_score=1)
         state = pipeline.ServiceState()
         report, doc = await self.run_with(lambda: pipeline.run_pipeline(self.cfg, state), ps, records)
         self.assertEqual(self.servers(doc), [ps[0]["server"], ps[1]["server"]])

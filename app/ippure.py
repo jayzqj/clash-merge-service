@@ -13,12 +13,42 @@ from curl_cffi import requests as curl_requests
 CF_SUMMARY_URL = "https://cf.999831.xyz/api/cf-summary"
 CF_GATEWAY_URL = "https://api.123169.xyz/api/gateway/cf"
 CF_TIMEOUT = 10
-CF_SCORE_METHOD = "chrome-tls"
+CF_CHROME_MAJOR = 158
+CF_SCORE_METHOD = f"chrome-tls-win{CF_CHROME_MAJOR}-zh-CN"
+CF_REQUEST_HEADERS = {
+    "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{CF_CHROME_MAJOR}.0.0.0 Safari/537.36"
+    ),
+    "Sec-CH-UA": (
+        f'"Chromium";v="{CF_CHROME_MAJOR}", "Not.A/Brand";v="24", '
+        f'"Google Chrome";v="{CF_CHROME_MAJOR}"'
+    ),
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Windows"',
+}
 _MAX_HANDSHAKE_ATTEMPTS = 5
 
 
 class CloudflareIPMismatch(ValueError):
     """The CF result belongs to an IP different from the selected node."""
+
+
+def checked_exit_ip(result_ip, expected_ip: str | None) -> str:
+    try:
+        address = ipaddress.ip_address(str(result_ip))
+    except ValueError:
+        raise ValueError("Cloudflare 检测没有返回有效的出口 IP") from None
+    if expected_ip:
+        try:
+            expected = ipaddress.ip_address(str(expected_ip))
+        except ValueError:
+            expected = None
+        if address != expected:
+            raise CloudflareIPMismatch("Cloudflare 检测出口 IP 不一致")
+    return str(address)
 
 
 def _encrypt_gateway_body(body: bytes, token: str) -> bytes:
@@ -48,10 +78,10 @@ class IppureSecureAPI:
 
     def post_binary(self, url: str, body: bytes) -> httpx.Response:
         headers = {
+            **CF_REQUEST_HEADERS,
             "Content-Type": "application/octet-stream",
             "Origin": "https://ippure.com",
             "Referer": "https://ippure.com/cloudflare",
-            "User-Agent": "Mozilla/5.0",
         }
         for _ in range(_MAX_HANDSHAKE_ATTEMPTS):
             request_headers = dict(headers)
@@ -103,7 +133,7 @@ class CloudflareRiskClient:
             proxy=proxy_url,
             timeout=self.timeout,
             impersonate="chrome",
-            headers={"Referer": "https://cf.999831.xyz/page/test-page"},
+            headers={**CF_REQUEST_HEADERS, "Referer": "https://cf.999831.xyz/page/test-page"},
         )
         response.raise_for_status()
 
@@ -114,23 +144,9 @@ class CloudflareRiskClient:
         if type(score) is not int or not 0 <= score <= 100:
             raise ValueError("IPPure 没有返回有效的 Cloudflare 风险指数")
 
-        result_ip = data.get("ip")
-        try:
-            result_ip = str(ipaddress.ip_address(str(result_ip)))
-        except ValueError:
-            raise ValueError("IPPure 没有返回有效的检测 IP") from None
-        if expected_ip:
-            try:
-                expected = str(ipaddress.ip_address(str(expected_ip)))
-            except ValueError:
-                expected = str(expected_ip)
-            if result_ip != expected:
-                raise CloudflareIPMismatch(
-                    "Cloudflare 检测出口 IP 与纯净度检测不一致")
-
         return {"cf_measured": True, "cf_score": score,
                 "cf_method": CF_SCORE_METHOD,
-                "cf_exit_ip": result_ip}
+                "cf_exit_ip": checked_exit_ip(data.get("ip"), expected_ip)}
 
     def close(self) -> None:
         if self._owns_api:

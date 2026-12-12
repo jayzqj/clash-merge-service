@@ -13,6 +13,7 @@
   "output_path": "/var/lib/clash-merge/output/jay_filtered.yaml",
   "purity_enabled": true,
   "cloudflare_enabled": true,
+  "cloudflare_ig_enabled": true,
   "purity_info_url": "https://my.123169.xyz/v1/info",
   "purity_workers": 1,
   "purity_delay_screen": true,

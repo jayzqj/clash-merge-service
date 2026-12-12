@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 from app.dialer import is_backend, is_udp
+from app.ig import IGRiskClient
 from app.ippure import CloudflareIPMismatch, CloudflareRiskClient
 from app.purity_history import apply_history, filter_by_purity
 from app.names import CC_TO_CN
@@ -212,6 +213,8 @@ class MihomoChecker:
         self.score_failures = 0
         self.cf_failures = 0
         self.cf_client = None
+        self.ig_failures = 0
+        self.ig_client = IGRiskClient()
         self.summary = {}
         self.connection_samples = {}
         self.progress = lambda **values: None
@@ -419,19 +422,45 @@ class MihomoChecker:
             self.score_failures += 1
         return {**empty, "attempts": attempts, "score_error": last}
 
+    @property
+    def ig_enabled(self):
+        return bool(self.cfg.data.get("cloudflare_enabled", True)
+                    and self.cfg.data.get("cloudflare_ig_enabled", True))
+
     def check_cloudflare(self, proxy, exit_ip=None):
-        """Measure the CF risk score without changing purity or connectivity."""
+        """Select once and keep both risk lookups independent of connectivity."""
         empty = {"cf_measured": False, "cf_score": None}
         if not self.cfg.data.get("cloudflare_enabled", True):
             return {**empty, "cf_error": "Cloudflare 检测已关闭"}
-        if self.cf_failures >= 3:
+        check_ig = self.ig_enabled and self.ig_failures < 3 and not self.ig_client.paused
+        if self.cf_failures >= 3 and not check_ig:
             return {**empty, "cf_error": "该检测链路连续三次 CF 检测失败，本分片暂停检测"}
-        if self.cf_client is None:
-            self.cf_client = CloudflareRiskClient()
         try:
             self._select(str(proxy["name"]))
-            result = self.cf_client.check(
-                f"http://127.0.0.1:{self.mixed_port}", expected_ip=exit_ip)
+        except Exception as exc:
+            return {**empty, "cf_error": type(exc).__name__}
+        proxy_url = f"http://127.0.0.1:{self.mixed_port}"
+        result = self._check_ippure(proxy_url, exit_ip)
+        if check_ig and not STOPPING.is_set():
+            try:
+                result.update(self.ig_client.check(proxy_url, exit_ip or result.get("cf_exit_ip")))
+                self.ig_failures = 0
+            except CloudflareIPMismatch:
+                result["ig_ip_mismatch"] = True
+            except Exception as exc:
+                self.ig_failures += 1
+                log.warning("worker %d: IG risk check failed: %s",
+                            self.worker_id, type(exc).__name__)
+        return result
+
+    def _check_ippure(self, proxy_url, exit_ip):
+        empty = {"cf_measured": False, "cf_score": None}
+        if self.cf_failures >= 3:
+            return {**empty, "cf_error": "该检测链路连续三次 CF 检测失败，本分片暂停检测"}
+        try:
+            if self.cf_client is None:
+                self.cf_client = CloudflareRiskClient()
+            result = self.cf_client.check(proxy_url, expected_ip=exit_ip)
             self.cf_failures = 0
             return result
         except CloudflareIPMismatch:
@@ -440,12 +469,18 @@ class MihomoChecker:
                     "cf_ip_mismatch": True}
         except Exception as exc:
             self.cf_failures += 1
-            log.warning("worker %d: Cloudflare risk check failed for %s: %s",
-                        self.worker_id, proxy.get("name", ""), type(exc).__name__)
+            log.warning("worker %d: IPPure risk check failed: %s",
+                        self.worker_id, type(exc).__name__)
             return {**empty, "cf_error": type(exc).__name__}
+
+    def _score_units(self):
+        return (int(bool(self.cfg.data.get("purity_enabled", True)))
+                + int(bool(self.cfg.data.get("cloudflare_enabled", True)))
+                + int(self.ig_enabled))
 
     def _check_shard(self, shard, worker_id, front=None):
         checker = MihomoChecker(self.cfg, worker_id=worker_id)
+        checker.ig_client = self.ig_client
         checker.check_front = front
         checker.progress = self.progress
         if not checker.start(shard):
@@ -484,9 +519,7 @@ class MihomoChecker:
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
-                score_units = (int(bool(self.cfg.data.get("purity_enabled", True)))
-                               + int(bool(self.cfg.data.get("cloudflare_enabled", True))))
-                self.progress(units=score_units, phase="纯净度与 Cloudflare 检测")
+                self.progress(units=self._score_units(), phase="纯净度与 Cloudflare 检测")
             log.info("worker %d: scoring complete, measured %d/%d", worker_id,
                      sum(bool(rec.get("measured")) for rec in results.values()), len(passed))
             return results
@@ -512,8 +545,8 @@ class MihomoChecker:
         return results
 
     def check_all(self, proxies):
-        score_units = (int(bool(self.cfg.data.get("purity_enabled", True)))
-                       + int(bool(self.cfg.data.get("cloudflare_enabled", True))))
+        self.ig_client = IGRiskClient()
+        score_units = self._score_units()
         units = int(self.cfg.data.get("connectivity_rounds", 3)) + score_units
         direct = [p for p in proxies if not is_backend(p) or is_udp(p)]
         backends = [p for p in proxies if is_backend(p) and not is_udp(p)]
@@ -569,5 +602,11 @@ class MihomoChecker:
                 for r in results.values()),
             "cloudflare_ip_mismatched": sum(bool(r.get("cf_ip_mismatch"))
                                              for r in results.values()),
+            "cloudflare_ig_enabled": self.ig_enabled,
+            "ig_measured": sum(bool(r.get("ig_measured")) for r in results.values()),
+            "ig_unmeasured": sum(bool(r.get("connected")) and not r.get("ig_measured")
+                                 for r in results.values()),
+            "ig_ip_mismatched": sum(bool(r.get("ig_ip_mismatch")) for r in results.values()),
+            "ig_paused": self.ig_client.paused,
         })
         return results

@@ -3,7 +3,7 @@
 支持 Linux 服务端与 Windows 11 本机版，共用核心逻辑，分别保存配置和检测结果。
 Windows EXE 使用、开机启动及打包见 [WINDOWS.md](WINDOWS.md)；Linux 部署继续使用 [deploy/DEPLOY.md](deploy/DEPLOY.md)。
 
-把多个 Clash 订阅合并成一份订阅：逐节点测纯净度和 Cloudflare 风险分，失败时沿用上次成功分数，可选按阈值过滤，
+把多个 Clash 订阅合并成一份订阅：逐节点测纯净度和两个站点的 Cloudflare 风险分，可选按纯净度阈值过滤，
 套用自定义规则 ini 生成最终 YAML，托管在 VPS 上，以固定地址
 `https://xiuyuan.9527653.xyz/subscription/<token>/jay_filtered.yaml` 供 Clash Verge 直接订阅。
 token 由服务首次启动时生成（`subscription.token`，与 `config.json` 同目录），完整地址显示在管理页顶部。
@@ -42,6 +42,7 @@ app/
   merge.py               合并 + 去重（server+port+密码/UUID/路径）+ 按纯净度排序
   purity.py              mihomo 逐节点纯净度检测（复用旧任务方法）
   ippure.py              经节点出口查询并校验 IPPure Cloudflare 风险指数
+  ig.py                  校验 IG Systems 出口并将 Bot Score 换算为风险分
   purity_history.py      保存上次成功分数、失败时沿用、按当前或历史分数过滤
   converter.py           本地套用 ini（分组/规则/base 模板/exclude_remarks）
   dialer.py              转换后注入 dialer-proxy、填充后置分组
@@ -74,7 +75,8 @@ deploy/
 | `subconverter_base` / `use_remote_subconverter` / `merged_public_url` | 见下“转换方式” |
 | `output_path` | 最终文件路径。只能是 `<config.json 所在目录>/output/` 下的 `.yaml` 文件（VPS 上为 `/var/lib/clash-merge/output/jay_filtered.yaml`，不填即此默认值）；桌面版为数据目录下的文件。管理页只读，接口拒绝修改，只能改 `config.json`。不合法时该轮在写文件步骤失败 |
 | `purity_enabled` | 只控制纯净度评分请求；关闭仍必须检测连通性，有历史分数时继续沿用。评分失败不累计连通性失败 |
-| `cloudflare_enabled` | 默认开启；经每个已连通节点的出口获取 IPPure Cloudflare 风险指数，使用 Chrome TLS 指纹，避免检测客户端本身的非浏览器 JA3/JA4 把分数抬高。名称中排在纯净度分数前（如 `84-35%`）。接口失败或出口 IP 不匹配时只沿用同指纹版本的 CF 历史分数，不影响纯净度过滤和连通性；HTTPX 旧版历史分数不再复用；关闭后停止请求，可信历史分数仍可显示 |
+| `cloudflare_enabled` | CF 检测总开关，默认开启。通过节点出口获取 IPPure 检测数据，再向网关提交数据并读取风险指数。两次请求都使用 Windows 桌面版 Chrome 158 的简体中文请求头。检测请求使用 `curl_cffi` 的 `chrome` TLS 预设。请求头版本固定，不随本机浏览器升级。检测关闭、接口失败或出口 IP 不匹配时，只复用相同检测版本的 IPPure 风险分。更换检测版本会保留纯净度历史。 |
+| `cloudflare_ig_enabled` | 默认开启，受 CF 总开关控制。通过当前节点在同一条连接上核对出口 IP 并读取 IG Systems 演示站的 Bot Score。同一轮的所有检测线程合计每秒最多开始一次 IG 节点检查。遇到 401、403 或 429，本轮暂停 IG 检测。只显示本轮有效结果。 |
 | `purity_filter_enabled` | 默认关；开启后先要求本轮连通，再用本轮或历史分数比较阈值。没有任何分数的不返回。跳过连通性测试的节点不受此过滤限制。必须同时启用评分 |
 | `purity_threshold` | 后台「纯净度 预留%」，默认 15；输入 0–100 的数字（支持小数），15 表示保留 ≤15%，包含 15%。保存后下轮完整检测生效；过滤关闭时保留阈值但不使用 |
 | `purity_workers` | 并行检测 worker 数（1–8，默认 1 = 串行）；每个 worker 独占一个 mihomo 实例（端口 base+i、工作目录 `mihomo/worker-i`），节点轮询分片。4 worker 时 409 节点一轮约 10–20 分钟（串行约 60 分钟）。2GB VPS 建议 ≤4，每个实例多占约 30–50MB。管理页可调 |
@@ -120,7 +122,8 @@ webhook 只显示是否已设置；`check_front` 只回显名字、类型、服�
    评分在已连通节点上单独执行，使用同一个前置和链路。前置选择遵守协议和纯净度过滤，优先使用可以发布的候选，避免固定到即将被过滤的前置；默认跳过独立连通性检测的 RackNerd 继续保留纯净度过滤豁免。评分接口故障不会跳过连通性测试；最多两次 × 10 秒评分请求，同一分片连续三个已连通节点评分失败后暂缓该分片后续评分，下轮重试。
    本轮未取得评分时沿用最近成功分数；纯净度过滤关闭则保留已连通的无分数节点，开启则还须本轮或历史分数不高于阈值，没有分数的节点不返回。前置被评分过滤移除时，依赖它的后置也移除。评分不影响连通性判定。
    `purity_history.json` 使用连接参数 SHA256 保存评分；`availability.json` 仅用于显示连通失败记录。内核启动失败或中途退出则整轮失败，不把未测节点作为通过发布。
-   节点名以 `CF分数-纯净度%` 开头。例如 `84-35%` 中的 `84` 是生成订阅时采用的 IPPure 风险指数 `risk_score`。即使出口 IP 相同，刷新网页也可能得到不同分数。节点按纯净度排序，CF 分数不参与纯净度过滤或分组。
+   以节点名 `84-IG47-35% 🇯🇵 日本 01` 为例，`84` 为 [IPPure](https://ippure.com/cloudflare) 的风险指数 `risk_score`，`IG47` 为 [IG Systems](https://ig.systems/en/cloudflare-demo) 的 Bot Score 换算值（原始分 `53`，风险分 `100 - 53 = 47`）。两项风险分越低越好。`35%` 为纯净度分，三项中只有它参与排序、过滤和纯净度分组。
+   IG 的检测连接或出口 IP 不一致、原始分不在 1–99 之间、请求失败或检测关闭时，省略 IG 段，如 `84-35%`。IPPure 无可用分数时，仍可显示 `IG47-35%`。两个站点分别对请求评分，即使出口 IP 相同，分数也可能不同。CleanIP 公开页面展示的是浏览器环境综合分，未找到独立的 Bot Score，因此没有把它计入 CF 分数。
 4. 套用 ini（见下）。
 5. 转换之后为静态 TCP 后置固定 `dialer-proxy`，目标为本轮实际测通的前置节点名，确保使用时链路与检测时一致。实际被返回的静态节点使用的前置名称加入 `【本轮前置】`，例如 `5% 【本轮前置】 tu5-racknerd-060edc 203.0.113.8`；若本轮使用多个前置则分别标记，未使用的候选不标记，下轮重选时清除旧标识。分组和 `dialer-proxy` 引用同步改名。UDP 后置保持协议支持的直连检测方式；后置分组填入已通过过滤的后置节点。报告 `tested_chains` 逐项记录后置与前置的对应关系。
    ini 中名字包含「本轮前置」的分组（例如 ``custom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)`[]DIRECT``）在最终改名后按实际 `dialer-proxy` 引用填充，前置去重，保留显式配置的 `DIRECT` 等选项。完整检测和重新应用规则均更新成员；没有使用中的前置时仅保留显式选项，未配置选项则使用 `REJECT`。

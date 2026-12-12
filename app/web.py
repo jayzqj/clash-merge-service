@@ -511,6 +511,7 @@ class SettingsIn(BaseModel):
     output_path: str | None = None  # read-only: accepted only when unchanged
     purity_enabled: bool | None = None
     cloudflare_enabled: bool | None = None
+    cloudflare_ig_enabled: bool | None = None
     purity_filter_enabled: bool | None = None
     purity_threshold: float | None = Field(default=None, ge=0, le=100, strict=True)
     purity_workers: int | None = None
@@ -605,6 +606,8 @@ async def api_put_config(body: SettingsIn, request: Request,
         data["purity_enabled"] = body.purity_enabled
     if body.cloudflare_enabled is not None:
         data["cloudflare_enabled"] = body.cloudflare_enabled
+    if body.cloudflare_ig_enabled is not None:
+        data["cloudflare_ig_enabled"] = body.cloudflare_ig_enabled
     if body.purity_filter_enabled is not None:
         data["purity_filter_enabled"] = body.purity_filter_enabled
     if body.purity_threshold is not None:

@@ -4,7 +4,7 @@ import unittest
 
 from app.fetcher import FetchError
 from app.merge import merge_proxies, prefix_purity_names, dedup_key, unique_name
-from app.names import parse_cf_score, parse_score, strip_score_prefix
+from app.names import normalize_name, parse_cf_score, parse_score, strip_score_prefix
 from app.output_names import append_ipv4_names
 from app.converter import exclude_match_name
 
@@ -55,6 +55,23 @@ class UniqueNameTests(unittest.TestCase):
         self.assertIsNone(parse_score(out[1]["name"]))
         self.assertEqual(parse_cf_score(out[1]["name"]), 9)
 
+    def test_ig_prefix_round_trips_even_when_other_scores_are_missing(self):
+        sample = node("🇯🇵 日本 A", "2.2.2.1")
+        for cf, ig, purity, prefix in (
+            (84, 47, 35, "84-IG47-35%"), (None, 99, 0, "IG99-0%"),
+            (0, 1, None, "0-IG1-"), (None, 45, None, "IG45-"),
+            (84, None, 35, "84-35%"), (84, False, 35, "84-35%"),
+        ):
+            with self.subTest(prefix=prefix):
+                records = {dedup_key(sample): {"cf_score": cf, "ig_score": ig, "score": purity}}
+                named, _ = prefix_purity_names([sample], records)
+                display = named[0]["name"]
+                self.assertEqual(display, prefix + " " + sample["name"])
+                self.assertEqual(parse_score(display), purity)
+                self.assertEqual(parse_cf_score(display), cf)
+                self.assertEqual(normalize_name(display), sample["name"])
+                self.assertEqual(exclude_match_name(display), sample["name"])
+
 
 class Ipv4NameTests(unittest.TestCase):
     def run_doc(self, doc):
@@ -85,6 +102,17 @@ class Ipv4NameTests(unittest.TestCase):
         self.assertIn("84-35% 【本轮前置】", name)
         self.assertEqual(parse_cf_score(name), 84)
         self.assertEqual(parse_score(name), 35)
+
+    def test_ig_front_preserves_group_and_dialer_references(self):
+        front = node("84-IG47-5% 前置", "1.1.1.1")
+        backend = node("静态1", "2.2.2.2")
+        backend["dialer-proxy"] = front["name"]
+        group = {"name": "test", "proxies": [front["name"]]}
+        self.run_doc({"proxies": [front, backend], "proxy-groups": [group]})
+        self.assertEqual(front["name"], "84-IG47-5% 【本轮前置】 前置 1.1.1.1")
+        self.assertEqual(backend["dialer-proxy"], front["name"])
+        self.assertEqual(group["proxies"], [front["name"]])
+        self.assertEqual(parse_score(front["name"]), 5)
 
     def test_same_base_with_and_without_ip_stay_unique(self):
         doc = {"proxies": [node("JP", "4.4.4.4"), node("JP 4.4.4.4", "4.4.4.4", 8443),

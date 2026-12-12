@@ -7,7 +7,7 @@ import socket
 from app.fetcher import FetchError
 from app.merge import dedup_key, expected_ip
 from app.dialer import is_backend, is_udp
-from app.names import FRONT_MARKER, strip_front_marker
+from app.names import FRONT_MARKER, SCORE_PREFIX, strip_front_marker
 
 log = logging.getLogger(__name__)
 
@@ -75,9 +75,7 @@ async def append_ipv4_names(doc, records):
         base = strip_front_marker(old)
         base = re.sub(r"\s+\d+\.\d+\.\d+\.\d+$", "", base) if ip else base
         if old in front_names:
-            # Keep both score prefixes parseable, with the marker visible near
-            # the start and the IPv4 suffix still at the very end.
-            score = re.match(r"^(?:\d+-(?:\d+%[- ]| )|\d+%[- ])", base)
+            score = SCORE_PREFIX.match(base)
             offset = score.end() if score else 0
             base = base[:offset] + FRONT_MARKER + " " + base[offset:]
         name = f"{base} {ip}" if ip else base

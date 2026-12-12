@@ -54,7 +54,10 @@ CN_TO_CC["印度尼西亚"] = "ID"
 _CN_WORDS = sorted(CN_TO_CC, key=len, reverse=True)
 
 _FLAG_RX = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
-_SCORE_RX = re.compile(r"^(?:\d+-(?:\d+%[- ]| )|\d+%[- ])")
+SCORE_PREFIX = re.compile(
+    r"^(?:(?P<cf>\d+)-)?(?:IG(?P<ig>\d+)-)?"
+    r"(?:(?P<purity>\d+)%[- ]|(?<=-) )"
+)
 _STATIC_RX = re.compile(r"^([A-Z]{2})-静态(\d+)\s*(.*?)\s*$")
 _IP_RX = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _CITY_RX = re.compile(r"「[^」]*」")
@@ -75,29 +78,26 @@ def flag_for_cc(cc: str) -> str:
     return chr(base + ord(cc[0]) - ord("A")) + chr(base + ord(cc[1]) - ord("A"))
 
 
-def parse_score(name: str) -> int | None:
-    """Purity score from legacy or ``CF-purity%`` display prefixes."""
-    value = str(name or "")
-    m = re.match(r"^\d+-(\d+)%[- ]", value)
-    if not m:
-        m = re.match(r"^(\d+)%[- ]", value)
-    if not m:
+def _prefix_score(name: str, field: str) -> int | None:
+    match = SCORE_PREFIX.match(str(name or ""))
+    if not match or match.group(field) is None:
         return None
-    score = int(m.group(1))
+    score = int(match.group(field))
     return score if 0 <= score <= 100 else None
+
+
+def parse_score(name: str) -> int | None:
+    """Purity is always the number carrying the percent sign."""
+    return _prefix_score(name, "purity")
 
 
 def parse_cf_score(name: str) -> int | None:
-    """Cloudflare risk score from ``84-35%`` or ``84-`` prefixes."""
-    m = re.match(r"^(\d+)-(?:\d+%[- ]| )", str(name or ""))
-    if not m:
-        return None
-    score = int(m.group(1))
-    return score if 0 <= score <= 100 else None
+    """IPPure risk from a prefix such as ``84-IG47-35%``."""
+    return _prefix_score(name, "cf")
 
 
 def strip_score_prefix(name: str) -> str:
-    return _SCORE_RX.sub("", str(name or ""), count=1)
+    return SCORE_PREFIX.sub("", str(name or ""), count=1)
 
 
 def _normalize_static(base: str) -> str | None:

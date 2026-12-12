@@ -393,7 +393,9 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
       <label class="opt"><input type="checkbox" role="switch" id="purity"><span class="opt-body"><span class="opt-title">启用纯净度检测</span>
         <span class="opt-desc">本轮未测到分数时沿用历史分数；关闭此项仍检测连通性</span></span></label>
       <label class="opt"><input type="checkbox" role="switch" id="cfRisk"><span class="opt-body"><span class="opt-title">启用 CF 风险检测</span>
-        <span class="opt-desc">经节点出口检测 IPPure Cloudflare 风险指数；IP 不匹配或接口失败时沿用历史值</span></span></label>
+        <span class="opt-desc">经节点出口检测 IPPure 风险指数，失败时可沿用历史分数。关闭后也停止 IG 检测。</span></span></label>
+      <label class="opt"><input type="checkbox" role="switch" id="cfIg"><span class="opt-body"><span class="opt-title">同时检测 IG Systems</span>
+        <span class="opt-desc">例如 84-IG47-35% 表示 IPPure 风险 84、IG 风险 47、纯净度 35%。IG 只显示本轮结果，开启会增加检测时间。</span></span></label>
       <label class="opt"><input type="checkbox" role="switch" id="delayScreen"><span class="opt-body"><span class="opt-title">检测前先做延迟筛选</span>
         <span class="opt-desc">开启时使用内核批量并发，关闭时使用受限线程池逐节点请求；两种模式都按多数通过判定</span></span></label>
     </div>
@@ -624,6 +626,8 @@ function fillForm(c){
   $('output').value = c.output_path||'';
   $('purity').checked = !!c.purity_enabled;
   $('cfRisk').checked = c.cloudflare_enabled !== false;
+  $('cfIg').checked = c.cloudflare_ig_enabled !== false;
+  $('cfIg').disabled = !$('cfRisk').checked;
   $('purityFilter').checked = !!c.purity_filter_enabled;
   $('purityThreshold').value = c.purity_threshold ?? 15;
   $('linuxdoThreshold').value = c.linuxdo_purity_threshold ?? 15;
@@ -716,8 +720,11 @@ function renderRun(lr){
   if(has('ordinary_nodes_out')) rows.push(kv('本轮返回', '普通 '+lr.ordinary_nodes_out+' 个 · 静态 '+lr.static_nodes_out+' 个'));
   if(has('protocol_excluded')) rows.push(kv('协议过滤', '排除 '+lr.protocol_excluded+' 个 · '+((lr.excluded_protocols||[]).join('、')||'未排除任何协议')));
   if(has('connectivity_rounds')) rows.push(kv('连通性规则', '每条链路 '+lr.connectivity_rounds+' 次，至少通过 '+(Math.floor(lr.connectivity_rounds/2)+1)+' 次'));
-  if(has('cloudflare_enabled')) rows.push(kv('Cloudflare 风险检测', lr.cloudflare_enabled
+  if(has('cloudflare_enabled')) rows.push(kv('IPPure CF 风险', lr.cloudflare_enabled
     ? ('本轮已测 '+num(lr.cloudflare_measured)+' 个 · 未测 '+num(lr.cloudflare_unmeasured)+' 个 · 沿用历史 '+num(lr.cf_reused)+' 个 · IP 不匹配 '+num(lr.cloudflare_ip_mismatched))
+    : '已关闭'));
+  if(has('cloudflare_ig_enabled')) rows.push(kv('IG Systems CF 风险', lr.cloudflare_ig_enabled
+    ? ('本轮已测 '+num(lr.ig_measured)+' 个 · 未测 '+num(lr.ig_unmeasured)+' 个 · IP 不匹配 '+num(lr.ig_ip_mismatched)+(lr.ig_paused ? ' · 站点限制访问，本轮已暂停' : ''))
     : '已关闭'));
   if(has('groups')) rows.push(kv('分组 / 规则', lr.groups+' 个分组 · '+num(lr.rules)+' 条规则 · '+num(lr.rule_providers)+' 个规则集'));
   if(has('low_purity_group')) rows.push(kv('优选分组', lr.low_purity_group+' · '+num(lr.low_purity_members)+' 个节点'));
@@ -1007,6 +1014,7 @@ async function saveSettings(runNow = true){
     subconverter_base: $('subconv').value.trim(),
     purity_enabled: $('purity').checked,
     cloudflare_enabled: $('cfRisk').checked,
+    cloudflare_ig_enabled: $('cfIg').checked,
     purity_filter_enabled: $('purityFilter').checked,
     purity_delay_screen: $('delayScreen').checked,
     purity_workers: parseInt($('workers').value,10)||1,
@@ -1153,6 +1161,7 @@ guard($('btnCancelName'), () => {
 guard($('btnSave'), () => saveSettings(true));
 guard($('btnSaveOnly'), () => saveSettings(false));
 $('purityFilter').addEventListener('change', updatePurityFilter);
+$('cfRisk').addEventListener('change', () => { $('cfIg').disabled = !$('cfRisk').checked; });
 guard($('btnReload'), reloadForm);
 guard($('btnIni'), () => loadIni(true));
 guard($('btnCopy'), () => copyUrl('finalUrl', 'btnCopy'));
