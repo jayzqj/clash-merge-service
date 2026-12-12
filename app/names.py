@@ -58,6 +58,12 @@ _SCORE_RX = re.compile(r"^(?:\d+-(?:\d+%[- ]| )|\d+%[- ])")
 _STATIC_RX = re.compile(r"^([A-Z]{2})-静态(\d+)\s*(.*?)\s*$")
 _IP_RX = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _CITY_RX = re.compile(r"「[^」]*」")
+FRONT_MARKER = "【本轮前置】"
+
+
+def strip_front_marker(name: str) -> str:
+    """Remove this service's display marker before matching or rebuilding names."""
+    return re.sub(re.escape(FRONT_MARKER) + r"\s*", "", str(name or "")).strip()
 
 
 def flag_for_cc(cc: str) -> str:
@@ -116,7 +122,7 @@ def normalize_name(name: str, country_code: str | None = None) -> str:
     Never raises: on anything unexpected the name is returned as-is
     (minus a score prefix)."""
     try:
-        base = strip_score_prefix(name)
+        base = strip_front_marker(strip_score_prefix(name))
         if "静态" in base:
             rebuilt = _normalize_static(base)
             if rebuilt is not None:
@@ -136,4 +142,4 @@ def normalize_name(name: str, country_code: str | None = None) -> str:
                 return f"{flag} {base}"
         return base
     except Exception:  # noqa: BLE001 - a name must never break a run
-        return strip_score_prefix(name)
+        return strip_front_marker(strip_score_prefix(name))

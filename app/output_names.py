@@ -1,4 +1,4 @@
-"""Append IPv4 after grouping, preserving regex matches and all node references."""
+"""Mark active fronts and append IPv4 after grouping; update all node references."""
 import asyncio
 import ipaddress
 import logging
@@ -6,6 +6,8 @@ import re
 import socket
 from app.fetcher import FetchError
 from app.merge import dedup_key, expected_ip
+from app.dialer import is_backend, is_udp
+from app.names import FRONT_MARKER, strip_front_marker
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +52,7 @@ async def append_ipv4_names(doc, records):
         return await cache[host]
 
     nodes = doc.get("proxies", [])
+    front_names = {p.get("dialer-proxy") for p in nodes if is_backend(p) and not is_udp(p)}
     old_names = [p["name"] for p in nodes]
     if len(set(old_names)) != len(old_names):
         # Earlier steps guarantee unique names. If that ever breaks, the
@@ -69,7 +72,14 @@ async def append_ipv4_names(doc, records):
     for p, ip in zip(nodes, addresses):
         old = p["name"]
         # Strip only an existing trailing IPv4, preserving grouping keywords.
-        base = re.sub(r"\s+\d+\.\d+\.\d+\.\d+$", "", old) if ip else old
+        base = strip_front_marker(old)
+        base = re.sub(r"\s+\d+\.\d+\.\d+\.\d+$", "", base) if ip else base
+        if old in front_names:
+            # Keep both score prefixes parseable, with the marker visible near
+            # the start and the IPv4 suffix still at the very end.
+            score = re.match(r"^(?:\d+-(?:\d+%[- ]| )|\d+%[- ])", base)
+            offset = score.end() if score else 0
+            base = base[:offset] + FRONT_MARKER + " " + base[offset:]
         name = f"{base} {ip}" if ip else base
         index = 2
         while name in used:

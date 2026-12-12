@@ -116,6 +116,7 @@ class NodeImportApiTests(unittest.TestCase):
         self.addCleanup(self.client.close)
         self.client.auth = (web.ADMIN_USER, 'preview')
         self.client.headers['X-Requested-With'] = 'XMLHttpRequest'
+        self.assertEqual(self.client.get('/api/config').status_code, 200)
 
     def test_add_long_escaped_yaml_and_patch_formats(self):
         response = self.client.post('/api/subscriptions', json={'url': escaped_yaml(), 'name': '家宽'})

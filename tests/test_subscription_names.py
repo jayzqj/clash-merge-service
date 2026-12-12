@@ -36,13 +36,17 @@ class SubscriptionNameTests(unittest.TestCase):
         self.addCleanup(self.client.close)
         self.client.auth = (web.ADMIN_USER, "preview")
         self.client.headers["X-Requested-With"] = "XMLHttpRequest"
+        self.assertEqual(self.client.get('/api/config').status_code, 200)
 
     def test_create_optional_name_and_keep_legacy_subscription(self):
         for index, extra in enumerate(({}, {"name": "  主用机场  "})):
             response = self.client.post("/api/subscriptions", json={
                 "url": f"https://example.invalid/sub/{index}", **extra})
             self.assertEqual(response.status_code, 200)
-            self.assertTrue(response.json()["run_started"])
+            self.assertFalse(response.json()["run_started"])
+            self.assertTrue(response.json()["saved_only"])
+        self.start.assert_not_called()
+        self.reschedule.assert_not_called()
         stored = Config.load(self.cfg.path).subscriptions
         self.assertNotIn("name", stored[0])
         self.assertEqual([s["name"] for s in stored[1:]], ["", "主用机场"])

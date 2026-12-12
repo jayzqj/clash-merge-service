@@ -1,0 +1,348 @@
+"""RackNerd fronts are tried in protocol order and only successful chains are marked."""
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import yaml
+
+from app import pipeline
+from app.config import Config, DEFAULTS
+from app.connectivity import ensure_ipv6_entries, filter_connected
+from app.converter import _matching_nodes, apply_exclude, build_proxy_groups, parse_ini
+from app.dialer import front_group_from_ini
+from app.groups import fill_current_front_groups
+from app.merge import dedup_key
+from app.names import FRONT_MARKER, parse_score
+from app.output_names import append_ipv4_names
+from app.purity import MihomoChecker, build_mihomo_config
+
+
+def node(name, port, protocol="http"):
+    return {"name": name, "type": protocol, "server": "8.8.4.4", "port": port}
+
+
+class ConfigFixture:
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        data = copy.deepcopy(DEFAULTS)
+        data.update(mihomo_workdir=str(self.root), notify_enabled=False,
+                    execution_start="00:00", execution_end="23:59",
+                    output_path=str(self.root / "output" / "out.yaml"),
+                    subscriptions=[{"id": "test", "url": "https://example.invalid/sub"}])
+        self.cfg = Config(data=data, path=self.root / "config.json")
+
+
+class FrontPriorityTests(ConfigFixture, unittest.TestCase):
+    def run_check(self, fronts, backends, winner, direct_overrides=None):
+        calls = []
+
+        def stage(nodes, front=None):
+            calls.append((list(nodes), front))
+            if front is None:
+                records = {dedup_key(p): {
+                    "connected": True, "measured": False,
+                    "connectivity_skipped": self.cfg.skips_connectivity(p),
+                    "delay_ms": None if self.cfg.skips_connectivity(p) else p["port"],
+                    "country": "US",
+                } for p in nodes}
+                records.update(direct_overrides or {})
+                return records
+            return {dedup_key(p): {"connected": winner(p, front), "measured": False,
+                                   "front_key": dedup_key(front)} for p in nodes}
+
+        checker = MihomoChecker(self.cfg)
+        with patch.object(checker, "_run_stage", side_effect=stage):
+            records = checker.check_all(fronts + backends)
+        return checker, records, calls
+
+    def test_racknerd_protocol_order_and_fallback_stop_at_first_working_chain(self):
+        # Display names and latency do not determine protocol priority.
+        preferred = [node("tu5-RackNerd", 600, "tuic"),
+                     node("racknerd-A", 500, "anytls"),
+                     node("hy2-racknerd", 400, "hysteria2"),
+                     node("vl-reality-RACKNERD", 300, "vless"),
+                     node("vm-argo-racknerd", 200, "vmess")]
+        fallback = node("fast ordinary tuic", 1, "tuic")
+        back = node("静态 backend", 999)
+        for skip_keywords in (["racknerd"], []):
+            self.cfg.data["connectivity_skip_keywords"] = skip_keywords
+            for index, working in enumerate(preferred + [fallback]):
+                with self.subTest(skip=skip_keywords, winner=working["type"]):
+                    checker, records, calls = self.run_check(
+                        [fallback] + list(reversed(preferred)), [back], lambda p, f: f == working)
+                    self.assertEqual([f for _, f in calls], [None] + (preferred + [fallback])[:index + 1])
+                    self.assertEqual(checker.summary["front_candidates"],
+                                     [p["name"] for p in preferred + [fallback]])
+                    self.assertEqual(records[dedup_key(back)]["front_key"], dedup_key(working))
+
+    def test_all_racknerd_candidates_are_exhausted_even_beyond_eight_on_same_server(self):
+        preferred = [node(f"tu5-racknerd-{i}", 100 + i, "tuic") for i in range(10)]
+        fallback = [node(f"ordinary-{i}", i + 1) for i in range(12)]
+        back = node("静态 backend", 999)
+        checker, records, calls = self.run_check(preferred + fallback, [back],
+                                                lambda p, f: f == fallback[0])
+        self.assertEqual([f for _, f in calls], [None] + preferred + [fallback[0]])
+        self.assertEqual(len(checker.summary["front_candidates"]), 10 + 8)
+        self.assertTrue(records[dedup_key(back)]["connected"])
+
+    def test_each_backend_retries_only_its_own_failed_chain(self):
+        tuic, anytls = node("racknerd-tuic", 1, "tuic"), node("racknerd-anytls", 2, "anytls")
+        a, b, c = [node(f"静态 {i}", 10 + i) for i in range(3)]
+        _, records, calls = self.run_check([tuic, anytls], [a, b, c],
+                                          lambda p, f: (p == a and f == tuic) or (p == b and f == anytls))
+        self.assertEqual(calls[1:], [([a, b, c], tuic), ([b, c], anytls)])
+        self.assertEqual(records[dedup_key(a)]["front_key"], dedup_key(tuic))
+        self.assertEqual(records[dedup_key(b)]["front_key"], dedup_key(anytls))
+        kept, _ = filter_connected([a, b, c], records)
+        self.assertEqual(kept, [a, b])
+
+    def test_failed_racknerd_and_unverified_ordinary_fronts_are_not_candidates(self):
+        self.cfg.data["connectivity_skip_keywords"] = ["BWG"]
+        rn, skipped, fallback = node("racknerd", 1, "tuic"), node("BWG", 2), node("ordinary", 3)
+        back = node("静态 backend", 999)
+        checker, _, calls = self.run_check([rn, skipped, fallback], [back], lambda p, f: True,
+            {dedup_key(rn): {"connected": False, "measured": False}})
+        self.assertEqual([f for _, f in calls], [None, fallback])
+        self.assertEqual(checker.summary["front_candidates"], ["ordinary"])
+
+    def test_backend_keyword_exemption_cannot_fake_a_successful_chain(self):
+        back, front = node("静态 racknerd", 1), node("racknerd-tuic", 2, "tuic")
+        for passed in (False, True):
+            with self.subTest(passed=passed):
+                fake = Mock()
+                fake.proc.poll.return_value = None
+                fake.connection_batch.return_value = {back["name"]: 12} if passed else {}
+                fake.connection_samples = {back["name"]: {"connectivity_attempts": 3,
+                    "connectivity_successes": 2 if passed else 0, "connectivity_required": 2}}
+                fake.check_one.return_value = {"measured": False, "score": None}
+                checker = MihomoChecker(self.cfg)
+                with patch("app.purity.MihomoChecker", return_value=fake):
+                    rec = checker._check_shard([back], 0, front)[dedup_key(back)]
+                fake.connection_batch.assert_called_once_with([back])
+                self.assertEqual(rec["connected"], passed)
+                self.assertNotIn("connectivity_skipped", rec)
+                self.assertEqual(rec["connectivity_attempts"], 3)
+                self.assertEqual(rec["front_key"], dedup_key(front))
+                if passed:
+                    fake.check_one.assert_called_once_with(back, count_failure=True)
+                else:
+                    fake.check_one.assert_not_called()
+
+    def test_purity_excluded_front_cannot_displace_a_publishable_chain(self):
+        self.cfg.data.update(connectivity_skip_keywords=[], purity_filter_enabled=True, purity_threshold=15)
+        tuic, anytls = node("racknerd-tuic", 1, "tuic"), node("racknerd-anytls", 2, "anytls")
+        fallback, back = node("ordinary", 3), node("静态 backend", 999)
+        for anytls_score, expected in ((5, anytls), (90, fallback)):
+            with self.subTest(anytls_score=anytls_score):
+                overrides = {dedup_key(p): {"connected": True, "measured": True,
+                    "score": score, "delay_ms": 1} for p, score in ((tuic, 90), (anytls, anytls_score), (fallback, 5))}
+                _, records, calls = self.run_check([tuic, anytls, fallback], [back], lambda p, f: True, overrides)
+                self.assertEqual([f for _, f in calls], [None, expected])
+                self.assertEqual(records[dedup_key(back)]["front_key"], dedup_key(expected))
+
+
+class FrontNameTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_used_fronts_are_marked_with_references_and_scores_preserved(self):
+        a = node("5% tu5-racknerd", 1, "tuic")
+        b = node("anytls-racknerd", 2, "anytls")
+        stale = node(f"90% {FRONT_MARKER} former-front", 3)
+        backs = [dict(node(f"静态 {i}", 10 + i), **{"dialer-proxy": p["name"]})
+                 for i, p in enumerate([a, a, b])]
+        nodes = [a, b, stale] + backs
+        doc = {"proxies": nodes, "proxy-groups": [{"name": "all", "proxies": [p["name"] for p in nodes]}]}
+        await append_ipv4_names(doc, {})
+        self.assertEqual(a["name"], f"5% {FRONT_MARKER} tu5-racknerd 8.8.4.4")
+        self.assertEqual(b["name"], f"{FRONT_MARKER} anytls-racknerd 8.8.4.4")
+        self.assertNotIn(FRONT_MARKER, stale["name"])
+        self.assertEqual(parse_score(a["name"]), 5)
+        self.assertEqual([p["dialer-proxy"] for p in backs], [a["name"], a["name"], b["name"]])
+        self.assertEqual(doc["proxy-groups"][0]["proxies"], [p["name"] for p in nodes])
+        before = copy.deepcopy(doc)
+        await append_ipv4_names(doc, {})
+        self.assertEqual(doc, before)
+
+    async def test_marker_does_not_break_group_or_exclusion_regexes_on_reapply(self):
+        p = node(f"{FRONT_MARKER} tu5-racknerd 8.8.4.4", 1, "tuic")
+        self.assertEqual(_matching_nodes([p], [r"^tu5-racknerd$"]), [p["name"]])
+        ini = parse_ini("[custom]\nexclude_remarks=^tu5-racknerd$\n")
+        self.assertEqual(apply_exclude([p], ini), ([], 1))
+
+
+class CheckerAddressFamilyTests(unittest.TestCase):
+    def test_ipv6_front_with_ipv4_domain_gateway_keeps_original_nodes_unchanged(self):
+        front = dict(node("racknerd-tuic", 443, "tuic"), server="2001:db8::1")
+        back = dict(node("静态 backend", 8080), server="gateway.example.invalid")
+        original = copy.deepcopy([front, back])
+        cfg = build_mihomo_config([back], front["name"], 7890, 9090, [front])
+        self.assertTrue(cfg["ipv6"])
+        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4")
+        self.assertEqual(cfg["proxies"][0]["dialer-proxy"], front["name"])
+        self.assertNotIn("ip-version", cfg["proxies"][1])
+        self.assertEqual([front, back], original)
+
+    def test_explicit_address_family_is_preserved_for_fronts_and_regular_nodes(self):
+        for policy in ("dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer"):
+            with self.subTest(policy=policy):
+                proxy = dict(node("explicit", 443), server="proxy.example.invalid", **{"ip-version": policy})
+                cfg = build_mihomo_config([proxy], None, 7890, 9090,
+                                         [dict(proxy, name="extra")])
+                self.assertEqual([p["ip-version"] for p in cfg["proxies"]], [policy, policy])
+
+    def test_domain_front_gets_ipv4_resolution_without_forcing_ipv6_literal_fronts(self):
+        nodes = [dict(node("domain", 443), server="proxy.example.invalid"),
+                 dict(node("ipv6", 443), server="2001:db8::1"),
+                 dict(node("bracketed", 443), server="[2001:db8::2]"),
+                 node("ipv4", 443)]
+        cfg = build_mihomo_config([], None, 7890, 9090, nodes)
+        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4")
+        for p in cfg["proxies"][1:]:
+            self.assertNotIn("ip-version", p)
+
+
+class CurrentFrontGroupTests(unittest.TestCase):
+    def test_shared_fronts_once_stale_markers_excluded_and_direct_preserved(self):
+        a = node(f"5% {FRONT_MARKER} tu5-racknerd", 1, "tuic")
+        b = node(f"15% {FRONT_MARKER} ordinary", 2)
+        unused = node(f"{FRONT_MARKER} unused", 3)
+        backends = [dict(node(f"静态 {i}", 10 + i), **{"dialer-proxy": p["name"]})
+                    for i, p in enumerate([a, b, a])]
+        ini = parse_ini("[custom]\ncustom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)`[]DIRECT\n"
+                        "custom_proxy_group=🚪 链式前置分组`select`racknerd\n")
+        proxies = [a, b, unused] + backends
+        doc = {"proxies": proxies, "proxy-groups": build_proxy_groups(proxies, ini)}
+        other_before = copy.deepcopy(doc["proxy-groups"][1])
+        stats = fill_current_front_groups(doc, ini)
+        self.assertEqual(doc["proxy-groups"][0], {"name": "⏩ 本轮前置分组", "type": "select",
+                                                 "proxies": [a["name"], b["name"], "DIRECT"]})
+        self.assertEqual(stats["current_front_members"], 2)
+        self.assertEqual(doc["proxy-groups"][1], other_before)
+        self.assertEqual(front_group_from_ini(ini), "🚪 链式前置分组")
+        before = copy.deepcopy(doc)
+        fill_current_front_groups(doc, ini)
+        self.assertEqual(doc, before)
+
+    def test_no_active_front_keeps_explicit_policies_or_reject_placeholder(self):
+        for policy, expected in (("`[]DIRECT", ["DIRECT"]), ("`[]REJECT", ["REJECT"]), ("", ["REJECT"])):
+            with self.subTest(policy=policy):
+                ini = parse_ini("[custom]\ncustom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)" + policy)
+                doc = {"proxies": [], "proxy-groups": build_proxy_groups([], ini)}
+                self.assertEqual(fill_current_front_groups(doc, ini)["current_front_members"], 0)
+                self.assertEqual(doc["proxy-groups"][0]["proxies"], expected)
+
+    def test_group_is_only_created_by_ini_and_udp_backends_do_not_add_fronts(self):
+        front = node("racknerd", 1, "tuic")
+        udp = dict(node("静态 udp", 2, "tuic"), **{"dialer-proxy": front["name"]})
+        ini = parse_ini("[custom]\ncustom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)`[]DIRECT")
+        doc = {"proxies": [front, udp], "proxy-groups": build_proxy_groups([front, udp], ini)}
+        self.assertEqual(fill_current_front_groups(doc, ini)["current_front_members"], 0)
+        self.assertEqual(doc["proxy-groups"][0]["proxies"], ["DIRECT"])
+        doc["proxy-groups"] = []
+        fill_current_front_groups(doc, parse_ini("[custom]"))
+        self.assertEqual(doc["proxy-groups"], [])
+
+
+class PublishedAddressFamilyTests(unittest.TestCase):
+    def test_ipv6_entries_override_disabled_template_without_changing_dns_or_nodes(self):
+        proxy = dict(node("IPv6 front", 443, "tuic"), server="2001:db8::1")
+        doc = {"proxies": [proxy], "ipv6": False, "dns": {"enable": True, "ipv6": False}}
+        original = copy.deepcopy(doc)
+        stats = ensure_ipv6_entries(doc)
+        self.assertTrue(doc["ipv6"])
+        self.assertEqual(doc["dns"], original["dns"])
+        self.assertEqual(doc["proxies"], original["proxies"])
+        self.assertEqual(stats["ipv6_entry_nodes"], 1)
+
+    def test_ipv4_only_output_keeps_template_setting(self):
+        for settings in ({}, {"ipv6": False}, {"ipv6": True}):
+            doc = {"proxies": [node("IPv4 front", 443)], **settings}
+            before = copy.deepcopy(doc)
+            self.assertEqual(ensure_ipv6_entries(doc)["ipv6_entry_nodes"], 0)
+            self.assertEqual(doc, before)
+
+    def test_explicit_ipv6_domain_policy_is_usable_in_output(self):
+        doc = {"ipv6": False, "proxies": [dict(node("domain", 443), server="example.invalid",
+                                                **{"ip-version": "ipv6"})]}
+        self.assertEqual(ensure_ipv6_entries(doc)["ipv6_entry_nodes"], 1)
+        self.assertTrue(doc["ipv6"])
+
+
+class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_round_marks_actual_front_and_reapply_preserves_chain(self):
+        self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
+        tuic = dict(node("tu5-racknerd", 100, "tuic"), server="2001:4860::1")
+        anytls = dict(node("anytls-racknerd", 200, "anytls"), server="2001:4860::1")
+        ordinary, back = node("ordinary", 300), node("静态 backend", 400)
+        ps = [tuic, anytls, ordinary, back]
+        ini = ("[custom]\ncustom_proxy_group=自建`select`racknerd\n"
+               "custom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)`[]DIRECT\n"
+               "custom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n")
+        working = anytls
+
+        def stage(checker, nodes, front=None):
+            return {dedup_key(p): {"connected": front is None or dedup_key(front) == dedup_key(working),
+                "connectivity_skipped": front is None and checker.cfg.skips_connectivity(p),
+                "measured": True, "score": 90 if checker.cfg.skips_connectivity(p) else 5,
+                "delay_ms": 50, "front_key": dedup_key(front) if front else None} for p in nodes}
+
+        async def write(cfg, doc):
+            Path(cfg.output_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(cfg.output_path).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+
+        def read_doc():
+            return yaml.safe_load(Path(self.cfg.output_path).read_text(encoding="utf-8"))
+
+        def group_members(doc):
+            return next(g["proxies"] for g in doc["proxy-groups"] if "本轮前置" in g["name"])
+
+        with patch.object(pipeline, "fetch_subscription", AsyncMock(side_effect=lambda *a: copy.deepcopy(ps))), \
+             patch.object(pipeline, "fetch_text", AsyncMock(side_effect=lambda *a: ini)), \
+             patch.object(pipeline.converter_mod, "fetch_base", AsyncMock(return_value={"ipv6": False, "dns": {"ipv6": False}})), \
+             patch.object(MihomoChecker, "_run_stage", stage), \
+             patch.object(pipeline, "_write_output", side_effect=write):
+            report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
+            self.assertTrue(report["ok"], report)
+            doc = read_doc()
+            by_port = {p["port"]: p for p in doc["proxies"]}
+            marked = by_port[anytls["port"]]["name"]
+            self.assertTrue(marked.startswith(f"90% {FRONT_MARKER} "))
+            self.assertNotIn(FRONT_MARKER, by_port[tuic["port"]]["name"])
+            self.assertEqual(by_port[back["port"]]["dialer-proxy"], marked)
+            self.assertEqual(report["tested_chains"], [{"node": by_port[back["port"]]["name"], "front": marked}])
+            self.assertIn(marked, next(g for g in doc["proxy-groups"] if g["name"] == "自建")["proxies"])
+            self.assertEqual(group_members(doc), [marked, "DIRECT"])
+            self.assertEqual(report["current_front_members"], 1)
+            self.assertTrue(doc["ipv6"])
+            self.assertFalse(doc["dns"]["ipv6"])
+
+            ini = ini.replace("⏩ 本轮前置分组", "🚪 本轮前置分组")
+            reapply = await pipeline.reapply_rules(self.cfg, pipeline.ServiceState())
+            self.assertTrue(reapply["ok"], reapply)
+            self.assertEqual(read_doc()["proxies"], doc["proxies"])
+            self.assertEqual(group_members(read_doc()), [marked, "DIRECT"])
+            self.assertEqual(reapply["current_front_groups"], "🚪 本轮前置分组")
+            self.assertTrue(read_doc()["ipv6"])
+            self.assertFalse(read_doc()["dns"]["ipv6"])
+
+            # A new round, even from previously generated names, clears stale markers.
+            ps = doc["proxies"]
+            working = tuic
+            report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
+            self.assertTrue(report["ok"], report)
+            by_port = {p["port"]: p for p in read_doc()["proxies"]}
+            self.assertIn(FRONT_MARKER, by_port[tuic["port"]]["name"])
+            self.assertNotIn(FRONT_MARKER, by_port[anytls["port"]]["name"])
+            self.assertEqual(by_port[back["port"]]["dialer-proxy"], by_port[tuic["port"]]["name"])
+            self.assertEqual(group_members(read_doc()), [by_port[tuic["port"]]["name"], "DIRECT"])
+
+            # If no complete chain works, no front receives the marker.
+            working = node("unavailable", 999)
+            report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(report["tested_chains"], [])
+            self.assertEqual(report["static_nodes_out"], 0)
+            self.assertTrue(all(FRONT_MARKER not in p["name"] for p in read_doc()["proxies"]))
+            self.assertEqual(group_members(read_doc()), ["DIRECT"])

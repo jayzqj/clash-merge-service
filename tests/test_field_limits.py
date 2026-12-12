@@ -58,6 +58,7 @@ class FieldLimitWebTests(unittest.TestCase):
         self.addCleanup(self.client.close)
         self.client.auth = (web.ADMIN_USER, "preview")
         self.client.headers["X-Requested-With"] = "XMLHttpRequest"
+        self.assertEqual(self.client.get('/api/config').status_code, 200)
 
     def test_overlong_url_rejected(self):
         resp = self.client.put("/api/config", json={"run_now": False,

@@ -13,6 +13,8 @@ The published YAML is served by THIS process at
 the token lives in ``subscription.token`` next to config.json. nginx
 only reverse-proxies that path, it never serves the file statically.
 The Windows launcher additionally enables local session authentication.
+POST/DELETE /api/subscriptions use a separate persistent cookie credential;
+the authenticated admin UI supplies it to the browser and API examples.
 """
 from __future__ import annotations
 
@@ -26,20 +28,22 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
+import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
 from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
 from app import runtime
-from app.node_links import import_source, is_node_source, normalize_links, MAX_SOURCE_LENGTH, PROTOCOLS
+from app.node_links import import_source, import_sources, is_node_source, normalize_links, source_identity, MAX_SOURCE_LENGTH, PROTOCOLS
 
 log = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
 DESKTOP_EXIT = None
+SUBSCRIPTION_API_COOKIE = "clash_merge_source_auth"
 
 ADMIN_USER = os.environ.get("ADMIN_USER", "jayzqj")
 _admin_password = os.environ.get("ADMIN_PASSWORD", "")
@@ -192,6 +196,7 @@ def _start_run() -> bool:
 async def lifespan(app: FastAPI):
     global CFG, STATE
     CFG = Config.load()
+    runtime.ensure_subscription_api_token(CFG.path.parent)
     if not runtime.desktop_mode():
         # Desktop sets this in desktop.prepare_data().
         os.environ["CLASH_MERGE_SUB_TOKEN"] = runtime.ensure_subscription_token(CFG.path.parent)
@@ -307,6 +312,28 @@ def _state() -> ServiceState:
     return STATE
 
 
+def _subscription_api_token() -> str:
+    try:
+        return runtime.ensure_subscription_api_token(_cfg().path.parent)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=503, detail="订阅源接口 Cookie 凭据不可用") from None
+
+
+def _check_subscription_api_auth(request: Request) -> str:
+    token = request.cookies.get(SUBSCRIPTION_API_COOKIE, "")
+    if not runtime.valid_token(token) or not secrets.compare_digest(token, _subscription_api_token()):
+        raise HTTPException(status_code=401, detail="缺少或无效的订阅源接口 Cookie")
+    return "subscription-api"
+
+
+def _set_subscription_api_cookie(response, request: Request, token: str) -> None:
+    response.set_cookie(SUBSCRIPTION_API_COOKIE, token, path="/api/subscriptions",
+                        httponly=True, samesite="strict",
+                        secure=request.url.scheme == "https" or (
+                            not runtime.desktop_mode() and bool(runtime.public_base())))
+    response.headers["Cache-Control"] = "no-store"
+
+
 @app.get("/health")
 async def health():
     return {"ok": True, "running": _state().running}
@@ -315,7 +342,9 @@ async def health():
 @app.get("/admin")
 async def admin_page(request: Request, _user: str = Depends(_check_auth)):
     nonce = getattr(request.state, "csp_nonce", "") or secrets.token_urlsafe(16)
-    return HTMLResponse(_admin_html(nonce))
+    response = HTMLResponse(_admin_html(nonce))
+    _set_subscription_api_cookie(response, request, _subscription_api_token())
+    return response
 
 
 _ADMIN_HTML: tuple[str, str] | None = None
@@ -356,17 +385,18 @@ async def api_status(summary: bool = False, _user: str = Depends(_check_auth)):
 
 
 @app.get("/api/config")
-async def api_get_config(summary: bool = False, _user: str = Depends(_check_auth)):
+async def api_get_config(request: Request, summary: bool = False, _user: str = Depends(_check_auth)):
     view = _cfg().public_view()
     if summary:
-        from app.node_links import is_node_source
         for source in view.get('subscriptions', []):
             value = source.get('url', '')
-            source['url'] = '本地节点配置 / 分享链接' if is_node_source(value) else value[:160] + ('…' if len(value)>160 else '')
+            source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
+            source['url'] = value[:160] + ('…' if len(value) > 160 else '')
     view["available_protocols"] = sorted(set(((_state().last_run or {}).get("protocols_seen", [])))
         | set(view.get("excluded_protocols", []))
         | PROTOCOLS)
     view["subscription_url"] = runtime.subscription_url()
+    view["v2rayn_subscription_url"] = runtime.subscription_url("v2rayn")
     view["desktop"] = {"enabled": runtime.desktop_mode()}
     if runtime.desktop_mode():
         from app.resources import resource_recommendation
@@ -374,7 +404,11 @@ async def api_get_config(summary: bool = False, _user: str = Depends(_check_auth
                                data_dir=str(runtime.desktop_data_dir()),
                                core_available=Path(_cfg().data["mihomo_bin"]).is_file(),
                                resources=await asyncio.to_thread(resource_recommendation))
-    return view
+    token = _subscription_api_token()
+    view["subscription_api_auth"] = {"cookie_name": SUBSCRIPTION_API_COOKIE, "cookie_value": token}
+    response = JSONResponse(view)
+    _set_subscription_api_cookie(response, request, token)
+    return response
 
 
 @app.get("/desktop/open")
@@ -389,8 +423,7 @@ async def desktop_open(token: str):
     return response
 
 
-@app.get("/subscription/{token}/jay_filtered.yaml")
-async def subscription(token: str):
+def _subscription_output(token: str) -> Path:
     expected = os.environ.get("CLASH_MERGE_SUB_TOKEN", "")
     if (not runtime.valid_token(expected)
             or not secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))):
@@ -401,9 +434,35 @@ async def subscription(token: str):
     output = Path(cfg.output_path)
     if not output.is_file():
         raise HTTPException(status_code=404, detail="尚未生成订阅，请添加订阅源并完成一轮检测")
+    return output
+
+
+@app.get("/subscription/{token}/jay_filtered.yaml")
+async def subscription(token: str):
+    output = _subscription_output(token)
     return FileResponse(output, media_type="application/yaml",
                         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                  "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/subscription/{token}/jay_filtered.txt")
+def v2rayn_subscription(token: str):
+    from app.v2rayn import export_subscription
+
+    output = _subscription_output(token)
+    try:
+        doc = yaml.safe_load(output.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("proxies"), list):
+            raise ValueError("invalid published document")
+        content, count, skipped = export_subscription(doc)
+    except (OSError, ValueError, yaml.YAMLError):
+        raise HTTPException(status_code=503, detail="无法读取已发布订阅", headers={"Cache-Control": "no-store"}) from None
+    if not count and skipped:
+        raise HTTPException(status_code=422, detail="已发布节点均无法转换为 v2rayN 分享链接（协议、参数或前置链路不兼容）",
+                            headers={"Cache-Control": "no-store"})
+    return PlainTextResponse(content, headers={"Cache-Control": "no-store",
+                             "X-Subscription-Nodes": str(count),
+                             "X-Subscription-Skipped": str(sum(skipped.values()))})
 
 
 class AutorunIn(BaseModel):
@@ -489,8 +548,19 @@ class SubscriptionPatch(BaseModel):
 
 
 class SubscriptionIn(SubscriptionPatch):
+    run_now: bool = Field(default=False, strict=True)
     url: str = Field(min_length=1, max_length=MAX_SOURCE_LENGTH)
     name: str = Field(default="", max_length=100)
+
+
+class SubscriptionDelete(BaseModel):
+    url: str = Field(min_length=1, max_length=MAX_SOURCE_LENGTH)
+
+
+def _saved_sources_response(**extra) -> dict:
+    return {"ok": True, "run_started": False, "saved_only": True,
+            "next_run": _state().next_run,
+            "note": "已保存，下轮执行时使用新订阅源列表", **extra}
 
 
 def _changed_response(**extra) -> dict:
@@ -582,27 +652,67 @@ async def api_put_config(body: SettingsIn, request: Request,
 
 @app.post("/api/subscriptions")
 async def api_add_subscription(body: SubscriptionIn,
-                               _user: str = Depends(_check_auth)):
+                               _user: str = Depends(_check_subscription_api_auth)):
     cfg = _cfg()
     if len(cfg.subscriptions) >= MAX_SUBSCRIPTIONS:
         raise HTTPException(status_code=400,
                             detail=f"订阅源数量已达上限 {MAX_SUBSCRIPTIONS}")
     try:
-        url, imported = import_source(body.url)
+        urls, imported = import_sources(body.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    if any(s.get("url") == url for s in cfg.subscriptions):
-        raise HTTPException(status_code=400, detail="subscription already exists")
-    cfg.data.setdefault("subscriptions", []).append(
-        {"id": cfg.new_subscription_id(), "url": url,
-         "name": body.name.strip(), "enabled": True})
+    if len(cfg.subscriptions) + len(urls) > MAX_SUBSCRIPTIONS:
+        raise HTTPException(status_code=400,
+                            detail=f"新增后订阅源数量超过上限 {MAX_SUBSCRIPTIONS}，请减少地址数量")
+    existing = {source_identity(s.get("url", "")) for s in cfg.subscriptions}
+    for index, url in enumerate(urls, 1):
+        identity = source_identity(url)
+        if identity in existing:
+            raise HTTPException(status_code=400,
+                                detail=f"第 {index} 个来源与已保存来源或本次输入重复，请移除重复项后重试")
+        existing.add(identity)
+    sources = [{"id": cfg.new_subscription_id(), "url": url,
+                "name": body.name.strip(), "enabled": True} for url in urls]
+    cfg.data.setdefault("subscriptions", []).extend(sources)
     cfg.save()
+    imported["added_subscriptions"] = len(sources)
+    if not body.run_now:
+        return _saved_sources_response(**imported)
     reschedule(_state(), cfg)
     return {**_changed_response(), **imported}
 
 
+@app.delete("/api/subscriptions")
+async def api_delete_subscription_source(body: SubscriptionDelete,
+                                         _user: str = Depends(_check_subscription_api_auth)):
+    """Remove a source by content; never trigger a run or change its schedule."""
+    try:
+        url, _ = import_source(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    cfg = _cfg()
+    identity = source_identity(url)
+    remaining = [s for s in cfg.subscriptions
+                 if source_identity(s.get("url", "")) != identity]
+    deleted = len(cfg.subscriptions) - len(remaining)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到该订阅源")
+    cfg.data["subscriptions"] = remaining
+    cfg.save()
+    return _saved_sources_response(deleted_subscriptions=deleted)
+
+
+@app.get("/api/subscriptions/{sub_id}")
+async def api_get_subscription(sub_id: str, _user: str = Depends(_check_auth)):
+    source = next((s for s in _cfg().subscriptions if s.get("id") == sub_id), None)
+    if source is None:
+        raise HTTPException(status_code=404, detail="subscription not found")
+    return source
+
+
 @app.delete("/api/subscriptions/{sub_id}")
 async def api_delete_subscription(sub_id: str,
+                                  run_now: bool = False,
                                   _user: str = Depends(_check_auth)):
     cfg = _cfg()
     before = len(cfg.subscriptions)
@@ -611,6 +721,8 @@ async def api_delete_subscription(sub_id: str,
     if len(cfg.subscriptions) == before:
         raise HTTPException(status_code=404, detail="subscription not found")
     cfg.save()
+    if not run_now:
+        return _saved_sources_response(deleted_subscriptions=before - len(cfg.subscriptions))
     reschedule(_state(), cfg)
     return _changed_response()
 
@@ -628,7 +740,8 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
             url, imported = import_source(body.url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        if any(s.get("url") == url and s is not target
+        identity = source_identity(url)
+        if any(s is not target and source_identity(s.get("url", "")) == identity
                for s in cfg.subscriptions):
             raise HTTPException(status_code=400, detail="subscription already exists")
         target["url"] = url

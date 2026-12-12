@@ -6,6 +6,7 @@ exact front, so client selection cannot silently change the tested chain.
 from __future__ import annotations
 
 import logging
+import ipaddress
 import re
 import os
 import shutil
@@ -37,6 +38,11 @@ INFO_TIMEOUT = 30
 # Each node must pass a strict majority of all configured samples.
 DELAY_URL = "https://cp.cloudflare.com/generate_204"
 MAX_FRONT_CANDIDATES = 8
+RACKNERD_PROTOCOL_PRIORITY = {"tuic": 0, "anytls": 1, "hysteria2": 2, "vless": 3}
+
+
+def is_racknerd(proxy):
+    return "racknerd" in str(proxy.get("name", "")).casefold()
 
 
 def diversify_fronts(candidates, results):
@@ -120,9 +126,21 @@ def build_mihomo_config(proxies: list[dict], front_name: str | None,
     """``extra_proxies`` (e.g. the configured check front) are added
     to the config so ``dialer-proxy`` can reference them, but are
     NOT put in the selector group and are never checked."""
+    def copy_for_check(proxy):
+        node = dict(proxy)
+        host = str(node.get("server", ""))
+        if host and "ip-version" not in node:
+            try:
+                ipaddress.ip_address(host.strip("[]"))
+            except ValueError:
+                # Preserve IPv4 resolution for domain-based gateways without
+                # blocking proxies whose entry address is an IPv6 literal.
+                node["ip-version"] = "ipv4"
+        return node
+
     cfg_proxies = []
     for p in proxies:
-        node = dict(p)
+        node = copy_for_check(p)
         # Never inherit a dialer-proxy from the source: by default
         # every node (backend included) is checked direct.
         node.pop("dialer-proxy", None)
@@ -133,7 +151,7 @@ def build_mihomo_config(proxies: list[dict], front_name: str | None,
                 node["dialer-proxy"] = front_name
         cfg_proxies.append(node)
     for p in (extra_proxies or []):
-        cfg_proxies.append(dict(p))
+        cfg_proxies.append(copy_for_check(p))
     # NOTE: the rule MUST send traffic through the selector group.
     # An earlier version used ["MATCH,DIRECT"] here, which silently
     # routed every check straight out of the VPS: the PUT that
@@ -147,9 +165,9 @@ def build_mihomo_config(proxies: list[dict], front_name: str | None,
         "mixed-port": mixed_port,
         "external-controller": f"127.0.0.1:{controller_port}",
         "allow-lan": False,
-        # The Bright Data gateway is only reachable over IPv4 from
-        # the VPS; IPv6 resolution would make direct checks flaky.
-        "ipv6": False,
+        # Disabling this rejects IPv6 entry addresses even on IPv6-capable
+        # hosts. Domain gateway resolution is controlled per proxy above.
+        "ipv6": True,
         "log-level": "warning",
         "proxies": cfg_proxies,
         "proxy-groups": [
@@ -197,7 +215,7 @@ class MihomoChecker:
         self.summary = {}
         self.connection_samples = {}
         self.progress = lambda **values: None
-        # Assigned by the backend stage after this round has verified the front.
+        # Assigned by the backend stage; the entire chain must pass before use.
         self.check_front: dict | None = None
 
     def _controller(self, path: str) -> str:
@@ -434,9 +452,10 @@ class MihomoChecker:
             raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
         results = {}
         try:
-            # Keyword-matched nodes skip connectivity sampling (never passed to
-            # connection_batch) and count as connected; they only get scored.
-            skipped = {p["name"] for p in shard if self.cfg.skips_connectivity(p)}
+            # The keyword exemption applies only to independent node checks.
+            # A backend must verify the whole chain, even if its name matches.
+            skipped = {p["name"] for p in shard
+                       if front is None and self.cfg.skips_connectivity(p)}
             tested = [p for p in shard if p["name"] not in skipped]
             passed = checker.connection_batch(tested) if tested else {}
             log.info("worker %d: connectivity passed %d/%d, skipped %d; front=%s", worker_id,
@@ -459,7 +478,9 @@ class MihomoChecker:
                     rec["front_key"] = dedup_key(front)
                 if connected:
                     rec.update(checker.check_one(p, count_failure=not skip))
-                    rec.update(checker.check_cloudflare(p, rec.get("exit_ip")))
+                    check_cf = getattr(type(checker), "check_cloudflare", None)
+                    if check_cf:
+                        rec.update(check_cf(checker, p, rec.get("exit_ip")))
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
@@ -471,8 +492,9 @@ class MihomoChecker:
             return results
         finally:
             checker.stop()
-            if checker.cf_client is not None:
-                checker.cf_client.close()
+            cf_client = getattr(checker, "cf_client", None)
+            if cf_client is not None:
+                cf_client.close()
 
     def _run_stage(self, proxies, front=None):
         if not proxies:
@@ -493,23 +515,35 @@ class MihomoChecker:
         score_units = (int(bool(self.cfg.data.get("purity_enabled", True)))
                        + int(bool(self.cfg.data.get("cloudflare_enabled", True))))
         units = int(self.cfg.data.get("connectivity_rounds", 3)) + score_units
-        self.progress(total=sum(score_units if self.cfg.skips_connectivity(p) else units
-                                for p in proxies),
-                      phase="检测普通节点")
         direct = [p for p in proxies if not is_backend(p) or is_udp(p)]
         backends = [p for p in proxies if is_backend(p) and not is_udp(p)]
+        self.progress(total=sum(score_units if self.cfg.skips_connectivity(p) else units for p in direct)
+                      + len(backends) * units, phase="检测普通节点")
         results = self._run_stage(direct)
-        # Prefer fronts eligible for publication. Scores cannot prevent the
-        # backend connectivity test; dependency filtering happens later.
-        # A node that skipped connectivity was never verified: never a front.
+        # RackNerd is preferred even when exempt from independent sampling:
+        # its availability as a front is established by the full backend chain.
+        # Other fallback fronts must have actually passed this round's probes.
         candidates = [p for p in direct if not is_backend(p) and results[dedup_key(p)].get("connected")
-                      and not results[dedup_key(p)].get("connectivity_skipped")]
+                      and (is_racknerd(p) or not results[dedup_key(p)].get("connectivity_skipped"))]
         scored = apply_history(self.cfg, direct, results)
         eligible, _ = filter_by_purity(self.cfg, candidates, scored)
         eligible_keys = {dedup_key(p) for p in eligible}
-        candidates.sort(key=lambda p: (dedup_key(p) not in eligible_keys,
-                                       results[dedup_key(p)].get("delay_ms", 10**9)))
-        candidates = diversify_fronts(candidates, results)
+
+        def quality(p):
+            return (dedup_key(p) not in eligible_keys,
+                    results[dedup_key(p)].get("delay_ms") or float("inf"))
+
+        preferred = [p for p in candidates if is_racknerd(p)]
+        preferred.sort(key=lambda p: (RACKNERD_PROTOCOL_PRIORITY.get(
+            str(p.get("type", "")).lower(), len(RACKNERD_PROTOCOL_PRIORITY)), *quality(p)))
+        fallback = sorted((p for p in candidates if not is_racknerd(p)), key=quality)
+        # Do not diversify or cap RackNerd: even protocols on the same host
+        # must be exhausted in priority order before using an ordinary front.
+        candidates = preferred + diversify_fronts(fallback, results)
+        # A filtered-out front would also remove every backend pinned to it.
+        # Preserve the priority order among publishable fronts first; only
+        # test the remaining ones if those chains all fail (or none qualify).
+        candidates.sort(key=lambda p: dedup_key(p) not in eligible_keys)
         self.summary = {"front_candidates": [p["name"] for p in candidates],
                         "connectivity_rounds": self.cfg.data.get("connectivity_rounds", 3),
                         "connectivity_url": self.cfg.data.get("connectivity_url") or DELAY_URL,
@@ -518,9 +552,8 @@ class MihomoChecker:
         for index, front in enumerate(candidates):
             if not pending:
                 break
-            self.progress(add_total=sum(
-                score_units if self.cfg.skips_connectivity(p) else units for p in pending)
-                          if index else 0, phase="检测静态节点链路")
+            self.progress(add_total=len(pending) * units if index else 0,
+                          phase="检测静态节点链路")
             checked = self._run_stage(pending, front)
             results.update(checked)
             pending = [p for p in pending if not checked[dedup_key(p)].get("connected")]

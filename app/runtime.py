@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 TOKEN_FILE = "subscription.token"
+SUBSCRIPTION_API_TOKEN_FILE = "subscription-api.token"
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,128}")
 
 
@@ -49,9 +50,18 @@ def valid_token(token: str) -> bool:
 def ensure_subscription_token(directory) -> str:
     """Read ``<directory>/subscription.token``, creating it (mode 0600)
     on first start. The token is the only secret in the subscription URL."""
+    return _ensure_token(directory, TOKEN_FILE)
+
+
+def ensure_subscription_api_token(directory) -> str:
+    """A separate, persistent 256-bit credential for source add/delete cookies."""
+    return _ensure_token(directory, SUBSCRIPTION_API_TOKEN_FILE)
+
+
+def _ensure_token(directory, filename) -> str:
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / TOKEN_FILE
+    path = directory / filename
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -72,13 +82,14 @@ def public_base() -> str:
     return base if re.fullmatch(r"https://[^/\s?#@]+", base) else ""
 
 
-def subscription_url() -> str:
+def subscription_url(format: str = "clash") -> str:
     """Full private subscription URL, or "" when it cannot be built."""
+    filename = {"clash": "jay_filtered.yaml", "v2rayn": "jay_filtered.txt"}[format]
     token = os.environ.get("CLASH_MERGE_SUB_TOKEN", "")
     base = desktop_url() if desktop_mode() else public_base()
     if not base or not valid_token(token):
         return ""
-    return base + "/subscription/" + token + "/jay_filtered.yaml"
+    return base + "/subscription/" + token + "/" + filename
 
 
 def defaults_for_platform(defaults: dict) -> dict:

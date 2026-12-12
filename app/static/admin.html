@@ -137,12 +137,29 @@ td.empty{padding:14px 10px}
 .source-name{min-width:120px;max-width:200px}
 .source-title{font-weight:600;overflow-wrap:anywhere}
 .source-id{color:var(--ink-3);font:11px var(--mono);overflow-wrap:anywhere;margin-top:3px}
+.source-preview{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0 8px;max-height:7.5em;overflow:auto}
+#sourceContent{max-height:360px;overflow:auto;color:var(--ink-2)}
+.add-actions{display:flex;flex-direction:column;justify-content:center;gap:8px}
 
 /* ---- controls ---- */
 .btn{font:inherit;font-size:13px;color:var(--ink);background:#14213a;border:1px solid var(--line-hi);border-radius:7px;
   padding:7px 14px;cursor:pointer;white-space:nowrap;transition:border-color .15s,background .15s}
 .btn:hover{border-color:var(--accent);background:#182a48}
 .btn:active{transform:translateY(1px)}
+.btn.icon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:5px;color:var(--accent-hi)}
+.btn.icon svg{width:18px;height:18px}
+.api-docs{width:min(800px,calc(100% - 24px));max-height:calc(100dvh - 32px);padding:0;
+  border:1px solid var(--line-hi);border-radius:var(--r);background:var(--panel);color:var(--ink);box-shadow:0 24px 80px #0008}
+.api-docs::backdrop{background:rgba(0,0,0,.7)}
+.api-docs .ph{position:sticky;top:0;z-index:2;background:var(--panel)}
+.api-docs .ph .actions-row{margin-left:auto}
+.api-docs .pb{gap:14px}
+.api-docs p{margin:0}
+.api-docs h3{color:var(--ink);font-size:14px;letter-spacing:0}
+.api-docs code{overflow-wrap:anywhere}
+.api-docs td:first-child,.api-docs td:nth-child(2){white-space:nowrap;overflow-wrap:normal}
+.api-docs .code{color:var(--ink-2);border:1px solid var(--line);border-radius:8px;background:var(--field)}
+.api-docs .scroll{max-height:none}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600;
   box-shadow:0 0 18px rgba(53,200,244,.28)}
 .btn.primary:hover{background:var(--accent-hi);border-color:var(--accent-hi)}
@@ -243,9 +260,14 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
     <div><h1>Clash 合并订阅 · 管理</h1><div class="brand-sub">MERGE CONTROL CONSOLE</div></div>
   </div>
   <div class="addr">
-    <div class="addr-label"><span>最终地址</span><small id="finalUrlHint">正在读取配置</small></div>
+    <div class="addr-label"><span>Clash 订阅地址</span><small id="finalUrlHint">正在读取配置</small></div>
     <code id="finalUrl">加载中…</code>
     <button type="button" class="btn sm" id="btnCopy">复制</button>
+  </div>
+  <div class="addr">
+    <div class="addr-label"><span>v2rayN 订阅地址</span><small>仅兼容节点；跳过依赖前置链路的节点，不含分组和规则</small></div>
+    <code id="v2raynUrl">加载中…</code>
+    <button type="button" class="btn sm" id="btnCopyV2rayn">复制</button>
   </div>
   <div class="top-right">
     <span class="pill big" id="statePill" role="status"><i class="dot" aria-hidden="true"></i><span id="stateLabel">加载中…</span></span>
@@ -273,7 +295,7 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
     <label class="opt"><input type="checkbox" id="autorun"><span class="opt-body"><span class="opt-title">开机启动（当前用户登录后）</span><span class="opt-desc">启动到系统托盘，不自动打开浏览器；双击托盘图标可打开配置页面。</span></span></label>
     <button type="button" class="btn" id="btnAutorun">保存开机启动设置</button>
     <div id="desktopMsg" class="msg" aria-live="polite"></div>
-    <p class="hint">检测从本机网络发起。若 Clash Verge 开启 TUN，流量仍可能被接管；请在客户端为 clash-merge-mihomo.exe 配置直连规则，或检测时关闭 TUN。静态 TCP 节点自动选择已测通的前置，输出固定为本轮验证通过的链路。</p>
+    <p class="hint">检测从本机网络发起。若 Clash Verge 开启 TUN，流量仍可能被接管；请在客户端为 clash-merge-mihomo.exe 配置直连规则，或检测时关闭 TUN。静态 TCP 节点优先使用 RackNerd 前置，输出固定为本轮验证通过的链路，使用中的前置名称带【本轮前置】。</p>
     <p class="hint">关闭浏览器后任务继续运行；从托盘选择“退出”才停止程序。电脑关机或睡眠时不检测，唤醒后仅在允许时段执行。此处订阅地址仅供本机客户端使用。</p>
   </div>
 </section>
@@ -292,11 +314,26 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
 </section>
 
 <section class="panel span-8">
-  <div class="ph"><span class="tag">02 SOURCES</span><h2>订阅源</h2><span class="meta" id="subCount"></span></div>
+  <div class="ph"><span class="tag">02 SOURCES</span><h2>订阅源</h2>
+    <button type="button" class="btn icon" id="btnSubscriptionApi" title="订阅源接口文档" aria-label="查看订阅源接口文档" aria-haspopup="dialog" aria-controls="subscriptionApiDialog">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>
+    </button><span class="meta" id="subCount"></span></div>
   <div class="pb">
     <div class="scroll" role="region" aria-label="订阅源列表" tabindex="0">
       <table id="subsTable"><thead><tr><th>名称 / ID</th><th>来源摘要</th><th>状态</th><th>操作</th></tr></thead>
       <tbody id="subs"></tbody></table>
+    </div>
+    <div id="sourceViewer" class="readout" hidden>
+      <div class="split">
+        <strong id="sourceTitle">来源内容</strong>
+        <div class="actions-row">
+          <button type="button" class="btn sm" id="btnCopySource" disabled>复制内容</button>
+          <button type="button" class="btn sm" id="btnCloseSource">收起</button>
+        </div>
+      </div>
+      <p class="hint">显示已保存的完整订阅地址或本地节点配置。</p>
+      <pre id="sourceContent" class="code scroll" tabindex="0" aria-label="完整来源内容"></pre>
+      <div id="sourceMsg" class="msg" aria-live="polite"></div>
     </div>
     <div id="nameEditor" class="readout" hidden>
       <div class="f">
@@ -314,9 +351,10 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
     </div>
     <div class="f">
       <label for="newUrl">新增订阅地址或节点配置（必填）</label>
-      <div class="add-row"><textarea id="newUrl" rows="6" maxlength="1048576" placeholder="粘贴 https://… 订阅地址、分享链接，或 proxies: YAML / JSON 节点配置" autocomplete="off" spellcheck="false"></textarea>
-      <button type="button" class="btn" id="btnAddSub">新增并立即执行</button></div>
-      <small>支持分享链接（用 | 或换行分隔）、Clash YAML/JSON 单节点、节点数组、完整 proxies 配置，以及 Base64 和 Markdown 代码块。自动提取有效节点并提示跳过数量，保留完整连接参数。节点配置最多 1,048,576 字符、5000 个有效节点；订阅地址最多 2048 字符。全部在本机解析并执行相同检测。</small>
+      <div class="add-row"><textarea id="newUrl" rows="6" maxlength="1048576" placeholder="粘贴一条或多条 https://… 订阅地址（每行一条），或分享链接、proxies: YAML / JSON 节点配置" autocomplete="off" spellcheck="false"></textarea>
+      <div class="add-actions"><button type="button" class="btn" id="btnAddSubOnly">仅保存，不执行</button>
+        <button type="button" class="btn primary" id="btnAddSub">新增并立即执行</button></div></div>
+      <small>多条订阅地址用换行或 | 分隔，每条分别保存为一个订阅源，沿用上方名称；请与节点配置分开提交。也支持分享链接、Clash YAML/JSON、Base64 和 Markdown 代码块，自动提取有效节点并提示跳过数量。节点配置最多 1,048,576 字符、5000 个有效节点，每条订阅地址最多 2048 字符。仅保存会保留现有执行计划，下轮生效。</small>
     </div>
     <div id="subMsg" class="msg" aria-live="polite"></div>
   </div>
@@ -343,24 +381,24 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
 
     <label class="opt"><input type="checkbox" id="fetchFallback"><span>下载代理失败时直连重试（订阅与规则）</span></label>
     <h3>连通性与纯净度</h3>
-    <p class="hint">每轮必须通过连通性测试才返回，失败立即排除。评分接口故障只影响分数；已连通但未测到分数的节点仍按纯净度过滤设置处理。后置 TCP 节点自动挑选本轮可用前置，输出固定为实际测通的链路。</p>
+    <p class="hint">每轮必须通过连通性测试才返回，失败立即排除。评分接口故障只影响分数；已连通但未测到分数的节点仍按纯净度过滤设置处理。后置 TCP 节点优先尝试名称含 racknerd 的前置：TUIC → AnyTLS → Hysteria2（hy2）→ VLESS → 其他协议，全部链路失败后才从本轮已测通的普通节点中回退。</p>
     <div class="fields">
       <div class="f"><label for="connectivityUrl">连通性测试 URL</label><input type="text" id="connectivityUrl" spellcheck="false"><small>可与 Clash Verge 的延迟测试地址保持一致</small></div>
       <div class="f"><label for="connectivityTimeout">每次连通性测试超时（毫秒）</label><input type="number" id="connectivityTimeout" min="1000" max="30000"></div>
       <div class="f"><label for="connectivityRounds">每个节点连续检测次数</label><select id="connectivityRounds"><option value="3">3 次，至少通过 2 次</option><option value="5">5 次，至少通过 3 次</option></select><small>全部采样完成后按严格多数判定；同一静态节点在同一前置链路上计数。两次采样至少间隔 0.5 秒。</small></div>
       <div class="f wide"><label>排除以下协议（可多选）</label><div id="excludedProtocols" class="opts"></div><small>勾选的协议不检测、不返回。列表包含常用协议和本轮订阅实际发现的协议；未勾选表示允许。</small></div>
-      <div class="f wide"><label for="skipKeywords">跳过连通性测试的节点关键字</label><input type="text" id="skipKeywords" placeholder="例如 racknerd" autocomplete="off" spellcheck="false"><small>多个用逗号分隔，不区分大小写。名称包含任一关键字的节点不做连通性测试，直接视为连通，只检测纯净度；这类节点不会被选作后置节点的前置。留空表示全部节点都测连通性。</small></div>
+      <div class="f wide"><label for="skipKeywords">跳过连通性测试的节点关键字</label><input type="text" id="skipKeywords" placeholder="例如 racknerd" autocomplete="off" spellcheck="false"><small>多个用逗号分隔，不区分大小写。匹配的普通节点跳过独立连通性检测，直接视为连通，仍检测纯净度，但不按纯净度过滤，分数超标或未取得分数也保留。RackNerd 可优先作为前置候选，采用前必须通过静态节点的完整链路检测；其他跳过检测的节点不作为前置。静态 TCP 链路始终检测。留空表示全部节点都测连通性。</small></div>
     </div>
     <div class="opts">
       <label class="opt"><input type="checkbox" role="switch" id="purity"><span class="opt-body"><span class="opt-title">启用纯净度检测</span>
         <span class="opt-desc">本轮未测到分数时沿用历史分数；关闭此项仍检测连通性</span></span></label>
-      <label class="opt"><input type="checkbox" role="switch" id="cloudflare"><span class="opt-body"><span class="opt-title">启用 Cloudflare 风险检测</span>
-        <span class="opt-desc">通过当前节点查询 CF 风险分，显示在纯净度分数前</span></span></label>
+      <label class="opt"><input type="checkbox" role="switch" id="cfRisk"><span class="opt-body"><span class="opt-title">启用 CF 风险检测</span>
+        <span class="opt-desc">经节点出口检测 IPPure Cloudflare 风险指数；IP 不匹配或接口失败时沿用历史值</span></span></label>
       <label class="opt"><input type="checkbox" role="switch" id="delayScreen"><span class="opt-body"><span class="opt-title">检测前先做延迟筛选</span>
         <span class="opt-desc">开启时使用内核批量并发，关闭时使用受限线程池逐节点请求；两种模式都按多数通过判定</span></span></label>
     </div>
     <label class="opt"><input type="checkbox" role="switch" id="purityFilter" aria-controls="purityThresholdField"><span class="opt-body"><span class="opt-title">纯净度过滤</span>
-      <span class="opt-desc">先通过本轮连通性，再比较本轮或历史分数。仅返回分数不高于预留值的节点，没有任何分数的不返回</span></span></label>
+      <span class="opt-desc">先通过本轮连通性，再比较本轮或历史分数。仅返回分数不高于预留值的节点，没有任何分数的不返回；跳过连通性测试的节点不受此过滤限制</span></span></label>
     <div class="fields" id="purityThresholdField" hidden>
       <div class="f"><label for="purityThreshold">纯净度 预留%</label><input type="number" id="purityThreshold" min="0" max="100" step="any" inputmode="decimal" value="15" aria-describedby="purityThresholdHelp">
         <small id="purityThresholdHelp">只填 0–100 的数字，例如 15 表示保留 ≤15% 的节点，包含 15%；分数越低越好。保存后从下一轮完整检测生效；无符合条件的节点时返回空节点列表。</small></div>
@@ -378,7 +416,7 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
         <small>可在下方填写或替换前置；连接密码不回显</small></div>
     </div>
     <label class="opt"><input type="checkbox" role="switch" id="frontEnabled"><span class="opt-body"><span class="opt-title">加入自定义前置候选</span>
-      <span class="opt-desc">自动从已测通节点中选择前置；此开关仅决定是否额外测试下面的自定义候选</span></span></label>
+      <span class="opt-desc">自动优先尝试 RackNerd 前置，再回退到已测通节点；此开关仅决定是否额外测试下面的自定义候选</span></span></label>
     <div class="f"><label for="frontJson">检测前置节点 JSON（留空保持不变）</label><textarea id="frontJson" rows="4" autocomplete="off" spellcheck="false" placeholder='{"name":"检测前置","type":"socks5","server":"127.0.0.1","port":7897}'></textarea><small>填写一个完整 Clash 节点对象；检测链路应与你实际使用的前置一致。</small></div>
     <label class="opt"><input type="checkbox" id="clearFront"><span>保存时清除已配置的检测前置，并关闭前置开关</span></label>
 
@@ -436,6 +474,46 @@ input[type=text]:focus,input[type=number]:focus,input[type=time]:focus,select:fo
 
 </main>
 </div>
+
+<dialog id="subscriptionApiDialog" class="api-docs" aria-labelledby="subscriptionApiTitle" aria-describedby="subscriptionApiIntro">
+  <div class="ph"><h2 id="subscriptionApiTitle">订阅源接口文档</h2>
+    <div class="actions-row"><button type="button" class="btn sm" id="btnDownloadSubscriptionApi">下载 Markdown</button>
+      <button type="button" class="btn sm" id="btnCloseSubscriptionApi" autofocus>关闭</button></div>
+  </div>
+  <div class="pb">
+    <p id="subscriptionApiIntro">通过来源内容新增或删除订阅源，无需查询内部 ID。默认只保存，下轮执行时生效，不启动检测，也不改变现有执行计划。</p>
+    <h3>请求约定</h3>
+    <p id="subscriptionApiAuth">新增和按来源删除使用固定 Cookie 凭据，无需 HTTP Basic 用户名和密码。正在读取当前凭据…</p>
+    <p>两个接口均使用 JSON 请求体，必须携带 <code>Content-Type: application/json</code> 和 <code>X-Requested-With: XMLHttpRequest</code>。</p>
+    <p class="hint">来源（<code>url</code>）是唯一依据，名称和启停状态不影响唯一性。忽略输入首尾空白；订阅地址的路径、查询参数和令牌保持原样。本地节点按导入后的内容比较，忽略 JSON 字段顺序。批量新增遇到重复或无效来源时，整批拒绝保存。</p>
+
+    <h3>新增 · POST /api/subscriptions</h3>
+    <div class="scroll" role="region" aria-label="新增订阅源参数" tabindex="0"><table>
+      <thead><tr><th>字段</th><th>类型 / 必填</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>url</code></td><td>string / 是</td><td>HTTP(S) 订阅地址、节点分享链接或 Clash YAML/JSON。多条订阅地址用换行或 <code>|</code> 分隔，与本地节点分开提交。</td></tr>
+        <tr><td><code>name</code></td><td>string / 否</td><td>显示名称，最多 100 字符，默认空字符串；批量新增沿用同一名称。</td></tr>
+        <tr><td><code>run_now</code></td><td>boolean / 否</td><td>默认 <code>false</code>，只保存。显式传 <code>true</code> 才会尝试立即执行，仍遵守执行时段和运行锁。</td></tr>
+      </tbody>
+    </table></div>
+    <p class="hint">最多 200 个订阅源；每条订阅地址最多 2048 字符；整个输入最多 1,048,576 字符，本地节点最多 5000 个。新增来源默认启用。</p>
+    <div class="split"><strong>curl 示例（Bash）</strong><button type="button" class="btn sm" id="btnCopyAddApi">复制新增示例</button></div>
+    <pre id="subscriptionApiAddExample" class="code" tabindex="0" aria-label="新增订阅源调用示例"></pre>
+    <p class="hint">成功返回 HTTP 200；<code>added_subscriptions</code> 为新增数量，<code>next_run</code> 为原计划时间。导入本地节点时还返回 <code>imported_nodes</code> 和 <code>skipped_entries</code>。</p>
+    <pre class="code">{"ok": true, "run_started": false, "saved_only": true, "added_subscriptions": 1, "next_run": "...", "note": "已保存，下轮执行时使用新订阅源列表"}</pre>
+
+    <h3>删除 · DELETE /api/subscriptions</h3>
+    <p>JSON 请求体只需 <code>url</code>（必填字符串），填写要删除的完整来源，不能使用列表里的截断摘要；每次删除一个来源。本地节点可传原导入内容或“查看完整内容”中的已保存配置。按来源删除始终只保存，不立即执行。</p>
+    <div class="split"><strong>curl 示例（Bash）</strong><button type="button" class="btn sm" id="btnCopyDeleteApi">复制删除示例</button></div>
+    <pre id="subscriptionApiDeleteExample" class="code" tabindex="0" aria-label="删除订阅源调用示例"></pre>
+    <p class="hint">成功返回 HTTP 200；<code>deleted_subscriptions</code> 为删除数量。若旧配置已有重复来源，会一并删除所有匹配项；其他来源保持不变。</p>
+    <pre class="code">{"ok": true, "run_started": false, "saved_only": true, "deleted_subscriptions": 1, "next_run": "...", "note": "已保存，下轮执行时使用新订阅源列表"}</pre>
+
+    <h3>错误响应</h3>
+    <p><code>400</code>：缺少或无效参数、来源重复、超出数量限制；<code>401</code>：缺少或无效的固定 Cookie；<code>403</code>：缺少请求头或桌面版来源校验失败；<code>404</code>：要删除的来源不存在；<code>503</code>：订阅源接口 Cookie 凭据不可用。</p>
+    <p class="hint">错误原因在 <code>{"detail": "说明"}</code> 或 <code>{"errors": ["字段：说明"]}</code> 中返回。校验失败不会写入来源或触发执行。</p>
+  </div>
+</dialog>
 
 <script>
 'use strict';
@@ -545,7 +623,7 @@ function fillForm(c){
   $('subconv').value = c.subconverter_base||'';
   $('output').value = c.output_path||'';
   $('purity').checked = !!c.purity_enabled;
-  $('cloudflare').checked = c.cloudflare_enabled !== false;
+  $('cfRisk').checked = c.cloudflare_enabled !== false;
   $('purityFilter').checked = !!c.purity_filter_enabled;
   $('purityThreshold').value = c.purity_threshold ?? 15;
   $('linuxdoThreshold').value = c.linuxdo_purity_threshold ?? 15;
@@ -638,6 +716,9 @@ function renderRun(lr){
   if(has('ordinary_nodes_out')) rows.push(kv('本轮返回', '普通 '+lr.ordinary_nodes_out+' 个 · 静态 '+lr.static_nodes_out+' 个'));
   if(has('protocol_excluded')) rows.push(kv('协议过滤', '排除 '+lr.protocol_excluded+' 个 · '+((lr.excluded_protocols||[]).join('、')||'未排除任何协议')));
   if(has('connectivity_rounds')) rows.push(kv('连通性规则', '每条链路 '+lr.connectivity_rounds+' 次，至少通过 '+(Math.floor(lr.connectivity_rounds/2)+1)+' 次'));
+  if(has('cloudflare_enabled')) rows.push(kv('Cloudflare 风险检测', lr.cloudflare_enabled
+    ? ('本轮已测 '+num(lr.cloudflare_measured)+' 个 · 未测 '+num(lr.cloudflare_unmeasured)+' 个 · 沿用历史 '+num(lr.cf_reused)+' 个 · IP 不匹配 '+num(lr.cloudflare_ip_mismatched))
+    : '已关闭'));
   if(has('groups')) rows.push(kv('分组 / 规则', lr.groups+' 个分组 · '+num(lr.rules)+' 条规则 · '+num(lr.rule_providers)+' 个规则集'));
   if(has('low_purity_group')) rows.push(kv('优选分组', lr.low_purity_group+' · '+num(lr.low_purity_members)+' 个节点'));
   if(has('linuxdo_group')) rows.push(kv('LinuxDo 分组', lr.linuxdo_group
@@ -671,7 +752,11 @@ function renderFailed(lr){
 
 function renderConfig(c){
   $('finalUrl').textContent = c.subscription_url||'未配置';
+  $('v2raynUrl').textContent = c.v2rayn_subscription_url||'未配置';
+  $('btnCopy').disabled = !c.subscription_url;
+  $('btnCopyV2rayn').disabled = !c.v2rayn_subscription_url;
   const desktop = c.desktop||{};
+  renderSubscriptionApiDocs(!!desktop.enabled, c.subscription_api_auth);
   $('desktopPanel').hidden = !desktop.enabled;
   $('finalUrlHint').textContent = desktop.enabled ? '本机订阅 · 首轮成功后可用'
     : (c.subscription_url ? '私有地址 · 含访问令牌，请勿外传' : '服务未设置 CLASH_MERGE_PUBLIC_BASE');
@@ -691,12 +776,13 @@ function renderConfig(c){
   const cf = c.check_front||{};
   $('checkFront').textContent = cf.configured ?
     ('已配置：'+(cf.name||'')+'（'+(cf.type||'')+' '+(cf.server||'')+':'+(cf.port||'')+'）'+(c.check_front_enabled?'，已启用':'，未加入；仍会自动选择前置')) :
-    '自动从本轮已测通节点中挑选前置，最多尝试 8 个不同地区或端点的候选';
+    '优先 RackNerd：TUIC → AnyTLS → Hysteria2 → VLESS → 其他协议；全部链路失败后再尝试最多 8 个本轮已测通的普通候选';
   const subs = c.subscriptions||[];
   if(editingSubId && !subs.some(sub => sub.id === editingSubId)){
     closeNameEditor();
     say($('subMsg'), '正在编辑的订阅源已被删除。', 'info');
   }
+  if(viewingSubId && !subs.some(sub => sub.id === viewingSubId)) closeSource();
   $('subCount').textContent = subs.filter(x => x.enabled).length+' / '+subs.length+' 启用';
   if(!changed('subs', subs)) return;
   fillRows($('subs'), subs.length ? subs.map(sub => {
@@ -708,7 +794,11 @@ function renderConfig(c){
     act.append(wrap);
     const name = el('td', 'source-name');
     name.append(el('div', 'source-title', sub.name||'未命名'), el('div', 'source-id', sub.id));
-    return row(name, cell(sub.url||'', 'mono url'), st, act);
+    const source = cell('', 'url');
+    source.append(el('div', 'hint', sub.source_kind === 'nodes' ? '本地节点配置 / 分享链接' : '订阅地址'),
+                  el('div', 'mono source-preview', sub.url||''),
+                  button('查看完整内容', () => viewSource(sub), 'btn sm', '查看完整内容 '+sub.id));
+    return row(name, source, st, act);
   }) : [emptyRow('还没有订阅源。', 4)]);
 }
 
@@ -785,18 +875,56 @@ async function loadIni(force){
 }
 
 function startedMsg(r, what){
+  if(r.saved_only) return what+'，已保存，未启动执行；下轮生效。';
   if(r.outside_execution_window) return what+'，当前不在执行时段内，下次执行：'+(r.next_run||'待安排')+'（北京时间）。';
   return r.run_started ? (what+'，正在执行一轮。') : (what+'。'+(r.note||'当前已有一轮在执行，改动从下一轮生效。'));
 }
 
-async function addSub(){
+let addingSub = false;
+async function addSub(runNow){
+  if(addingSub) return;
   const url = $('newUrl').value.trim();
   const name = $('newName').value.trim();
   if(!url){ say($('subMsg'), '请填写订阅地址、分享链接或节点配置。', 'bad'); $('newUrl').focus(); return; }
-  try{ const r = await api('/api/subscriptions', jsonOpts('POST', {url, name}));
-    const imported = r.imported_nodes == null ? '已新增订阅地址' : '已导入 '+r.imported_nodes+' 个节点'+(r.skipped_entries ? '，跳过 '+r.skipped_entries+' 项无效内容' : '');
-    say($('subMsg'), startedMsg(r, imported), 'ok'); $('newUrl').value=''; $('newName').value=''; await tick();
+  addingSub = true;
+  const buttons = [$('btnAddSub'), $('btnAddSubOnly')];
+  buttons.forEach(b => b.setAttribute('aria-disabled', 'true'));
+  try{ const r = await api('/api/subscriptions', jsonOpts('POST', {url, name, run_now:runNow}));
+    const imported = r.imported_nodes == null ? '已新增 '+(r.added_subscriptions||1)+' 个订阅源' : '已导入 '+r.imported_nodes+' 个节点'+(r.skipped_entries ? '，跳过 '+r.skipped_entries+' 项无效内容' : '');
+    say($('subMsg'), startedMsg(r, imported), 'ok');
+    if($('newUrl').value.trim() === url) $('newUrl').value='';
+    if($('newName').value.trim() === name) $('newName').value='';
+    await tick();
   }catch(e){ say($('subMsg'), '失败：'+e.message, 'bad'); }
+  finally{ addingSub = false; buttons.forEach(b => b.removeAttribute('aria-disabled')); }
+}
+
+let viewingSubId = null, sourceRequest = 0;
+function closeSource(){
+  viewingSubId = null; sourceRequest++;
+  $('sourceViewer').hidden = true;
+  $('sourceContent').textContent = '';
+  $('btnCopySource').disabled = true;
+  say($('sourceMsg'), '');
+}
+async function viewSource(sub){
+  viewingSubId = sub.id;
+  const request = ++sourceRequest;
+  $('sourceTitle').textContent = '来源内容 · '+(sub.name||sub.id);
+  $('sourceViewer').hidden = false;
+  $('sourceContent').textContent = '';
+  $('btnCopySource').disabled = true;
+  say($('sourceMsg'), '正在读取…', 'info');
+  try{
+    const source = await api('/api/subscriptions/'+encodeURIComponent(sub.id));
+    if(request !== sourceRequest) return;
+    let content = source.url||'';
+    try{ content = JSON.stringify(JSON.parse(content), null, 2); }catch(e){ /* URL, YAML or share links: keep as saved. */ }
+    $('sourceContent').textContent = content;
+    $('btnCopySource').disabled = !content;
+    say($('sourceMsg'), '');
+    $('sourceContent').focus({preventScroll:true});
+  }catch(e){ if(request === sourceRequest) say($('sourceMsg'), '读取失败：'+e.message+'，可点击“查看完整内容”重试。', 'bad'); }
 }
 function editSubName(sub){
   if($('btnSaveName').getAttribute('aria-disabled') === 'true') return;
@@ -826,7 +954,7 @@ async function saveSubName(){
   }catch(e){ say($('nameMsg'), '保存失败：'+e.message, 'bad'); }
 }
 async function delSub(id){ if(!confirm('删除该订阅源？将立即按新列表执行一轮。')) return;
-  try{ const r = await api('/api/subscriptions/'+encodeURIComponent(id),{method:'DELETE'});
+  try{ const r = await api('/api/subscriptions/'+encodeURIComponent(id)+'?run_now=true',{method:'DELETE'});
     say($('subMsg'), startedMsg(r, '已删除'), 'ok'); tick();
   }catch(e){ say($('subMsg'), '失败：'+e.message, 'bad'); } }
 async function toggleSub(id, enabled){
@@ -878,7 +1006,7 @@ async function saveSettings(runNow = true){
     ini_url: $('ini').value.trim(),
     subconverter_base: $('subconv').value.trim(),
     purity_enabled: $('purity').checked,
-    cloudflare_enabled: $('cloudflare').checked,
+    cloudflare_enabled: $('cfRisk').checked,
     purity_filter_enabled: $('purityFilter').checked,
     purity_delay_screen: $('delayScreen').checked,
     purity_workers: parseInt($('workers').value,10)||1,
@@ -926,8 +1054,10 @@ async function reapply(){ const m = $('reapplyMsg');
     say(m, '还在执行，请稍后刷新页面查看结果。', 'info');
   }catch(e){ say(m, '失败：'+e.message, 'bad'); } }
 
-async function copyUrl(){
-  const src = $('finalUrl'), b = $('btnCopy');
+async function copyUrl(sourceId, buttonId){
+  const src = $(sourceId), b = $(buttonId);
+  const label = b.dataset.copyLabel || b.textContent;
+  b.dataset.copyLabel = label;
   let ok = false;
   try{ await navigator.clipboard.writeText(src.textContent); ok = true; }
   catch(e){
@@ -936,13 +1066,84 @@ async function copyUrl(){
     const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
   }
   b.textContent = ok ? '已复制' : '已选中，按 Ctrl+C';
-  setTimeout(() => { b.textContent = '复制'; }, 2000);
+  setTimeout(() => { b.textContent = label; }, 2000);
 }
 
+function renderSubscriptionApiDocs(desktop, credential){
+  const token = credential && credential.cookie_value;
+  const ready = typeof token === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(token);
+  $('subscriptionApiAuth').textContent = '新增和按来源删除仅校验固定 Cookie，无需 HTTP Basic 用户名和密码。Cookie 名：clash_merge_source_auth。'+
+    (ready ? '当前凭据已填入下方示例，服务重启后保持不变；下载的 Markdown 也包含此凭据。' : '正在读取当前凭据…')+
+    (desktop ? '桌面版仅限本机访问。' : '');
+  for(const id of ['btnCopyAddApi', 'btnCopyDeleteApi', 'btnDownloadSubscriptionApi']) $(id).disabled = !ready;
+  const auth = "--cookie 'clash_merge_source_auth="+(ready ? token : 'SOURCE_API_TOKEN')+"'";
+  const command = (method, body) => [
+    "curl --request "+method+" '"+location.origin+"/api/subscriptions'",
+    '  '+auth,
+    "  --header 'Content-Type: application/json'",
+    "  --header 'X-Requested-With: XMLHttpRequest'",
+    "  --data '"+JSON.stringify(body)+"'"
+  ].join(' \\\n');
+  $('subscriptionApiAddExample').textContent = command('POST', {url:'https://example.com/sub?token=YOUR_TOKEN', name:'备用订阅'});
+  $('subscriptionApiDeleteExample').textContent = command('DELETE', {url:'https://example.com/sub?token=YOUR_TOKEN'});
+}
+
+function subscriptionApiMarkdown(){
+  // Export the displayed documentation so parameters and examples stay in sync.
+  const inline = node => {
+    if(node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if(node.nodeName === 'CODE') return '`'+node.textContent+'`';
+    return Array.from(node.childNodes, inline).join('');
+  };
+  const sections = ['# '+$('subscriptionApiTitle').textContent, '服务地址：`'+location.origin+'`'];
+  for(const block of $('subscriptionApiDialog').querySelector('.pb').children){
+    if(block.matches('h3')) sections.push('## '+block.textContent);
+    else if(block.matches('p')) sections.push(inline(block));
+    else if(block.matches('pre')){
+      const example = block.id === 'subscriptionApiAddExample' || block.id === 'subscriptionApiDeleteExample';
+      const content = example ? block.textContent : JSON.stringify(JSON.parse(block.textContent), null, 2);
+      sections.push('```'+(example ? 'bash' : 'json')+'\n'+content+'\n```');
+    }else if(block.querySelector('table')){
+      const rows = Array.from(block.querySelectorAll('tr'), tr =>
+        '| '+Array.from(tr.children, td => inline(td).replace(/\|/g, '\\|')).join(' | ')+' |');
+      rows.splice(1, 0, '| '+Array.from(block.querySelectorAll('th'), () => '---').join(' | ')+' |');
+      sections.push(rows.join('\n'));
+    }else if(block.matches('.split')){
+      sections.push('### '+block.querySelector('strong').textContent);
+    }
+  }
+  return sections.join('\n\n')+'\n';
+}
+
+function downloadSubscriptionApi(){
+  const blob = new Blob([subscriptionApiMarkdown()], {type:'text/markdown;charset=utf-8'});
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url;
+  link.download = 'subscription-api.md';
+  link.hidden = true;
+  $('subscriptionApiDialog').append(link);
+  try{ link.click(); }
+  finally{
+    link.remove();
+    // Give the browser time to start reading the file before releasing it.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+renderSubscriptionApiDocs(false);
+guard($('btnSubscriptionApi'), () => $('subscriptionApiDialog').showModal());
+guard($('btnDownloadSubscriptionApi'), downloadSubscriptionApi);
+guard($('btnCloseSubscriptionApi'), () => $('subscriptionApiDialog').close());
+$('subscriptionApiDialog').addEventListener('close', () => $('btnSubscriptionApi').focus());
+guard($('btnCopyAddApi'), () => copyUrl('subscriptionApiAddExample', 'btnCopyAddApi'));
+guard($('btnCopyDeleteApi'), () => copyUrl('subscriptionApiDeleteExample', 'btnCopyDeleteApi'));
 guard($('btnRun'), runNow);
 guard($('btnReapply'), reapply);
 guard($('btnRefresh'), () => tick());
-guard($('btnAddSub'), addSub);
+guard($('btnAddSub'), () => addSub(true));
+guard($('btnAddSubOnly'), () => addSub(false));
+guard($('btnCopySource'), () => copyUrl('sourceContent', 'btnCopySource'));
+guard($('btnCloseSource'), () => { closeSource(); $('btnRefresh').focus(); });
 guard($('btnSaveName'), saveSubName);
 guard($('btnCancelName'), () => {
   if($('btnSaveName').getAttribute('aria-disabled') === 'true') return;
@@ -954,7 +1155,8 @@ guard($('btnSaveOnly'), () => saveSettings(false));
 $('purityFilter').addEventListener('change', updatePurityFilter);
 guard($('btnReload'), reloadForm);
 guard($('btnIni'), () => loadIni(true));
-guard($('btnCopy'), copyUrl);
+guard($('btnCopy'), () => copyUrl('finalUrl', 'btnCopy'));
+guard($('btnCopyV2rayn'), () => copyUrl('v2raynUrl', 'btnCopyV2rayn'));
 guard($('btnUseRecommended'), () => {
   if(recommendedWorkers !== null){
     $('workers').value = recommendedWorkers;

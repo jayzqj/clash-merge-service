@@ -24,18 +24,19 @@ class FakeResponse:
 
 class IppureTests(unittest.TestCase):
     @patch("app.ippure.curl_requests.get")
-    def test_cloudflare_uses_chrome_tls_and_matches_exit_ip(self, make_request):
-        make_request.return_value = FakeResponse(content=b"encrypted summary")
+    def test_cloudflare_score_is_accepted_for_matching_exit_ip(self, make_client):
+        make_client.return_value = FakeResponse(content=b"encrypted summary")
         api = Mock()
         api.post_binary.return_value = FakeResponse(
             {"risk_score": 84, "ip": "203.0.113.5"})
+        client = CloudflareRiskClient(api=api)
 
-        result = CloudflareRiskClient(api=api).check(
-            "http://127.0.0.1:7890", "203.0.113.5")
+        result = client.check("http://127.0.0.1:7890", "203.0.113.5")
 
-        self.assertEqual(result["cf_score"], 84)
-        self.assertEqual(result["cf_method"], "chrome-tls")
-        make_request.assert_called_once_with(
+        self.assertEqual(result, {"cf_measured": True, "cf_score": 84,
+                                  "cf_method": "chrome-tls",
+                                  "cf_exit_ip": "203.0.113.5"})
+        make_client.assert_called_once_with(
             "https://cf.999831.xyz/api/cf-summary",
             proxy="http://127.0.0.1:7890", timeout=10,
             impersonate="chrome",
@@ -43,8 +44,8 @@ class IppureTests(unittest.TestCase):
         api.post_binary.assert_called_once_with(CF_GATEWAY_URL, b"encrypted summary")
 
     @patch("app.ippure.curl_requests.get")
-    def test_result_for_another_ip_is_rejected(self, make_request):
-        make_request.return_value = FakeResponse(content=b"encrypted summary")
+    def test_cloudflare_result_for_another_ip_is_rejected(self, make_client):
+        make_client.return_value = FakeResponse(content=b"encrypted summary")
         api = Mock()
         api.post_binary.return_value = FakeResponse(
             {"risk_score": 84, "ip": "203.0.113.6"})
@@ -65,9 +66,13 @@ class IppureTests(unittest.TestCase):
 
         self.assertEqual(response.json()["risk_score"], 84)
         self.assertEqual(http.post.call_count, 2)
-        self.assertEqual(http.post.call_args_list[0].kwargs["content"], b"binary payload")
-        self.assertEqual(http.post.call_args_list[1].kwargs["content"], b"sealed")
-        self.assertEqual(http.post.call_args_list[1].kwargs["headers"]["x-k"], "test-key")
+        first = http.post.call_args_list[0].kwargs
+        second = http.post.call_args_list[1].kwargs
+        self.assertEqual(first["content"], b"binary payload")
+        self.assertNotIn("x-k", first["headers"])
+        self.assertEqual(second["content"], b"sealed")
+        self.assertEqual(second["headers"]["x-k"], "test-key")
+        self.assertIn("x-t", second["headers"])
 
     @unittest.skipUnless(importlib.util.find_spec("cryptography"),
                          "cryptography dependency is not installed")

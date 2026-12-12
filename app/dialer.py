@@ -28,18 +28,20 @@ from app.config import FRONT_GROUP
 log = logging.getLogger(__name__)
 
 UDP_TYPES = {"hysteria", "hysteria2", "tuic", "wireguard"}
+CURRENT_FRONT_KEYWORD = "本轮前置"
 
 
 def front_group_from_ini(ini) -> str:
     """The dialer-proxy target group, taken from the ini: the (single)
-    group whose name contains ``前置``. The ini governs the name —
+    group whose name contains ``前置``, excluding the current-round
+    display group (``本轮前置``). The ini governs the name —
     the user renamed ``🚪 ISP链式前置分组`` to ``🚪 链式代理前置分组``
     on gist and the hardcoded constant went stale, leaving all
     backends pointing at a group that no longer exists in the file.
     Falls back to the FRONT_GROUP constant (and logs a warning) when
     the ini has zero or several 前置 groups."""
     candidates = [g.name for g in getattr(ini, "groups", [])
-                  if "前置" in str(g.name)]
+                  if "前置" in str(g.name) and CURRENT_FRONT_KEYWORD not in str(g.name)]
     if len(candidates) == 1:
         return candidates[0]
     log.warning("dialer: %d front groups in ini (%s), falling back to %r",

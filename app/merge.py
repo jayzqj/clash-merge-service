@@ -166,7 +166,7 @@ def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
 def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], dict]:
     """Prepend CF risk and purity scores to each node's display name:
     ``"日本02 三网高速"`` with fraudScore 5 becomes
-    ``"5% 🇹🇼 日本02 三网高速"`` (the base name is normalized by
+    ``"84-5% 🇹🇼 日本02 三网高速"`` when CF risk is 84 (the base name is normalized by
     ``names.normalize_name`` before this runs, so the flag and the
     Chinese country name are already in place). Cached scores also get
     a prefix; nodes with no score keep their name. Run AFTER the round (records

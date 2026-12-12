@@ -118,8 +118,8 @@ def filter_by_purity(cfg, proxies: list[dict], purity: dict) -> tuple[list[dict]
     kept = proxies
     if enabled:
         kept = [p for p in proxies
-                if _valid_score((rec := purity.get(dedup_key(p), {})).get("score"))
-                and rec["score"] <= threshold]
+                if (rec := purity.get(dedup_key(p), {})).get("connectivity_skipped")
+                or (_valid_score(rec.get("score")) and rec["score"] <= threshold)]
     return kept, {"purity_filter_enabled": enabled,
                   "purity_threshold": threshold,
                   "purity_filter_input": len(proxies),

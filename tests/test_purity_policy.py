@@ -109,11 +109,47 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
     def test_bootstrap_from_published_scores_and_preserve_zero(self):
         p = node()
         Path(self.cfg.output_path).write_text(yaml.safe_dump({
-            "proxies": [dict(p, name="0% 日本 old", **{"dialer-proxy": "front"})]}))
+            "proxies": [dict(p, name="84-0% 日本 old", **{"dialer-proxy": "front"})]}))
         rec = apply_history(self.cfg, [p], result(p, attempts=0))[dedup_key(p)]
         self.assertEqual(rec["score"], 0)
+        self.assertIsNone(rec["cf_score"])
         self.assertFalse(rec["measured"])
         self.assertEqual(rec["attempts"], 0)
+
+    def test_old_httpx_cloudflare_history_is_invalidated_without_losing_purity(self):
+        p = node()
+        history_path = self.root / "purity_history.json"
+        from app.purity_history import _key
+        history_path.write_text(json.dumps({
+            _key(p): {"score": 35, "cf_score": 99, "measured_at": "old"},
+        }), encoding="utf-8")
+
+        rec = apply_history(self.cfg, [p], result(p))[dedup_key(p)]
+
+        self.assertEqual(rec["score"], 35)
+        self.assertEqual(rec["score_source"], "history")
+        self.assertIsNone(rec["cf_score"])
+        saved = json.loads(history_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved[_key(p)]["score"], 35)
+        self.assertNotIn("cf_score", saved[_key(p)])
+
+    def test_cloudflare_score_is_cached_and_reused_independently(self):
+        p = node()
+        current = {dedup_key(p): {"connected": True, "measured": False,
+                                  "score": None, "cf_measured": True,
+                                  "cf_score": 84, "cf_method": "chrome-tls"}}
+        rec = apply_history(self.cfg, [p], current)[dedup_key(p)]
+        self.assertEqual(rec["cf_score"], 84)
+        self.assertEqual(rec["cf_score_source"], "current")
+        self.assertEqual(rec["cf_method"], "chrome-tls")
+
+        missing = {dedup_key(p): {"connected": True, "measured": False,
+                                  "score": None, "cf_measured": False,
+                                  "cf_score": None}}
+        rec = apply_history(self.cfg, [p], missing)[dedup_key(p)]
+        self.assertEqual(rec["cf_score"], 84)
+        self.assertEqual(rec["cf_score_source"], "history")
+        self.assertIsNone(rec["score"])
 
     def test_bad_cache_does_not_stop_current_measurements(self):
         p = node()
@@ -267,6 +303,28 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             **result(ps[0]), **result(ps[1], 40), **result(ps[2])})
         self.assertEqual(doc["proxies"], [])
         self.assertEqual(report["purity_filter_excluded"], 3)
+
+    async def test_skipped_nodes_keep_current_historical_and_missing_scores(self):
+        ps = [node(i, name=f"美国 RackNerd {i}") if i < 3 else node(i)
+              for i in range(6)]
+        apply_history(self.cfg, [ps[1]], result(ps[1], 80))
+        records = {}
+        for i, (p, score) in enumerate(zip(ps, [90, None, None, 90, None, 15])):
+            records.update(result(p, score))
+            if i < 3:
+                records[dedup_key(p)]["connectivity_skipped"] = True
+        self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
+
+        report, doc = await self.run_round(ps, records)
+
+        published = {p["server"]: p for p in doc["proxies"]}
+        self.assertEqual(set(published), {ps[i]["server"] for i in (0, 1, 2, 5)})
+        self.assertTrue(published[ps[0]["server"]]["name"].startswith("90% "))
+        self.assertTrue(published[ps[1]["server"]]["name"].startswith("80% "))
+        self.assertEqual(report["purity_reused"], 1)
+        self.assertEqual(report["connectivity_skipped_count"], 3)
+        self.assertEqual(report["purity_filter_kept"], 4)
+        self.assertEqual(report["purity_filter_excluded"], 2)
 
     async def test_mid_round_settings_save_waits_for_next_round(self):
         p = node()

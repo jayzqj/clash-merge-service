@@ -53,7 +53,7 @@ def normalize_links(value):
 
 def is_node_source(value):
     value = normalize_links(value)
-    return '|' in value or not re.fullmatch(r"https?://\S+", value) or ("@" in value and "#" in value)
+    return '|' in value or not re.fullmatch(r"https?://\S+", value, re.I) or ("@" in value and "#" in value)
 
 
 def parse_clash_nodes(value):
@@ -388,7 +388,17 @@ def import_source(value):
     if not is_node_source(normalized):
         if len(normalized) > MAX_SUBSCRIPTION_URL_LENGTH:
             raise ValueError(f'订阅地址最多 {MAX_SUBSCRIPTION_URL_LENGTH} 个字符')
+        try:
+            parsed = urlsplit(normalized)
+            if not parsed.hostname or parsed.port == 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError('订阅地址格式无效，请检查域名和端口') from None
         return normalized, {}
+    parts = [part.strip() for part in re.split(r'[|\r\n]+', normalized) if part.strip()]
+    if (len(parts) > 1 and re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', normalized)
+            and any(not is_node_source(part) for part in parts)):
+        raise ValueError('订阅地址请在新增处批量添加，并与节点分享链接或配置分开提交')
     nodes, skipped = extract_node_source(value)
     if len(nodes) > MAX_SOURCE_NODES:
         raise ValueError(f'节点数超过单个订阅源上限 {MAX_SOURCE_NODES}')
@@ -400,5 +410,43 @@ def import_source(value):
     return normalized, {'imported_nodes': len(nodes), 'skipped_entries': skipped}
 
 
+def import_sources(value):
+    """Import a batch of remote URLs or one local node source, before saving any."""
+    if len(value) > MAX_SOURCE_LENGTH:
+        raise ValueError(f'输入内容最多 {MAX_SOURCE_LENGTH} 个字符')
+    normalized = normalize_links(value)
+    parts = [part.strip() for part in re.split(r'[|\r\n]+', normalized) if part.strip()]
+    if (len(parts) > 1 and re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', normalized)
+            and any(not is_node_source(part) for part in parts)):
+        if not all(not is_node_source(part) for part in parts):
+            raise ValueError('批量订阅地址须为 HTTP(S) 地址，用换行或 | 分隔；请与节点分享链接或配置分开提交')
+        urls = []
+        for index, part in enumerate(parts, 1):
+            try:
+                urls.append(import_source(part)[0])
+            except ValueError as exc:
+                raise ValueError(f'第 {index} 个订阅地址：{exc}') from None
+        return urls, {}
+    url, imported = import_source(value)
+    return [url], imported
+
+
 def validate_source(value):
     return import_source(value)[0]
+
+
+def source_identity(value):
+    """Compare source content, independent of display name or JSON key order.
+
+    Normalize older sources too, including share links saved before local
+    imports used JSON. Keep URL paths, query strings and tokens unchanged.
+    An unparseable legacy source must not prevent managing other sources.
+    """
+    value = normalize_links(value)
+    if not is_node_source(value):
+        return value
+    try:
+        normalized, _ = import_source(value)
+        return json.dumps(json.loads(normalized), ensure_ascii=False, sort_keys=True)
+    except ValueError:
+        return value

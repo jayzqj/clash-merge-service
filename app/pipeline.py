@@ -10,7 +10,8 @@ Pipeline order (hard requirement):
 3. pre-filter by the ini's exclude_remarks (nodes the converter
    would drop anyway are never tested)
 4. mandatory per-node connectivity, then optional purity (history on score failure);
-   nodes matching ``connectivity_skip_keywords`` skip connectivity and are only scored
+   ordinary nodes matching ``connectivity_skip_keywords`` skip independent connectivity
+   and are only scored; backend chains always require a current-round pass
 5. omit every node without a current-round connectivity pass
 6. optional filter: current or last successful scores <= configured threshold;
    normalize display names (flag + Chinese country name; static
@@ -58,13 +59,15 @@ import yaml
 
 from app import converter as converter_mod
 from app.availability import load_availability, update_availability
-from app.connectivity import filter_connected, retain_chain_dependencies, pin_tested_chains
+from app.connectivity import (ensure_ipv6_entries, filter_connected,
+                              retain_chain_dependencies, pin_tested_chains)
 from app.config import Config
 from app.converter import apply_exclude, parse_ini
 from app.dialer import (fill_backend_groups, front_group_from_ini,
                         inject_dialer)
 from app.fetcher import FetchError, fetch_subscription, fetch_text, make_client
-from app.groups import add_low_purity_group, fill_linuxdo_group, scores_from_names
+from app.groups import (add_low_purity_group, fill_current_front_groups,
+                        fill_linuxdo_group, scores_from_names)
 from app.merge import (dedup_key, merge_proxies, prefix_purity_names,
                        sort_by_purity)
 from app.names import normalize_name
@@ -321,6 +324,8 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         report.update(add_low_purity_group(doc, doc["proxies"], scores))
         report.update(fill_linuxdo_group(doc, doc["proxies"], scores,
                                          cfg.linuxdo_purity_threshold))
+        report.update(fill_current_front_groups(doc, ini))
+        report.update(ensure_ipv6_entries(doc))
 
         step = "write"
         await _write_output(cfg, doc)
@@ -571,6 +576,8 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
             state.progress.update(phase="补充 IPv4 与校验输出")
             report.update(await append_ipv4_names(doc, purity))
             report["tested_chains"] = pin_tested_chains(doc["proxies"], purity)
+            report.update(fill_current_front_groups(doc, ini))
+            report.update(ensure_ipv6_entries(doc))
             report["static_nodes_out"] = sum(is_backend(p) for p in doc["proxies"])
             report["ordinary_nodes_out"] = len(doc["proxies"]) - report["static_nodes_out"]
 
@@ -608,6 +615,7 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
         report["execution_end"] = live_cfg.data.get("execution_end", "23:59")
         report["next_run"] = state.next_run
         report["subscription_url"] = subscription_url()
+        report["v2rayn_subscription_url"] = subscription_url("v2rayn")
         persist_state(cfg, state)
         # A manual run moved next_run: let the scheduler re-read it.
         _wake_event().set()

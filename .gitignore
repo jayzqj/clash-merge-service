@@ -13,6 +13,7 @@ purity_history.json
 # Local dev runs: published output and the subscription token
 output/
 subscription.token
+subscription-api.token
 # Python
 __pycache__/
 *.pyc

@@ -8,12 +8,20 @@ Windows EXE 使用、开机启动及打包见 [WINDOWS.md](WINDOWS.md)；Linux �
 `https://xiuyuan.9527653.xyz/subscription/<token>/jay_filtered.yaml` 供 Clash Verge 直接订阅。
 token 由服务首次启动时生成（`subscription.token`，与 `config.json` 同目录），完整地址显示在管理页顶部。
 旧的公开地址 `/jay_filtered.yaml` 已停用。
+同时提供 v2rayN 订阅：`https://xiuyuan.9527653.xyz/subscription/<token>/jay_filtered.txt`，
+管理页分别显示两种地址并支持复制，成功通知也同时附上两种地址。
+v2rayN 内容在请求时从已发布的 YAML 本地转换为 Base64 分享链接列表，完整检测或重新应用规则后同步更新，
+无需额外转换服务。支持 SS（无插件）、SOCKS5（无 TLS）、VMess、VLESS、Trojan、Hysteria2、TUIC、AnyTLS；
+VMess/VLESS/Trojan 支持 TCP、WebSocket、gRPC。无法表示的协议、参数及带 `dialer-proxy` 的链式节点会跳过，
+不携带 Clash 分组和分流规则，因此两种订阅的节点数可能不同。
+响应头 `X-Subscription-Nodes` 和 `X-Subscription-Skipped` 分别给出导出、跳过数量；
+有节点但全部不兼容时返回 422，尚未生成订阅时返回 404。访问令牌和禁止缓存策略与 Clash 地址一致。
 常驻后端服务（以非 root 用户 `clash-merge` 运行）+ 配置页 `https://xiuyuan.9527653.xyz/admin`。
 
 需求依据：`~/workspace/your_files/clash-merge-subscription-requirements/clash-merge-subscription-requirements.md`
 （本文档不重复全部需求，只写实现层面的约定；冲突时以需求文档为准。）
 
-## 语言选择：Python 3.11 + FastAPI + Uvicorn + PyYAML + httpx
+## 语言选择：Python 3.11 + FastAPI + Uvicorn + PyYAML + httpx + cryptography + curl_cffi
 
 - VPS 已有 Python 3.11.2，无需另装运行时；部署就是 `venv + pip install -r requirements.txt`。
 - 现有每 3 小时纯净度任务的脚本就是 Python，逐节点自查的方法（mihomo
@@ -22,7 +30,7 @@ token 由服务首次启动时生成（`subscription.token`，与 `config.json` 
 - 服务本身常驻只占几十 MB，适合 2 GB VPS；mihomo 只在每轮检测时临时启动，
   检测完立即停掉，不常驻。
 - FastAPI 自带 `/admin` 静态页 + `/api/*`，HTTP Basic 鉴权实现简单；
-  PyYAML / httpx 覆盖解析与拉取，无需重型依赖。
+  PyYAML / httpx 覆盖解析与拉取，cryptography 用于 IPPure 加密网关，curl_cffi 用于模拟 Chrome TLS 指纹进行 CF 检测。
 
 ## 结构
 
@@ -33,6 +41,7 @@ app/
   fetcher.py             拉取订阅并校验“确实是可解析的 Clash YAML 且 >0 节点”
   merge.py               合并 + 去重（server+port+密码/UUID/路径）+ 按纯净度排序
   purity.py              mihomo 逐节点纯净度检测（复用旧任务方法）
+  ippure.py              经节点出口查询并校验 IPPure Cloudflare 风险指数
   purity_history.py      保存上次成功分数、失败时沿用、按当前或历史分数过滤
   converter.py           本地套用 ini（分组/规则/base 模板/exclude_remarks）
   dialer.py              转换后注入 dialer-proxy、填充后置分组
@@ -65,17 +74,17 @@ deploy/
 | `subconverter_base` / `use_remote_subconverter` / `merged_public_url` | 见下“转换方式” |
 | `output_path` | 最终文件路径。只能是 `<config.json 所在目录>/output/` 下的 `.yaml` 文件（VPS 上为 `/var/lib/clash-merge/output/jay_filtered.yaml`，不填即此默认值）；桌面版为数据目录下的文件。管理页只读，接口拒绝修改，只能改 `config.json`。不合法时该轮在写文件步骤失败 |
 | `purity_enabled` | 只控制纯净度评分请求；关闭仍必须检测连通性，有历史分数时继续沿用。评分失败不累计连通性失败 |
-| `cloudflare_enabled` | 默认开；使用 Chrome TLS 指纹通过当前节点请求 IPPure Cloudflare 风险分，并校验出口 IP。独立于纯净度开关；失败时只沿用同指纹方式的历史 CF 分，不影响节点连通或纯净度过滤 |
-| `purity_filter_enabled` | 默认关；开启后先要求本轮连通，再用本轮或历史分数比较阈值。没有任何分数的不返回。必须同时启用评分 |
+| `cloudflare_enabled` | 默认开启；经每个已连通节点的出口获取 IPPure Cloudflare 风险指数，使用 Chrome TLS 指纹，避免检测客户端本身的非浏览器 JA3/JA4 把分数抬高。名称中排在纯净度分数前（如 `84-35%`）。接口失败或出口 IP 不匹配时只沿用同指纹版本的 CF 历史分数，不影响纯净度过滤和连通性；HTTPX 旧版历史分数不再复用；关闭后停止请求，可信历史分数仍可显示 |
+| `purity_filter_enabled` | 默认关；开启后先要求本轮连通，再用本轮或历史分数比较阈值。没有任何分数的不返回。跳过连通性测试的节点不受此过滤限制。必须同时启用评分 |
 | `purity_threshold` | 后台「纯净度 预留%」，默认 15；输入 0–100 的数字（支持小数），15 表示保留 ≤15%，包含 15%。保存后下轮完整检测生效；过滤关闭时保留阈值但不使用 |
 | `purity_workers` | 并行检测 worker 数（1–8，默认 1 = 串行）；每个 worker 独占一个 mihomo 实例（端口 base+i、工作目录 `mihomo/worker-i`），节点轮询分片。4 worker 时 409 节点一轮约 10–20 分钟（串行约 60 分钟）。2GB VPS 建议 ≤4，每个实例多占约 30–50MB。管理页可调 |
 | `purity_delay_screen` | 默认开：批量检测连通性；关闭改为逐个检测，失败节点当轮立即排除 |
 | `connectivity_url` / `connectivity_timeout_ms` | 独立于评分接口的 HTTP 连通性目标（默认 Cloudflare generate_204）与超时（默认 10000ms，范围 1000–30000），默认连续 3 次，至少通过 2 次；可选 5 次，至少通过 3 次 |
-| `connectivity_skip_keywords` | 后台「跳过连通性测试的节点关键字」，默认 `["racknerd"]`，不区分大小写，最多 50 个、每个不超过 64 字符。名称包含任一关键字的节点不做连通性采样，直接视为本轮连通，只检测纯净度（评分失败仍输出，且不计入分片的连续评分失败）；这类节点不会被选作后置节点的前置，静态后置节点仍需本轮有测通的前置。批量模式下内核对整组测延迟时可能顺带探测到它们，但结果不使用。空数组表示全部节点都测连通性 |
+| `connectivity_skip_keywords` | 后台「跳过连通性测试的节点关键字」，默认 `["racknerd"]`，不区分大小写，最多 50 个、每个不超过 64 字符。匹配的普通节点不做独立连通性采样，直接视为本轮连通，仍检测纯净度，但不按纯净度过滤（分数超标、无分数或评分失败仍输出，且评分失败不计入分片的连续评分失败）。RackNerd 可作为优先前置候选，但必须通过静态节点的完整链路检测才会采用；其他跳过检测的节点不作为前置。静态 TCP 节点的完整链路检测不受关键字豁免。批量模式下内核对整组测延迟时可能顺带探测到豁免节点，但结果不使用。空数组表示全部节点都测连通性 |
 | `fetch_proxy_url` / `fetch_direct_fallback` | 下载代理；默认开启代理失败后直连重试。只影响订阅和规则下载，不改变节点检测链路；报告记录每个源的实际下载路径 |
 | `min_nodes_per_subscription` | 后台「订阅地址最少节点数」，默认 5；订阅地址拉取到的节点少于该数量时记为失败（跳过并列入 `sources_failed`），0 表示不限制。直接填写的节点分享链接不受影响 |
 | `linuxdo_purity_threshold` | 后台「LinuxDo 分组纯净度上限%」，默认 15，0–100（支持小数，包含等于）。填充 ini 中名字含 `LinuxDo` 的 url-test 分组：只放分数不高于该值的非 http 已输出节点，没有分数的不放，无达标节点时为 `REJECT`。不受纯净度过滤开关影响；完整执行和「重新应用规则」都按当前值计算。设计见 `docs/adr/0001`–`0012` |
-| `check_front` / `check_front_enabled` | 可选额外前置候选。后置 TCP 节点始终自动选取本轮已测通的前置，链路失败时最多尝试 8 个不同地区或端点的候选。自定义候选也须检测，通过后按同样规则过滤并输出。最终 dialer-proxy 固定到实测前置节点名 |
+| `check_front` / `check_front_enabled` | 可选额外前置候选。后置 TCP 节点优先尝试名称含 `racknerd` 的节点（不区分大小写），按实际协议 `tuic > anytls > hysteria2（hy2）> vless > 其他协议` 排序；同一服务器的不同协议也逐个尝试。仅当这些候选对该后置的链路均失败，才回退到本轮已测通的普通节点，最多追加 8 个不同地区或端点的候选。自定义候选也须检测，通过后按同样规则过滤并输出。最终 `dialer-proxy` 固定到实测前置节点名，实际使用的前置带 `【本轮前置】` 标识 |
 | `mihomo_bin` / `mihomo_workdir` / `mihomo_mixed_port` / `mihomo_controller_port` | 检测用 mihomo 的位置与端口（默认 7890 / 9090，避开 sing-box 已占端口，部署时先核对） |
 
 管理员账号密码**不在** `config.json` 里，来自环境变量：
@@ -107,13 +116,15 @@ webhook 只显示是否已设置；`check_front` 只回显名字、类型、服�
    密码/UUID 相同，只靠 `servername` 与 `ws-opts.path` 区分；反过来，
    共用 server+port 的 hysteria2 节点（洛杉矶 1/2 号、东京 1–3 号）除名字
    外全部字段相同，是同一端点挂了多个名字，按规则应合并为一个。
-3. 先做独立的连通性检测。普通节点从运行设备直连检测；后置 TCP 节点先挑选已测通的前置，验证完整链路。默认 HTTP 测试目标为 Cloudflare generate_204，超时 10 秒，默认连续 3 次、至少通过 2 次（可选 5 次、至少通过 3 次）；失败的节点本轮立即排除，不等待连续三轮，也不允许历史分数把它保留下来。没有候选前置的后置节点不返回。
-   纯净度和 CF 风险分在已连通节点上独立执行，使用同一个前置和链路。CF 请求使用 Chrome TLS 指纹，且只接受与纯净度检测出口 IP 一致的结果；CF 接口故障不会跳过连通性测试或纯净度过滤。
+3. 先做独立的连通性检测。普通节点从运行设备直连检测；后置 TCP 节点优先按 `tuic > anytls > hysteria2 > vless > 其他协议` 尝试 RackNerd 前置，逐条验证完整链路，全部失败后才尝试本轮已测通的普通前置。每个后置独立回退，已通过的链路不再切换。默认 HTTP 测试目标为 Cloudflare generate_204，超时 10 秒，默认连续 3 次、至少通过 2 次（可选 5 次、至少通过 3 次）；失败的节点本轮立即排除，不等待连续三轮，也不允许历史分数把它保留下来。没有候选前置的后置节点不返回。
+   评分在已连通节点上单独执行，使用同一个前置和链路。前置选择遵守协议和纯净度过滤，优先使用可以发布的候选，避免固定到即将被过滤的前置；默认跳过独立连通性检测的 RackNerd 继续保留纯净度过滤豁免。评分接口故障不会跳过连通性测试；最多两次 × 10 秒评分请求，同一分片连续三个已连通节点评分失败后暂缓该分片后续评分，下轮重试。
    本轮未取得评分时沿用最近成功分数；纯净度过滤关闭则保留已连通的无分数节点，开启则还须本轮或历史分数不高于阈值，没有分数的节点不返回。前置被评分过滤移除时，依赖它的后置也移除。评分不影响连通性判定。
    `purity_history.json` 使用连接参数 SHA256 保存评分；`availability.json` 仅用于显示连通失败记录。内核启动失败或中途退出则整轮失败，不把未测节点作为通过发布。
-   节点按纯净度分数排序，名称将 CF 分数加在纯净度前，例如 `84-35%`。过滤、规则生成与名称匹配沿用相同的标准化逻辑。
+   节点名以 `CF分数-纯净度%` 开头。例如 `84-35%` 中的 `84` 是生成订阅时采用的 IPPure 风险指数 `risk_score`。即使出口 IP 相同，刷新网页也可能得到不同分数。节点按纯净度排序，CF 分数不参与纯净度过滤或分组。
 4. 套用 ini（见下）。
-5. 转换之后为静态 TCP 后置固定 `dialer-proxy`，目标为本轮实际测通的前置节点名，确保使用时链路与检测时一致。UDP 后置保持协议支持的直连检测方式；后置分组填入已通过过滤的后置节点。报告 `tested_chains` 逐项记录后置与前置的对应关系。
+5. 转换之后为静态 TCP 后置固定 `dialer-proxy`，目标为本轮实际测通的前置节点名，确保使用时链路与检测时一致。实际被返回的静态节点使用的前置名称加入 `【本轮前置】`，例如 `5% 【本轮前置】 tu5-racknerd-060edc 203.0.113.8`；若本轮使用多个前置则分别标记，未使用的候选不标记，下轮重选时清除旧标识。分组和 `dialer-proxy` 引用同步改名。UDP 后置保持协议支持的直连检测方式；后置分组填入已通过过滤的后置节点。报告 `tested_chains` 逐项记录后置与前置的对应关系。
+   ini 中名字包含「本轮前置」的分组（例如 ``custom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)`[]DIRECT``）在最终改名后按实际 `dialer-proxy` 引用填充，前置去重，保留显式配置的 `DIRECT` 等选项。完整检测和重新应用规则均更新成员；没有使用中的前置时仅保留显式选项，未配置选项则使用 `REJECT`。
+   检测内核允许 IPv6 入口，避免将使用 IPv6 地址的 RackNerd 等节点误判为不可用。域名入口在未指定 `ip-version` 时继续按 IPv4 解析，保留静态网关的既有检测路径；节点显式配置的地址族策略保持不变。发布的节点含 IPv6 入口时，自动将订阅顶层 `ipv6` 设为 `true`，避免模板再次禁用已验证的入口；模板的 DNS 设置保持不变，重新应用规则也执行同样处理。
    低纯净分组仍使用 ≤15 分且非 http 的已输出节点。
    linux.do 分组的结构、测速地址和分流规则都写在 ini 中，服务只替换名字含 `LinuxDo` 的 url-test 分组成员（阈值见 `linuxdo_purity_threshold`）。ini 写法见 `docs/adr/0011-linuxdo-groups-defined-in-ini.md`。
 6. 发布前保护仍拒绝订阅来源异常造成的非预期数量骤减。因本轮连通性失败、评分阈值或前置依赖主动排除的节点计入预期缩减；全部被排除时允许发布空节点列表（空组使用 REJECT），避免继续返回已测失败节点。
@@ -216,7 +227,7 @@ ADMIN_USER=jayzqj ADMIN_PASSWORD=<本地测试密码> \
 
 - `connectivity_rounds` 可选 `3`（默认）或 `5`。每条链路完成全部采样后按严格多数判定，分别要求至少 2/3、3/5 成功；采样间隔至少 0.5 秒，HTTP 状态必须是 200–299。报告保留每个节点的样本和成功次数，不因评分失败改变结果。
 - 同一静态节点的一组样本使用同一个已验证前置；更换候选前置时重新计数，不混合不同链路的票数。多实例线程池与内核批量并发配合；关闭批量方式时使用每实例最多 8 个线程的受限线程池。
-- `connectivity_skip_keywords`（后台「跳过连通性测试的节点关键字」，默认 `racknerd`）：名称含关键字的节点不测连通性，直接视为连通，只检测纯净度；不会被选作前置。
+- `connectivity_skip_keywords`（后台「跳过连通性测试的节点关键字」，默认 `racknerd`）：匹配的普通节点跳过独立连通性检测，直接视为连通，仍检测纯净度，但不按纯净度过滤，分数超标或未取得分数也保留。RackNerd 仍优先作为前置候选，采用前必须通过静态节点的完整链路检测；其他跳过检测的节点不会被选作前置，静态 TCP 链路也不能跳过检测。
 - `excluded_protocols` 是不输出的协议名称数组，后台可多选；排除发生在检测前，也适用于手工前置候选。纯净度、协议和连通性规则都满足后才发布。
 - 订阅输入支持 HTTP(S) 订阅地址、分享链接（多个用 `|` 或换行分隔）、Clash YAML/JSON（单节点、节点数组、`proxies:` 文档），以及上述节点内容的 Base64、Markdown 代码块。支持复制文本中的 `\://`、缩进空格实体（如 `&#x20;`）、`\-` 和结构行末反斜杠；不对密码和其他字段做通用 HTML 反转义。本地节点不经过远程转换服务。
 - 新增和修改会提取有效节点、跳过无效条目；新增结果显示导入节点数及跳过项数。完全没有有效节点时拒绝保存。有效节点的名称、认证、TLS 和扩展字段保留，完整配置中的规则和分组不导入。节点配置最多 1,048,576 字符、5000 个有效节点；普通订阅 URL 仍最多 2048 字符。订阅拉取使用相同的格式提取逻辑，并继续检查下载大小和最少/最多节点数。
@@ -224,6 +235,45 @@ ADMIN_USER=jayzqj ADMIN_PASSWORD=<本地测试密码> \
 - 原生配置覆盖所捆绑 Mihomo v1.19.15 的全部 18 种类型：`ss`、`ssr`、`socks5`、`http`、`vmess`、`vless`、`snell`、`trojan`、`hysteria`、`hysteria2`、`wireguard`、`tuic`、`ssh`、`mieru`、`anytls`，以及内核内置的 `direct`、`dns`、`reject`。后三者不是远端代理，仍适用连通性过滤。更新内核才可使用该内核新增的协议；原生字段不会被导入器删减。
 - 最终节点名末尾追加 IPv4：优先本轮测得的出口 IPv4，其次已有静态 IP、服务器 IPv4、服务器域名解析的 IPv4。没有可用 IPv4 时不编造；IPv6 不追加。分组与固定前置引用同步更新，重名编号放在 IP 前面。
 - 首页分别显示普通节点（不含静态）、静态节点数量，以及本轮已用时 / 预计总用时。预计值参考上一轮或本轮进度，会随重试调整，并非完成时间保证。
-- 页面使用 `/api/status?summary=true` 和精简配置摘要；不显示、轮询或渲染原始 JSON、被过滤节点列表、当前不输出节点列表。完整诊断报告仍保存在数据目录 `state.json`，接口默认完整形式保留兼容性。配置的“只保存”仍从下轮生效。
+- 新增区支持多条 HTTP(S) 订阅地址，用换行或 `|` 分隔；每条保存为独立订阅源，沿用填写的名称。与节点分享链接或配置分开提交；整批通过格式、重复和总量校验后一起保存，失败时不写入任何来源。立即执行只触发一轮检测。
+- 新增区可选择「仅保存，不执行」或「新增并立即执行」。接口 `POST /api/subscriptions` 的 `run_now` 默认 `false`，只保存，不启动检测、不改变已有执行计划；显式传 `true` 才尝试立即执行，返回 `added_subscriptions` 表示新增来源数。已保存且启用的来源从下一轮生效。
+- 来源内容是唯一依据，改名或停用后也不能重复添加；新增、批量新增和修改来源使用相同去重规则。忽略首尾空白，保留订阅地址的路径、查询参数和令牌；本地节点按导入后的内容比较，忽略 JSON 字段顺序，并兼容旧配置中直接保存的分享链接。
+- 点击「订阅源」标题旁的文档图标，可查看增删接口、Cookie 认证、字段、错误响应和当前服务地址的 curl 示例，支持复制。弹窗顶部的「下载 Markdown」将当前文档导出为 UTF-8 编码的 `subscription-api.md`，保留参数表格、请求与响应代码块；示例自动填入当前服务地址及固定 Cookie 凭据，仅登录管理页后可获取。
+- 页面使用 `/api/status?summary=true` 和精简配置摘要；来源摘要展示前 160 字符，点击「查看完整内容」按需读取、展示和复制已保存的完整地址或节点配置（JSON 自动缩进）。详情接口 `GET /api/subscriptions/{id}` 需要管理员登录且禁止缓存；自动刷新不重复拉取完整内容。诊断报告仍保存在数据目录 `state.json`，接口默认完整形式保留兼容性。
+
+### 订阅源增删接口
+
+两个接口均接收 JSON 请求体，以完整来源 `url` 为依据，无需查询内部 ID；默认只保存，下轮执行时生效，不启动检测或更改现有执行计划。
+
+| 操作 | 接口 | JSON 参数 | 成功结果 |
+| --- | --- | --- | --- |
+| 新增 | `POST /api/subscriptions` | `url` 必填；`name` 可选，最多 100 字符；`run_now` 可选，默认 `false` | HTTP 200，`added_subscriptions` 为新增数量 |
+| 按来源删除 | `DELETE /api/subscriptions` | `url` 必填，每次指定一个完整来源；本地节点可用原导入内容或已保存配置 | HTTP 200，`deleted_subscriptions` 为删除数量；始终只保存 |
+
+新增支持多条 HTTP(S) 地址（换行或 `|` 分隔），整批校验成功后一起保存。重复来源返回 400；删除不存在的来源返回 404；若旧配置含有重复来源，按来源删除会移除所有匹配项。两个接口只影响来源列表，不直接更新已发布的订阅文件。
+
+这两个接口使用固定 Cookie `clash_merge_source_auth`，无需 HTTP Basic 用户名密码，也不需要先登录。请求必须携带 `X-Requested-With: XMLHttpRequest` 和 `Content-Type: application/json`。以下为 Bash 示例，请将 `SOURCE_API_TOKEN` 替换为管理页接口文档显示的凭据：
+
+```bash
+curl --request POST 'https://YOUR_SERVER/api/subscriptions' \
+  --cookie 'clash_merge_source_auth=SOURCE_API_TOKEN' \
+  --header 'X-Requested-With: XMLHttpRequest' \
+  --header 'Content-Type: application/json' \
+  --data '{"url":"https://example.com/sub?token=YOUR_TOKEN","name":"备用订阅"}'
+
+curl --request DELETE 'https://YOUR_SERVER/api/subscriptions' \
+  --cookie 'clash_merge_source_auth=SOURCE_API_TOKEN' \
+  --header 'X-Requested-With: XMLHttpRequest' \
+  --header 'Content-Type: application/json' \
+  --data '{"url":"https://example.com/sub?token=YOUR_TOKEN"}'
+```
+
+服务首次启动时用安全随机数生成 32 字节（256 位）凭据，保存到 `config.json` 同目录的 `subscription-api.token`（服务器上为 `/var/lib/clash-merge/subscription-api.token`，权限 0600），后续启动读取同一个值。该凭据与发布订阅的访问令牌独立，不能用来访问其他管理接口。凭据不写入代码或配置文件，不提交到仓库；删除凭据文件后重启会重新生成，旧值失效。
+
+登录后的 `/admin` 和 `/api/config` 会给浏览器设置这个 Cookie（HttpOnly、SameSite=Strict、路径 `/api/subscriptions`，公网 HTTPS 下带 Secure），因此管理页新增操作照常可用。`GET /api/config` 仅向已登录管理员返回 `subscription_api_auth`，用于文档示例及 Markdown 下载。管理页及其他接口仍使用原有管理员登录；桌面版仍只允许本机访问。
+
+成功响应包含 `ok: true`、`saved_only: true`、`run_started: false`、`next_run`（原计划时间）和增删数量。新增显式传 `run_now: true` 时改为返回实际执行结果。错误格式为 `{"detail":"说明"}` 或 `{"errors":["字段：说明"]}`；400 为参数无效、重复或超出限制，401 为 Cookie 缺少或无效，403 为缺少请求头或桌面来源校验失败，503 为接口 Cookie 凭据不可用。
+
+原按 ID 删除接口 `DELETE /api/subscriptions/{id}` 仍可用，默认也只保存；显式加 `?run_now=true` 才尝试立即执行，管理页的删除按钮使用此参数。
 
 验证：`python -m unittest discover -s tests -q`；`python scripts/verify_connectivity.py [mihomo路径]`；`python scripts/verify_stability.py [mihomo路径]`；`python scripts/verify_protocol_import.py [mihomo路径]`。后两项用真实内核验证 3/5 次采样投票和全部 18 种原生协议配置。

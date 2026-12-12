@@ -122,8 +122,9 @@ class SkipConnectivityTests(unittest.TestCase):
         fake.proc.poll.return_value = None
         fake.connection_batch.return_value = {}
         fake.check_one.return_value = {'measured': True, 'score': 3, 'attempts': 1}
+        checker = MihomoChecker(self.cfg)
         with patch('app.purity.MihomoChecker', return_value=fake):
-            records = MihomoChecker(self.cfg)._check_shard([normal, rn], 0)
+            records = checker._check_shard([normal, rn], 0)
         fake.connection_batch.assert_called_once_with([normal])
         self.assertFalse(records[dedup_key(normal)]['connected'])
         rec = records[dedup_key(rn)]
@@ -137,8 +138,9 @@ class SkipConnectivityTests(unittest.TestCase):
         fake = Mock()
         fake.proc.poll.return_value = None
         fake.check_one.return_value = {'measured': False, 'score': None, 'attempts': 2}
+        checker = MihomoChecker(self.cfg)
         with patch('app.purity.MihomoChecker', return_value=fake):
-            rec = MihomoChecker(self.cfg)._check_shard([rn], 0)[dedup_key(rn)]
+            rec = checker._check_shard([rn], 0)[dedup_key(rn)]
         fake.connection_batch.assert_not_called()
         self.assertTrue(rec['connected'])
 
@@ -149,8 +151,9 @@ class SkipConnectivityTests(unittest.TestCase):
                 checker.check_one(node('racknerd'), count_failure=False)
         self.assertEqual(checker.score_failures, 0)
 
-    def test_skipped_node_is_never_a_front(self):
-        rn, a, back = node('racknerd', 1), node('front', 2), node('静态 backend', 3)
+    def test_other_skipped_node_is_never_a_front(self):
+        self.cfg.data['connectivity_skip_keywords'] = ['BWG']
+        rn, a, back = node('BWG', 1), node('front', 2), node('静态 backend', 3)
         calls = []
         def stage(nodes, front=None):
             calls.append(front)
