@@ -151,10 +151,10 @@ def lookup(rows, cache, exclude=None):
         key = fingerprint(row['url'])
         if not key or row['id'] == exclude:
             continue
-        if not cache.get(key, {}).get('session') or cache[key].get('error'):
-            missing += 1
-        if key not in cache:
+        if not cache.get(key, {}).get('session'):
             continue
+        if cache[key].get('error'):
+            missing += 1
         for follow in cache[key]['follows']:
             owners.setdefault(follow['source_id'], []).append(row.get('name') or row['id'])
     return owners, missing

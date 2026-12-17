@@ -163,7 +163,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
       options = { ...login.value, mcii_confirm: confirmation }
       const warnings = items.flatMap(item => item.follows.flatMap(follow => follow.owners.map(owner =>
         `【${owner}】已经包含了「${follow.name}」订阅源（#${follow.source_id}）`)))
-      if (items.some(item => !item.configured || item.missing || item.error)) warnings.push('部分 MCII 订阅未配置登录 Cookie 或刷新失败，查重结果不完整。')
+      if (items.some(item => item.missing || item.error)) warnings.push('部分 MCII 订阅刷新失败，查重结果可能已过期。')
       if (warnings.length && !window.confirm(warnings.join('\n') + '\n\n仍要保存吗？')) return
     }
     if (action === 'add') {

@@ -35,6 +35,15 @@ class MciiTests(unittest.TestCase):
                                                   request=httpx.Request('GET', mcii.ORIGIN))
         self.cookie = 'Cookie: other=ignored; nodepool_session=fake-session'
 
+    def test_ignore_unconfigured_but_warn_on_refresh_error(self):
+        rows = self.cfg.subscriptions
+        key = mcii.fingerprint(self.first)
+        self.assertEqual(mcii.lookup(rows, {}), ({}, 0))
+        entry = {'follows': [{'source_id': 7, 'name': '家宽'}]}
+        self.assertEqual(mcii.lookup(rows, {key: entry}), ({}, 0))
+        entry.update(session='encrypted', error='刷新失败')
+        self.assertEqual(mcii.lookup(rows, {key: entry}), ({7: ['甲']}, 1))
+
     def test_save_and_duplicate(self):
         self.client.patch('/api/subscriptions/a', json={'mcii_cookie': self.cookie}).raise_for_status()
         self.remote.assert_awaited_once_with(mcii.ORIGIN + 'api/v1/subscriptions',

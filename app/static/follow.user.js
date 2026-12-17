@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MCII 跟随来源查重
 // @namespace    __ORIGIN__
-// @version      2.0.0
+// @version      2.0.1
 // @match        https://proxy.mcii.cc/*
 // @connect      __HOST__
 // @grant        GM_xmlhttpRequest
@@ -77,7 +77,7 @@
         const [id, result] = await Promise.all([identify(card, name), summary()])
         const found = result.items.find(item => String(item.source_id) === String(id))
         warning = (found?.owners || []).map(owner => `【${owner}】已经包含了「${name}」订阅源（#${id}）`).join('\n')
-        if (result.missing) warning += `\n还有 ${result.missing} 个订阅未配置或刷新失败，查重不完整。`
+        if (result.missing) warning += `\n有 ${result.missing} 个订阅刷新失败，查重结果可能已过期。`
       } catch (error) { warning = '未完成查重。' + error.message }
       if (warning && !confirm(warning.trim() + '\n\n仍要跟随吗？')) return
       if (!button.isConnected || button.disabled || button.textContent.includes('已跟随') || card?.querySelector('header strong')?.textContent.trim() !== name) return
