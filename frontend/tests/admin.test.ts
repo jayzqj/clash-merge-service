@@ -340,6 +340,26 @@ describe('运行概览与报告', () => {
 describe('订阅源管理', () => {
   beforeEach(() => visit('sources'))
 
+  it('跟随来源紧邻来源摘要，直接显示图片并支持放大和移除', async () => {
+    config.subscriptions[0].follow_version = 'abc'
+    config.subscriptions[0].follow_image = 'data:image/png;base64,AAAA'
+    await refresh()
+    await wrapper.get('input[type=search]').setValue('site0')
+    expect(wrapper.findAll('thead th').map(column => column.text()).slice(2, 5)).toEqual(['来源摘要', '跟随来源', '启用状态'])
+    const src = '/api/subscriptions/sub-0/follow-image?v=abc'
+    expect(wrapper.get('tbody td:nth-child(4) img').attributes('src')).toBe(src)
+    await wrapper.get('[aria-label="放大跟随来源 线路 0"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('img[alt="跟随来源大图"]')?.getAttribute('src')).toBe(src)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    await wrapper.get('[aria-label="编辑 线路 0"]').trigger('click')
+    await flushPromises()
+    await click('移除图片')
+    await click('保存修改')
+    expect(submit).toHaveBeenCalledWith('/api/subscriptions/sub-0', 'PATCH', { follow_image: '' })
+  })
+
   it('新增并立即执行在时段外同时提示新增结果和自动时段', async () => {
     await click('新增订阅')
     input('.modal-body textarea', 'https://extra.example.org/sub')

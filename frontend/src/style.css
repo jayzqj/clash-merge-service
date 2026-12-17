@@ -299,6 +299,10 @@
   .data-table th:first-child { width: 26%; }
   .data-table th:nth-child(2) { width: 130px; }
   .data-table th:nth-child(4) { width: 110px; }
+  .source-list .data-table th:first-child { width: 19%; }
+  .source-list .data-table th:nth-child(4) { width: 27%; }
+  .source-list .data-table th:nth-child(5) { width: 110px; }
+  .source-list .data-table td { overflow-wrap: anywhere; }
   .data-table th:last-child { width: 150px; text-align: center; }
   .data-table td:last-child > div { justify-content: center; }
   .data-table small { margin-top: 4px; }

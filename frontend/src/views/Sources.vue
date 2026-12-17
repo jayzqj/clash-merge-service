@@ -14,7 +14,7 @@ import SourceApi from './SourceApi.vue'
 const props = defineProps<{ config: Config }>()
 const columns = [
   { key: 'name', label: '订阅名称' }, { key: 'type', label: '来源类型' },
-  { key: 'preview', label: '来源摘要' }, { key: 'enabled', label: '启用状态' },
+  { key: 'preview', label: '来源摘要' }, { key: 'follow', label: '跟随来源' }, { key: 'enabled', label: '启用状态' },
   { key: 'actions', label: '操作' }
 ]
 const query = ref('')
@@ -48,6 +48,54 @@ const mode = ref<Mode>()
 const target = ref<Source>()
 const name = ref('')
 const url = ref('')
+const followImage = ref('')
+const enlarged = ref('')
+function imageUrl(source: Source) {
+  return `/api/${sourcePath(source.id)}/follow-image?v=${source.follow_version}`
+}
+async function selectImage(file?: File) {
+  if (!file || pending.value) return
+  failure.value = ''
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024) {
+    failure.value = '请选择 10 MB 以内的 PNG、JPG 或 WebP 图片。'
+    return
+  }
+  pending.value = true
+  try {
+    const bitmap = await createImageBitmap(file)
+    try {
+      const canvas = document.createElement('canvas')
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error()
+      let scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height))
+      for (let attempt = 0; attempt < 8; attempt++) {
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+        const data = canvas.toDataURL('image/png')
+        if (data.startsWith('data:image/png;') && data.length <= 699070) {
+          followImage.value = data
+          return
+        }
+        scale *= 0.8
+      }
+      failure.value = '图片过大，请裁剪后重试。'
+    } finally { bitmap.close() }
+  } catch { failure.value = '无法读取图片，请更换图片后重试。' }
+  finally { pending.value = false }
+}
+function upload(event: Event) {
+  const input = event.target as HTMLInputElement
+  selectImage(input.files?.[0])
+  input.value = ''
+}
+function paste(event: ClipboardEvent) {
+  const file = event.clipboardData?.files[0]
+  if (file?.type.startsWith('image/')) {
+    event.preventDefault()
+    selectImage(file)
+  }
+}
 const preview = computed(() => {
   if (!/^\s*[\[{]/.test(url.value)) return url.value
   try {
@@ -67,6 +115,7 @@ function reset() {
   target.value = undefined
   name.value = ''
   url.value = ''
+  followImage.value = ''
   loading.value = false
   failure.value = ''
 }
@@ -93,6 +142,7 @@ async function open(action: Mode, item?: Source) {
     target.value = full
     name.value = full.name || ''
     url.value = full.url
+    followImage.value = full.follow_image || ''
   } catch (error) {
     if (request !== requestId) return
     reset()
@@ -115,7 +165,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
   try {
     let message: string
     if (action === 'add') {
-      const result = await api(path, 'POST', { name: name.value.trim(), url: content, run_now: runNow })
+      const result = await api(path, 'POST', { name: name.value.trim(), url: content, run_now: runNow, follow_image: followImage.value || undefined })
       message = resultText(result, result.imported_nodes == null ? `已新增 ${result.added_subscriptions ?? 1} 个订阅源`
         : `已导入 ${result.imported_nodes} 个节点，跳过 ${result.skipped_entries ?? 0} 项`)
       query.value = ''
@@ -125,12 +175,13 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
     } else if (action === 'toggle') {
       message = resultText(await api(path, 'PATCH', { enabled: !source?.enabled }), source?.enabled ? '已停用' : '已启用')
     } else {
-      const patch: {name?: string; url?: string} = {}
+      const patch: Partial<Source> = {}
+      if (followImage.value !== (source?.follow_image || '')) patch.follow_image = followImage.value
       if (name.value.trim() !== (source?.name || '')) patch.name = name.value.trim()
       if (content !== source?.url.trim()) patch.url = content
       if (!Object.keys(patch).length) return reset()
       const result = await api(path, 'PATCH', patch)
-      message = patch.url ? resultText(result, '来源已更新') : '名称已保存，执行计划保持不变'
+      message = patch.url ? resultText(result, '来源已更新') : '已保存，执行计划保持不变'
     }
     reset()
     notify(message)
@@ -155,7 +206,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
       <button class="btn btn-primary" :disabled="pending" @click="open('add')"><Icon name="plus" size="sm" />新增订阅</button>
     </div>
   </div>
-  <section class="panel overflow-hidden">
+  <section class="panel overflow-hidden source-list">
     <div class="filter-bar">
       <SearchInput v-model="query" placeholder="搜索名称、ID 或域名" />
       <select v-model="filter" aria-label="启用状态筛选">
@@ -169,6 +220,12 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
         <span class="badge" :class="row.source_kind === 'nodes' ? 'violet' : 'blue'">{{ row.source_kind === 'nodes' ? '本地节点' : '远程订阅' }}</span>
       </template>
       <template #cell-preview="{ row }"><span class="hint">{{ summary(row) }}</span></template>
+      <template #cell-follow="{ row }">
+        <button v-if="row.follow_version" class="max-w-full cursor-zoom-in" :aria-label="`放大跟随来源 ${row.name || row.id}`" @click="enlarged = imageUrl(row)">
+          <img :src="imageUrl(row)" alt="跟随来源" loading="lazy" class="max-h-24 max-w-full object-contain rounded-md" />
+        </button>
+        <span v-else class="hint">—</span>
+      </template>
       <template #cell-enabled="{ row }">
         <Toggle :model-value="row.enabled" :disabled="pending" :aria-label="`${row.enabled ? '停用' : '启用'} ${row.name || row.id}`"
           @update:model-value="mutate('toggle', row)" />
@@ -183,21 +240,31 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
     </DataTable>
     <div class="pager"><Pagination v-model:page="page" :total="filtered.length" :page-size="pageSize" /></div>
   </section>
+  <BaseDialog :show="!!enlarged" title="跟随来源" @close="enlarged = ''">
+    <img v-if="enlarged" :src="enlarged" alt="跟随来源大图" class="mx-auto max-w-full" />
+  </BaseDialog>
   <BaseDialog :show="mode === 'view' || mode === 'edit' || mode === 'add'" :title="mode ? titles[mode] : ''"
     :show-close-button="!pending" @close="close">
     <div v-if="loading" role="status">正在读取来源…</div>
     <div v-else-if="mode === 'view'">
       <strong>{{ target?.name || '未命名' }} · {{ target?.id }}</strong>
+      <img v-if="followImage" :src="followImage" alt="跟随来源" class="mt-3 max-w-full" />
       <pre class="code mt-3" tabindex="0">{{ preview }}</pre>
     </div>
-    <div v-else class="space-y-4">
+    <div v-else class="space-y-4" @paste="paste">
       <label class="field">订阅名称<input v-model="name" placeholder="选填，最多 100 个字符" maxlength="100" :disabled="pending" autocomplete="off" /></label>
+      <div class="space-y-2">
+        <label class="field">跟随来源<input type="file" accept="image/png,image/jpeg,image/webp" :disabled="pending" @change="upload" /></label>
+        <p class="hint">选填，可直接粘贴截图或上传 10 MB 以内的 PNG、JPG、WebP。{{ mode === 'add' ? '批量新增时共用这张图片。' : '' }}</p>
+        <img v-if="followImage" :src="followImage" alt="跟随来源预览" class="max-h-40 max-w-full rounded-md" />
+        <button v-if="followImage" class="text-link" :disabled="pending" @click="followImage = ''">移除图片</button>
+      </div>
       <label class="field">订阅链接或节点配置
         <textarea v-model="url" :disabled="pending" rows="7" maxlength="1048576" spellcheck="false" autocomplete="off"
           :placeholder="mode === 'edit' ? '填写单个来源的完整内容' : '粘贴订阅链接、节点分享链接、YAML、JSON 或 Base64'"></textarea>
       </label>
       <p v-if="mode === 'add'" class="hint">多条订阅链接用换行或竖线分隔，共用同一名称。节点配置请单独提交，支持 Markdown 代码块。最多 200 个来源，每次可导入 5000 个节点。</p>
-      <p v-else class="hint">仅改名不会启动检测。替换来源内容后会尝试执行完整检测。</p>
+      <p v-else class="hint">仅修改名称或图片不会启动检测。替换来源内容后会尝试执行完整检测。</p>
       <p v-if="failure" class="alert" role="alert">{{ failure }}</p>
     </div>
     <template #footer>
