@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MCII 跟随来源查重
 // @namespace    __ORIGIN__
-// @version      1.0.0
+// @version      2.0.0
 // @match        https://proxy.mcii.cc/*
 // @connect      __HOST__
 // @grant        GM_xmlhttpRequest
@@ -14,14 +14,13 @@
 (() => {
   'use strict'
   const base = '__ORIGIN__/api/mcii/'
-  const storage = base + 'key'
-  function request(path, data) {
+  const storage = base + 'readonly'
+  function summary() {
     return new Promise((resolve, reject) => {
-      const fail = () => reject(new Error('服务器查重失败，请检查同步码或网络'))
+      const fail = () => reject(new Error('服务器查重失败，请检查查重码或网络'))
       GM_xmlhttpRequest({
-        url: base + path, method: data ? 'POST' : 'GET', anonymous: true, redirect: 'error', timeout: 12000,
-        headers: { Authorization: 'Bearer ' + GM_getValue(storage, ''), 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/json' },
-        data: data ? JSON.stringify(data) : undefined,
+        url: base + 'summary', method: 'GET', anonymous: true, redirect: 'error', timeout: 12000,
+        headers: { Authorization: 'Bearer ' + GM_getValue(storage, '') },
         onload(response) {
           if (response.status !== 200) return fail()
           try { resolve(JSON.parse(response.responseText)) } catch { fail() }
@@ -34,37 +33,13 @@
     if (!response.ok) throw new Error('请确认 MCII 已登录')
     return response.json()
   }
-  async function snapshot(item) {
-    const url = new URL(item.url, location.origin)
-    if (url.origin !== location.origin || !item.url) throw new Error('订阅地址无法匹配')
-    url.searchParams.delete('format')
-    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url.pathname + url.search))
-    const fingerprint = Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, '0')).join('')
-    const names = new Map((item.follow_details || []).map(row => [Number(row.source_id), row.name]))
-    const ids = new Set([...(item.follow_source_ids || []).map(Number), ...names.keys()])
-    return { fingerprint, follows: Array.from(ids, source_id => ({ source_id, name: names.get(source_id) || `来源 #${source_id}` })) }
-  }
-  async function sync() {
-    const data = await site('subscriptions')
-    const items = await Promise.all(data.items.map(snapshot))
-    const result = await request('sync', items)
-    return `已同步 ${items.length} 条，匹配本服务 ${result.matched} 条订阅`
-  }
-  function manual() { sync().then(message => alert(message)).catch(error => alert(error.message)) }
-  GM_registerMenuCommand('配置同步码', () => {
-    const key = prompt('粘贴管理页「订阅源 → MCII 同步」的同步码。留空可停用同步。')
+  GM_registerMenuCommand('配置查重码', () => {
+    const key = prompt('粘贴管理页「订阅源 → MCII 查重」的只读查重码，留空停用。')
     if (key == null) return
-    if (key.trim() && !/^[a-f0-9]{64}$/.test(key.trim())) return alert('同步码格式不正确')
+    if (key.trim() && !/^[a-f0-9]{64}$/.test(key.trim())) return alert('查重码格式不正确')
     GM_setValue(storage, key.trim())
-    if (key.trim()) manual()
+    if (key.trim()) summary().then(result => alert('查重已开启，服务器共有 ' + result.items.length + ' 个来源')).catch(error => alert(error.message))
   })
-  GM_registerMenuCommand('立即同步跟随来源', manual)
-  function auto() {
-    if (GM_getValue(storage, '') && !document.hidden) sync().catch(error => console.warn('MCII 同步未完成', error.message))
-  }
-  auto()
-  window.addEventListener('focus', auto)
-  setInterval(auto, 120000)
 
   async function identify(card, name) {
     const provider = card.querySelector('header small')?.textContent.trim()
@@ -88,7 +63,6 @@
   document.addEventListener('click', async event => {
     const button = event.target.closest?.('button')
     if (!button || approved.has(button) || !GM_getValue(storage, '')) return
-    if (/保存组合|保存修改/.test(button.textContent)) setTimeout(auto, 2000)
     if (!/跟随来源|已单选\s*\d+/.test(button.textContent)) return
     const card = button.closest('article.gallery-card')
     const name = card?.querySelector('header strong')?.textContent.trim()
@@ -100,10 +74,10 @@
       let warning = ''
       try {
         if (!name) throw new Error('无法读取来源卡片')
-        const id = await identify(card, name)
-        const result = await request('check/' + encodeURIComponent(id))
-        warning = result.owners.map(owner => `【${owner}】已经包含了「${name}」订阅源（#${id}）`).join('\n')
-        if (result.missing) warning += `\n还有 ${result.missing} 个订阅未同步，查重不完整。`
+        const [id, result] = await Promise.all([identify(card, name), summary()])
+        const found = result.items.find(item => String(item.source_id) === String(id))
+        warning = (found?.owners || []).map(owner => `【${owner}】已经包含了「${name}」订阅源（#${id}）`).join('\n')
+        if (result.missing) warning += `\n还有 ${result.missing} 个订阅未配置或刷新失败，查重不完整。`
       } catch (error) { warning = '未完成查重。' + error.message }
       if (warning && !confirm(warning.trim() + '\n\n仍要跟随吗？')) return
       if (!button.isConnected || button.disabled || button.textContent.includes('已跟随') || card?.querySelector('header strong')?.textContent.trim() !== name) return

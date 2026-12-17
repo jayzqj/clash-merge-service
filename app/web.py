@@ -213,6 +213,7 @@ async def lifespan(app: FastAPI):
                         "the admin page and notifications cannot show the subscription URL")
     STATE = load_state(CFG)
     task = _spawn(scheduler_loop(CFG, STATE))
+    _spawn(mcii.refresh_loop(CFG))
     log.info("clash-merge service started; next run %s", STATE.next_run)
     yield
     pending = list(_TASKS)
@@ -572,6 +573,9 @@ class ScoreCacheClear(BaseModel):
 
 
 class SubscriptionPatch(BaseModel):
+    mcii_cookie: str = Field(default='', max_length=16384, repr=False)
+    mcii_clear: bool = False
+    mcii_confirm: str = ''
     enabled: bool | None = None
     url: str | None = Field(default=None, min_length=1, max_length=MAX_SOURCE_LENGTH)
     name: str | None = Field(default=None, max_length=100)
@@ -703,12 +707,12 @@ async def api_put_config(body: SettingsIn, request: Request,
 
 
 def _mcii_key():
-    return hmac.digest(_subscription_api_token().encode(), b'mcii-follow-sync-v1', 'sha256').hex()
+    return hmac.digest(_subscription_api_token().encode(), b'mcii-summary-v2', 'sha256').hex()
 
 
 def _check_mcii(request: Request):
     if not secrets.compare_digest(request.headers.get('authorization', '').encode(), ('Bearer ' + _mcii_key()).encode()):
-        raise HTTPException(401, '同步码无效')
+        raise HTTPException(401, '查重码无效')
 
 
 @app.get('/api/mcii/key')
@@ -726,30 +730,49 @@ async def mcii_script():
                              media_type='application/javascript')
 
 
-@app.post('/api/mcii/sync')
-async def mcii_sync(items: list[mcii.Snapshot], _auth=Depends(_check_mcii)):
-    if len(items) > MAX_SUBSCRIPTIONS or sum(len(item.follows) for item in items) > 5000:
-        raise HTTPException(400, '同步条目过多')
-    return {'matched': mcii.sync(_cfg(), items)}
-
-
-@app.get('/api/mcii/check/{source_id}')
-async def mcii_check(source_id: int, _auth=Depends(_check_mcii)):
-    owners, missing = mcii.lookup(_cfg().subscriptions, mcii.read(_cfg()))
-    return {'owners': owners.get(source_id, []), 'missing': missing}
+@app.get('/api/mcii/summary')
+async def mcii_summary(_auth=Depends(_check_mcii)):
+    rows = _cfg().subscriptions
+    cache = mcii.read(_cfg())
+    owners, missing = mcii.lookup(rows, cache)
+    names = {}
+    for row in rows:
+        for follow in cache.get(mcii.fingerprint(row['url']), {}).get('follows', []):
+            number = follow['source_id']
+            if number not in names or names[number] == f'来源 #{number}':
+                names[number] = follow['name']
+    return {'items': [{'source_id': number, 'name': names[number], 'owners': owners[number]}
+                      for number in sorted(owners)], 'missing': missing}
 
 
 class MciiPreview(BaseModel):
     urls: list[str] = Field(max_length=MAX_SUBSCRIPTIONS)
     exclude: str = ''
+    mcii_cookie: str = Field(default='', max_length=16384, repr=False)
+    mcii_clear: bool = False
+
+
+async def _mcii_review(urls, body, exclude='', saving=False):
+    cfg = _cfg()
+    previous = next((row['url'] for row in cfg.subscriptions if row['id'] == exclude), '')
+    updates = await mcii.prepare(cfg, urls, body.mcii_cookie, previous, body.mcii_clear)
+    existing = [row for row in cfg.subscriptions if row['id'] != exclude]
+    rows = [{'url': url, 'id': f'draft-{index}', 'name': f'本次第 {index} 条'}
+            for index, url in enumerate(filter(mcii.fingerprint, urls), 1)]
+    mcii.describe(rows, existing + rows, mcii.read(cfg) | updates)
+    items = [row['mcii'] for row in rows]
+    warnings = [f"【{owner}】已经包含了「{follow['name']}」订阅源（#{follow['source_id']}）"
+                for item in items for follow in item['follows'] for owner in follow['owners']]
+    confirmation = hmac.digest(_mcii_key().encode(), repr(warnings).encode(), 'sha256').hex() if warnings else ''
+    if saving and warnings and body.mcii_confirm != confirmation:
+        raise HTTPException(409, '\n'.join(warnings) + '，请重新查重并确认保存')
+    return updates, {'items': items, 'confirmation': confirmation}
 
 
 @app.post('/api/mcii/preview')
 async def mcii_preview(body: MciiPreview, _user: str = Depends(_check_auth)):
-    rows = [{'url': url, 'id': f'draft-{index}', 'name': f'本次第 {index} 条'} for index, url in enumerate(body.urls, 1)]
-    existing = [row for row in _cfg().subscriptions if row['id'] != body.exclude]
-    mcii.describe(rows, existing + rows, mcii.read(_cfg()))
-    return {'items': [row.get('mcii') for row in rows]}
+    _, result = await _mcii_review(body.urls, body, body.exclude)
+    return result
 
 
 @app.post("/api/subscriptions")
@@ -763,6 +786,9 @@ async def api_add_subscription(body: SubscriptionIn,
         urls, imported = import_sources(body.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    updates = {}
+    if any(map(mcii.fingerprint, urls)):
+        updates, _ = await _mcii_review(urls, body, saving=True)
     if len(cfg.subscriptions) + len(urls) > MAX_SUBSCRIPTIONS:
         raise HTTPException(status_code=400,
                             detail=f"新增后订阅源数量超过上限 {MAX_SUBSCRIPTIONS}，请减少地址数量")
@@ -776,6 +802,8 @@ async def api_add_subscription(body: SubscriptionIn,
     sources = [{"id": cfg.new_subscription_id(), "url": url,
                 "name": body.name.strip(), "enabled": True} for url in urls]
     cfg.data.setdefault("subscriptions", []).extend(sources)
+    if updates:
+        mcii.save(cfg, updates)
     cfg.save()
     imported["added_subscriptions"] = len(sources)
     if not body.run_now:
@@ -800,6 +828,8 @@ async def api_delete_subscription_source(body: SubscriptionDelete,
         raise HTTPException(status_code=404, detail="未找到该订阅源")
     cfg.data["subscriptions"] = remaining
     cfg.save()
+    if mcii.fingerprint(url):
+        mcii.save(cfg)
     return _saved_sources_response(deleted_subscriptions=deleted)
 
 
@@ -817,11 +847,14 @@ async def api_delete_subscription(sub_id: str,
                                   _user: str = Depends(_check_auth)):
     cfg = _cfg()
     before = len(cfg.subscriptions)
+    removed_mcii = any(row['id'] == sub_id and mcii.fingerprint(row['url']) for row in cfg.subscriptions)
     cfg.data["subscriptions"] = [s for s in cfg.subscriptions
                                  if s.get("id") != sub_id]
     if len(cfg.subscriptions) == before:
         raise HTTPException(status_code=404, detail="subscription not found")
     cfg.save()
+    if removed_mcii:
+        mcii.save(cfg)
     if not run_now:
         return _saved_sources_response(deleted_subscriptions=before - len(cfg.subscriptions))
     return _changed_response(manual=True)
@@ -835,11 +868,19 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
     if target is None:
         raise HTTPException(status_code=404, detail="subscription not found")
     imported = {}
+    url = target['url']
     if body.url:
         try:
             url, imported = import_source(body.url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+    old_url = target['url']
+    updates = {}
+    if mcii.fingerprint(url) and (body.enabled is None or body.url or body.name is not None or body.mcii_cookie or body.mcii_clear):
+        updates, _ = await _mcii_review([url], body, sub_id, saving=True)
+        if not any(row is target and row['url'] == old_url for row in cfg.subscriptions):
+            raise HTTPException(409, '订阅已变化，请刷新后重试')
+    if body.url:
         identity = source_identity(url)
         if any(s is not target and source_identity(s.get("url", "")) == identity
                for s in cfg.subscriptions):
@@ -849,6 +890,8 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
         target["enabled"] = body.enabled
     if body.name is not None:
         target["name"] = body.name.strip()
+    if updates or (mcii.fingerprint(old_url) and url != old_url):
+        mcii.save(cfg, updates)
     cfg.save()
     # A display-name edit changes no pipeline inputs or schedule.
     if body.url is None and body.enabled is None:

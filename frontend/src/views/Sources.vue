@@ -51,22 +51,38 @@ const name = ref('')
 const url = ref('')
 const setup = ref(false)
 const matches = ref<MciiInfo[]>([])
+const cookie = ref('')
+const clearCookie = ref(false)
+const checking = ref(false)
+const login = computed(() => ({ mcii_cookie: cookie.value.trim(), mcii_clear: clearCookie.value }))
 const mciiUrls = computed(() => url.value.split(/[|\r\n]+/).map(value => value.trim()).filter(value => value.startsWith('https://proxy.mcii.cc/')))
 let lookupId = 0
 let timer: number
 async function checkSources() {
   const id = ++lookupId
   window.clearTimeout(timer)
-  if (!mciiUrls.value.length) return []
-  const result = await api<{ items: MciiInfo[] }>('mcii/preview', 'POST', { urls: mciiUrls.value, exclude: target.value?.id || '' })
-  if (id === lookupId) matches.value = result.items
-  return result.items
+  checking.value = true
+  failure.value = ''
+  try {
+    const result = await api<{ items: MciiInfo[]; confirmation: string }>('mcii/preview', 'POST',
+      { urls: mciiUrls.value, exclude: target.value?.id || '', ...login.value })
+    if (id === lookupId) matches.value = result.items
+    return result
+  } finally {
+    if (id === lookupId) checking.value = false
+  }
 }
-watch(url, () => {
-  lookupId++
+function previewSources() {
+  const request = checkSources()
+  const id = lookupId
+  request.catch(error => { if (id === lookupId) failure.value = errorText(error) })
+}
+watch([url, cookie, clearCookie], () => {
+  ++lookupId
+  checking.value = false
   matches.value = []
   window.clearTimeout(timer)
-  if (mciiUrls.value.length && mode.value !== 'view') timer = window.setTimeout(() => checkSources().catch(() => { failure.value = '跟随来源查询失败，请重试。' }), 350)
+  if (mciiUrls.value.length && mode.value !== 'view') timer = window.setTimeout(previewSources, 500)
 })
 async function copyKey() {
   try { await copyText((await api<{ key: string }>('mcii/key')).key) }
@@ -91,6 +107,8 @@ function reset() {
   mode.value = undefined
   target.value = undefined
   name.value = ''
+  cookie.value = ''
+  clearCookie.value = false
   url.value = ''
   loading.value = false
   failure.value = ''
@@ -115,7 +133,7 @@ async function open(action: Mode, item?: Source) {
   try {
     const full = await api<Source>(sourcePath(item.id))
     if (request !== requestId) return
-    target.value = full
+    target.value = { ...full, mcii: item.mcii }
     name.value = full.name || ''
     url.value = full.url
   } catch (error) {
@@ -139,15 +157,17 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
   failure.value = ''
   try {
     let message: string
+    let options = {}
     if ((action === 'add' || action === 'edit') && mciiUrls.value.length) {
-      const items = await checkSources()
+      const { items, confirmation } = await checkSources()
+      options = { ...login.value, mcii_confirm: confirmation }
       const warnings = items.flatMap(item => item.follows.flatMap(follow => follow.owners.map(owner =>
         `【${owner}】已经包含了「${follow.name}」订阅源（#${follow.source_id}）`)))
-      if (items.some(item => !item.updated || item.missing)) warnings.push('存在未同步的 MCII 订阅，查重结果不完整。')
+      if (items.some(item => !item.configured || item.missing || item.error)) warnings.push('部分 MCII 订阅未配置登录 Cookie 或刷新失败，查重结果不完整。')
       if (warnings.length && !window.confirm(warnings.join('\n') + '\n\n仍要保存吗？')) return
     }
     if (action === 'add') {
-      const result = await api(path, 'POST', { name: name.value.trim(), url: content, run_now: runNow })
+      const result = await api(path, 'POST', { name: name.value.trim(), url: content, run_now: runNow, ...options })
       message = resultText(result, result.imported_nodes == null ? `已新增 ${result.added_subscriptions ?? 1} 个订阅源`
         : `已导入 ${result.imported_nodes} 个节点，跳过 ${result.skipped_entries ?? 0} 项`)
       query.value = ''
@@ -157,12 +177,12 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
     } else if (action === 'toggle') {
       message = resultText(await api(path, 'PATCH', { enabled: !source?.enabled }), source?.enabled ? '已停用' : '已启用')
     } else {
-      const patch: {name?: string; url?: string} = {}
+      const patch: {name?: string; url?: string} = { ...options }
       if (name.value.trim() !== (source?.name || '')) patch.name = name.value.trim()
       if (content !== source?.url.trim()) patch.url = content
       if (!Object.keys(patch).length) return reset()
       const result = await api(path, 'PATCH', patch)
-      message = patch.url ? resultText(result, '来源已更新') : '名称已保存，执行计划保持不变'
+      message = patch.url ? resultText(result, '来源已更新') : mciiUrls.value.length ? '订阅和跟随来源已保存' : '名称已保存，执行计划保持不变'
     }
     reset()
     notify(message)
@@ -183,7 +203,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
   <div class="page-title">
     <div class="flex items-center gap-3"><h1>订阅源</h1><span class="hint">{{ enabled }} / {{ sources.length }} 已启用</span></div>
     <div class="actions">
-      <button class="btn btn-secondary" @click="setup = true">MCII 同步</button>
+      <button class="btn btn-secondary" @click="setup = true">MCII 查重</button>
       <button class="btn btn-secondary" :disabled="pending" @click="open('api')"><Icon name="book" size="sm" />API 文档</button>
       <button class="btn btn-primary" :disabled="pending" @click="open('add')"><Icon name="plus" size="sm" />新增订阅</button>
     </div>
@@ -204,14 +224,15 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
       <template #cell-preview="{ row }"><span class="hint">{{ summary(row) }}</span></template>
       <template #cell-follow="{ row }">
         <span v-if="!row.mcii" class="hint">—</span>
-        <button v-else-if="!row.mcii.updated" class="text-link" @click="setup = true">待同步</button>
+        <button v-else-if="!row.mcii.configured" class="text-link" @click="open('edit', row)">配置登录 Cookie</button>
         <div v-else>
           <div v-for="item in row.mcii.follows" :key="item.source_id">
             {{ item.name }} <span class="hint">#{{ item.source_id }}</span>
             <small v-if="item.owners.length" class="error-text">重复 · {{ item.owners.join('、') }}</small>
           </div>
           <span v-if="!row.mcii.follows.length">未跟随</span>
-          <small>{{ row.mcii.updated }} 同步</small>
+          <small>{{ row.mcii.updated }} 更新</small>
+          <button v-if="row.mcii.error" class="error-text" @click="open('edit', row)">{{ row.mcii.error }}，当前显示上次结果</button>
         </div>
       </template>
       <template #cell-enabled="{ row }">
@@ -228,11 +249,11 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
     </DataTable>
     <div class="pager"><Pagination v-model:page="page" :total="filtered.length" :page-size="pageSize" /></div>
   </section>
-  <BaseDialog :show="setup" title="MCII 同步" @close="setup = false">
+  <BaseDialog :show="setup" title="MCII 查重" @close="setup = false">
     <div class="space-y-4">
       <p>1. 在装有 Tampermonkey 的浏览器中，<a class="text-link" href="/api/mcii/follow.user.js" target="_blank" rel="noopener">安装跟随来源查重脚本</a>。</p>
-      <p>2. <button class="text-link" @click="copyKey">复制同步码</button>，在 MCII 网站打开油猴菜单，选择「配置同步码」并粘贴。同步码可写入跟随记录并查询订阅名称，请勿分享。</p>
-      <p>3. 每个账号登录后打开 MCII 页面，脚本会同步订阅地址指纹、来源名称和 ID。登录 Cookie 留在浏览器内。页面处于前台时每两分钟刷新一次，也可在菜单中立即同步。</p>
+      <p>2. <button class="text-link" @click="copyKey">复制只读查重码</button>，在 MCII 网站打开油猴菜单，选择「配置查重码」并粘贴。查重码可读取来源和订阅名称，请勿分享。</p>
+      <p>3. 在这里编辑每条 MCII 订阅，填写对应账号的登录 Cookie。服务器约每 5 分钟刷新一次，脚本在点击「跟随来源」时按来源 ID 查重。</p>
       <a class="text-link" href="https://proxy.mcii.cc/subscriptions" target="_blank" rel="noreferrer">前往 MCII 订阅页</a>
     </div>
     <template #footer><button class="btn btn-primary" @click="setup = false; refresh()">刷新列表</button></template>
@@ -251,10 +272,17 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
           :placeholder="mode === 'edit' ? '填写单个来源的完整内容' : '粘贴订阅链接、节点分享链接、YAML、JSON 或 Base64'"></textarea>
       </label>
       <div v-if="mciiUrls.length" class="space-y-2">
-        <strong>跟随来源</strong> · <a class="text-link" href="https://proxy.mcii.cc/subscriptions" target="_blank" rel="noreferrer">登录对应账号同步</a>
-        <button class="text-link ml-3" :disabled="pending" @click="checkSources().catch(() => failure = '查询失败')">重新查重</button>
+        <label class="field">登录 Cookie
+          <input v-model="cookie" type="password" autocomplete="new-password" maxlength="16384" :disabled="pending || clearCookie"
+            :placeholder="target?.mcii?.configured ? '已保存，留空沿用，填写可替换' : 'nodepool_session=…'" />
+        </label>
+        <p class="hint">从对应账号的 F12 请求头粘贴 Cookie。服务器仅加密保存 nodepool_session，批量链接须属于同一账号。</p>
+        <label v-if="target?.mcii?.configured"><input v-model="clearCookie" type="checkbox" :disabled="pending" @change="cookie = ''" /> 清除登录 Cookie 和来源记录</label>
+        <div><strong>跟随来源</strong>
+          <button class="text-link ml-3" :disabled="pending || checking" @click="previewSources">{{ checking ? '查询中…' : '重新查重' }}</button>
+        </div>
         <div v-for="(item, index) in matches" :key="index">
-          <small>MCII {{ index + 1 }} · {{ item.updated || '待同步，请在 MCII 页面运行油猴脚本' }}</small>
+          <small>MCII {{ index + 1 }} · {{ item.updated || '未配置登录 Cookie' }}</small>
           <div v-for="follow in item.follows" :key="follow.source_id">{{ follow.name }} #{{ follow.source_id }}
             <span v-if="follow.owners.length" class="error-text">已包含在 {{ follow.owners.join('、') }}</span>
           </div>
