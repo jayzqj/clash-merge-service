@@ -19,7 +19,7 @@ from app.output_names import append_ipv4_names
 from app.purity import MihomoChecker, build_mihomo_config
 
 
-def node(name, port, protocol="http"):
+def node(name, port, protocol="vless"):
     return {"name": name, "type": protocol, "server": "8.8.4.4", "port": port}
 
 
@@ -58,6 +58,37 @@ class FrontPriorityTests(ConfigFixture, unittest.TestCase):
         with patch.object(checker, "_run_stage", side_effect=stage):
             records = checker.check_all(fronts + backends)
         return checker, records, calls
+
+    def test_http_only_runs_behind_a_front_even_with_keyword_exemption_and_tls(self):
+        preferred = node("racknerd", 443, "tuic")
+        fallback = node("US", 8443)
+        backends = [node("日本", 80, "http"), dict(node("racknerd", 8080, "HTTP"), tls=True)]
+        checker, records, calls = self.run_check([preferred, fallback], backends,
+                                                 lambda proxy, front: front == fallback)
+        self.assertEqual(calls, [([preferred, fallback], None), (backends, preferred), (backends, fallback)])
+        self.assertEqual(checker.summary["front_candidates"], ["racknerd", "US"])
+        self.assertEqual(checker._tested(backends, fallback), backends)
+        for proxy in backends:
+            self.assertEqual(records[dedup_key(proxy)]["front_key"], dedup_key(fallback))
+
+    def test_http_without_front_is_never_probed_directly(self):
+        backends = [node("racknerd", 443, "http"), node("美国", 80, "http")]
+        checker, records, calls = self.run_check([], backends, lambda proxy, front: True)
+        self.assertEqual(calls, [])
+        self.assertEqual(checker.summary["front_candidates"], [])
+        self.assertEqual(filter_connected(backends, records)[0], [])
+        with self.assertRaisesRegex(ValueError, "前置"):
+            build_mihomo_config(backends, None, 7890, 9090)
+        with self.assertRaisesRegex(ValueError, "前置"):
+            build_mihomo_config([backends[1]], "racknerd", 7890, 9090, [backends[0]])
+
+    def test_http_config_pins_verified_front_and_drops_source_dialer(self):
+        front = node("verified", 443, "tuic")
+        back = dict(node("香港", 80, "http"), **{"dialer-proxy": "old"})
+        config = build_mihomo_config([back], front["name"], 7890, 9090, [front])
+        self.assertEqual(config["proxies"][0]["dialer-proxy"], "verified")
+        self.assertEqual(config["proxy-groups"][0]["proxies"], ["香港"])
+        self.assertEqual(back["dialer-proxy"], "old")
 
     def test_racknerd_protocol_order_and_fallback_stop_at_first_working_chain(self):
         # Display names and latency do not determine protocol priority.
@@ -128,7 +159,7 @@ class FrontPriorityTests(ConfigFixture, unittest.TestCase):
                 self.assertEqual(rec["connectivity_attempts"], 3)
                 self.assertEqual(rec["front_key"], dedup_key(front))
                 if passed:
-                    fake.check_one.assert_called_once_with(back, count_failure=True)
+                    fake.check_one.assert_called_once_with(back)
                 else:
                     fake.check_one.assert_not_called()
 
@@ -138,7 +169,7 @@ class FrontPriorityTests(ConfigFixture, unittest.TestCase):
         fallback, back = node("ordinary", 3), node("静态 backend", 999)
         for anytls_score, expected in ((5, anytls), (90, fallback)):
             with self.subTest(anytls_score=anytls_score):
-                overrides = {dedup_key(p): {"connected": True, "measured": True,
+                overrides = {dedup_key(p): {"connected": True, "measured": True, "country": "US",
                     "score": score, "delay_ms": 1} for p, score in ((tuic, 90), (anytls, anytls_score), (fallback, 5))}
                 _, records, calls = self.run_check([tuic, anytls, fallback], [back], lambda p, f: True, overrides)
                 self.assertEqual([f for _, f in calls], [None, expected])
@@ -155,8 +186,8 @@ class FrontNameTests(unittest.IsolatedAsyncioTestCase):
         nodes = [a, b, stale] + backs
         doc = {"proxies": nodes, "proxy-groups": [{"name": "all", "proxies": [p["name"] for p in nodes]}]}
         await append_ipv4_names(doc, {})
-        self.assertEqual(a["name"], f"5% {FRONT_MARKER} tu5-racknerd 8.8.4.4")
-        self.assertEqual(b["name"], f"{FRONT_MARKER} anytls-racknerd 8.8.4.4")
+        self.assertEqual(a["name"], "5% 【本轮前置-2】 tu5-racknerd 8.8.4.4")
+        self.assertEqual(b["name"], "【本轮前置-1】 anytls-racknerd 8.8.4.4")
         self.assertNotIn(FRONT_MARKER, stale["name"])
         self.assertEqual(parse_score(a["name"]), 5)
         self.assertEqual([p["dialer-proxy"] for p in backs], [a["name"], a["name"], b["name"]])
@@ -166,7 +197,7 @@ class FrontNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc, before)
 
     async def test_marker_does_not_break_group_or_exclusion_regexes_on_reapply(self):
-        p = node(f"{FRONT_MARKER} tu5-racknerd 8.8.4.4", 1, "tuic")
+        p = node("【本轮前置-300】 tu5-racknerd 8.8.4.4", 1, "tuic")
         self.assertEqual(_matching_nodes([p], [r"^tu5-racknerd$"]), [p["name"]])
         ini = parse_ini("[custom]\nexclude_remarks=^tu5-racknerd$\n")
         self.assertEqual(apply_exclude([p], ini), ([], 1))
@@ -271,21 +302,41 @@ class PublishedAddressFamilyTests(unittest.TestCase):
 
 
 class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
+    def test_front_group_rejects_indirect_backend_loop(self):
+        doc = {"proxies": [node("back", 400, "http")],
+               "proxy-groups": [{"name": "前置", "proxies": ["地区"]},
+                                {"name": "地区", "proxies": ["back"]}]}
+        with self.assertRaisesRegex(pipeline.FetchError, "循环"):
+            pipeline.bind_front_group(doc, "前置", [])
+
+    def test_legacy_front_order_and_missing_ini_group(self):
+        first, second = node("first", 1), node("second", 2)
+        backs = [dict(node(f"back{index}", 10 + index, "http"), **{"dialer-proxy": name})
+                 for index, name in enumerate(["first", "second", "second"])]
+        doc = {"proxies": [first, second] + backs, "proxy-groups": []}
+        fronts = pipeline.published_fronts(doc)
+        self.assertEqual(fronts, ["second", "first"])
+        pipeline.bind_front_group(doc, "前置", fronts)
+        self.assertEqual(doc["proxy-groups"], [{"name": "前置", "type": "select", "proxies": fronts}])
+        self.assertTrue(all(p["dialer-proxy"] == "前置" for p in backs))
+
     async def test_round_marks_actual_front_and_reapply_preserves_chain(self):
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
         tuic = dict(node("tu5-racknerd", 100, "tuic"), server="2001:4860::1")
         anytls = dict(node("anytls-racknerd", 200, "anytls"), server="2001:4860::1")
-        ordinary, back = node("ordinary", 300), node("静态 backend", 400)
+        ordinary, back = node("ordinary", 300), node("HTTP backend", 400, "http")
         ps = [tuic, anytls, ordinary, back]
         ini = ("[custom]\ncustom_proxy_group=自建`select`racknerd\n"
+               "custom_proxy_group=链式前置`select`[]⏩ 本轮前置分组`[]自建\n"
                "custom_proxy_group=⏩ 本轮前置分组`select`(本轮前置)`[]DIRECT\n"
                "custom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n")
         working = anytls
 
         def stage(checker, nodes, front=None):
             return {dedup_key(p): {"connected": front is None or dedup_key(front) == dedup_key(working),
+                'exit_samples': [[f"8.8.{p['port'] // 256}.{p['port'] % 256}"] * 3] * 2,
                 "connectivity_skipped": front is None and checker.cfg.skips_connectivity(p),
-                "measured": True, "score": 90 if checker.cfg.skips_connectivity(p) else 5,
+                "measured": True, "country": "US", "score": 90 if checker.cfg.skips_connectivity(p) else 5,
                 "delay_ms": 50, "front_key": dedup_key(front) if front else None} for p in nodes}
 
         async def write(cfg, doc):
@@ -305,12 +356,17 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
              patch.object(pipeline, "_write_output", side_effect=write):
             report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
             self.assertTrue(report["ok"], report)
+            self.assertEqual(set(report["check_timings"]), {"direct", "chain"})
             doc = read_doc()
             by_port = {p["port"]: p for p in doc["proxies"]}
             marked = by_port[anytls["port"]]["name"]
-            self.assertTrue(marked.startswith(f"90% {FRONT_MARKER} "))
+            self.assertTrue(marked.startswith("90% 【本轮前置-1】 "))
             self.assertNotIn(FRONT_MARKER, by_port[tuic["port"]]["name"])
             self.assertEqual(by_port[back["port"]]["dialer-proxy"], marked)
+            self.assertEqual((report["ordinary_nodes_out"], report["backend_total"], report["static_nodes_out"]),
+                             (3, 1, 0))
+            self.assertEqual([group["name"] for group in doc["proxy-groups"]
+                              if by_port[back["port"]]["name"] in group["proxies"]], ["🎯 链式代理后置分组"])
             self.assertEqual(report["tested_chains"], [{"node": by_port[back["port"]]["name"], "front": marked}])
             self.assertIn(marked, next(g for g in doc["proxy-groups"] if g["name"] == "自建")["proxies"])
             self.assertEqual(group_members(doc), [marked, "DIRECT"])
@@ -321,10 +377,29 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             ini = ini.replace("⏩ 本轮前置分组", "🚪 本轮前置分组")
             reapply = await pipeline.reapply_rules(self.cfg, pipeline.ServiceState())
             self.assertTrue(reapply["ok"], reapply)
+            self.assertNotIn("check_timings", reapply)
+            self.assertIn("load", reapply["step_timings"])
+            self.assertNotIn("connectivity", reapply["step_timings"])
             self.assertEqual(read_doc()["proxies"], doc["proxies"])
             self.assertEqual(group_members(read_doc()), [marked, "DIRECT"])
             self.assertEqual(reapply["current_front_groups"], "🚪 本轮前置分组")
             self.assertTrue(read_doc()["ipv6"])
+
+            self.cfg.data.update(purity_enabled=False, purity_filter_enabled=False)
+            reapply = await pipeline.reapply_rules(self.cfg, pipeline.ServiceState())
+            self.assertTrue(reapply["ok"], reapply)
+            refreshed = read_doc()
+            self.assertEqual(group_members(refreshed), [marked.removeprefix("90% "), "DIRECT"])
+            self.assertEqual(next(p["dialer-proxy"] for p in refreshed["proxies"] if p["type"] == "http"),
+                             marked.removeprefix('90% '))
+            self.cfg.data.update(purity_enabled=True, purity_filter_enabled=True)
+
+            legacy = copy.deepcopy(doc)
+            next(proxy for proxy in legacy["proxies"] if proxy["type"] == "http").pop("dialer-proxy")
+            await write(self.cfg, legacy)
+            rejected = await pipeline.reapply_rules(self.cfg, pipeline.ServiceState())
+            self.assertEqual(rejected["failed_step"], "chain")
+            self.assertEqual(read_doc(), legacy)
             self.assertFalse(read_doc()["dns"]["ipv6"])
 
             # A new round, even from previously generated names, clears stale markers.
@@ -333,9 +408,9 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
             self.assertTrue(report["ok"], report)
             by_port = {p["port"]: p for p in read_doc()["proxies"]}
-            self.assertIn(FRONT_MARKER, by_port[tuic["port"]]["name"])
-            self.assertNotIn(FRONT_MARKER, by_port[anytls["port"]]["name"])
-            self.assertEqual(by_port[back["port"]]["dialer-proxy"], by_port[tuic["port"]]["name"])
+            self.assertIn("【本轮前置-1】", by_port[tuic["port"]]["name"])
+            self.assertNotIn("【本轮前置", by_port[anytls["port"]]["name"])
+            self.assertEqual(by_port[back["port"]]["dialer-proxy"], by_port[tuic['port']]['name'])
             self.assertEqual(group_members(read_doc()), [by_port[tuic["port"]]["name"], "DIRECT"])
 
             # If no complete chain works, no front receives the marker.
@@ -344,5 +419,5 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(report["ok"], report)
             self.assertEqual(report["tested_chains"], [])
             self.assertEqual(report["static_nodes_out"], 0)
-            self.assertTrue(all(FRONT_MARKER not in p["name"] for p in read_doc()["proxies"]))
+            self.assertTrue(all("【本轮前置" not in p["name"] for p in read_doc()["proxies"]))
             self.assertEqual(group_members(read_doc()), ["DIRECT"])

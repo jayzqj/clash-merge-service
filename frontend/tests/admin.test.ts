@@ -1,0 +1,577 @@
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { nextTick } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '@/App.vue'
+import { autorunDraft, busy, changed, current, links, refresh, status, toasts } from '@/state'
+import { dirty, draft, prepareSave, updateSettings } from '@/settings'
+import { fixture, idle, json } from './fixtures'
+
+let wrapper: VueWrapper
+let config: ReturnType<typeof fixture>
+const request = vi.fn()
+const submit = vi.fn()
+const manualNotice = '本次手动执行已跳过时段限制，自动任务仍只在北京时间 07:00–23:59 启动。'
+
+async function visit(page: typeof links[number]['id']) {
+  current.value = links.find(link => link.id === page)!
+  await nextTick()
+  await flushPromises()
+}
+
+async function click(label: string) {
+  const button = [...document.querySelectorAll('button')].find(item => item.textContent?.trim() === label)
+  expect(button, label).toBeDefined()
+  button!.click()
+  await flushPromises()
+}
+
+function input(selector: string, value: string) {
+  const element = document.querySelector<HTMLInputElement>(selector)!
+  element.value = value
+  element.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+beforeEach(async () => {
+  config = fixture()
+  for (const page of ['detection', 'system', 'rules'] as const) updateSettings(config, page)
+  current.value = links[0]
+  autorunDraft.value = undefined
+  busy.value = false
+  toasts.value = []
+  submit.mockReset().mockImplementation(() => json({ ok: true, saved_only: true }))
+  request.mockReset().mockImplementation((path: string, init: RequestInit) => {
+    if (init.method !== 'GET') return submit(path, init.method, init.body && JSON.parse(String(init.body)))
+    if (path === '/api/config?summary=true') return json(config)
+    if (path === '/api/status?summary=true') return json(idle())
+    const source = config.subscriptions.find(item => path === `/api/subscriptions/${item.id}`)
+    return source ? json(source) : json({ detail: 'not found' }, 404)
+  })
+  vi.stubGlobal('fetch', request)
+  vi.stubGlobal('scrollTo', vi.fn())
+  HTMLElement.prototype.scrollIntoView = vi.fn()
+  wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+})
+
+afterEach(() => {
+  wrapper.unmount()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('运行概览与报告', () => {
+  it('相同的错误原因按 CF 和 IG 独立读取', async () => {
+    const groups = [{ reason: 'HTTP 429', count: 1 }]
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '10:00', cf_error_nodes: 1, cf_error_groups: groups, ig_error_nodes: 1, ig_error_groups: groups
+    } }
+    await visit('report')
+    const panels = wrapper.findAll('.purity-errors')
+    expect(panels).toHaveLength(2)
+    for (const [index, metric] of ['cf', 'ig'].entries()) {
+      request.mockResolvedValueOnce(json({ total: 1, page_size: 20, items: [{ name: `${metric} 节点` }] }))
+      await panels[index].get('.reason').trigger('click')
+      await flushPromises()
+      expect(request.mock.calls.at(-1)![0]).toContain(`metric=${metric}`)
+      expect(panels[index].text()).toContain(`${metric} 节点`)
+    }
+    expect(panels[0].text()).not.toContain('ig 节点')
+  })
+
+  it('按需分页查看评分异常，原始响应只作为文本显示', async () => {
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '2026-12-13 07:00:00', purity_error_nodes: 21,
+      purity_error_groups: [{ reason: '评分接口 · HTTP 503', count: 21 }, { reason: '代理节点 · ProxyError', count: 1 }]
+    } }
+    await visit('report')
+    expect(wrapper.text()).toContain('涉及 21 个节点')
+    expect(request.mock.calls.some(([url]) => url.startsWith('/api/purity-errors'))).toBe(false)
+    const raw = '<img src=x onerror=alert(1)>出口 192.0.2.1\n原始响应'
+    request.mockResolvedValueOnce(json({ total: 21, page_size: 20, items: [{
+      name: '节点一', exit_ip: '192.0.2.1', retries: 1, outcome: '采用缓存',
+      failures: [{ stage: '请求评分', attempt: 1, reason: '评分接口 · HTTP 503', status: 503,
+        error: 'busy', response: raw, retry_after: '30' }]
+    }] }))
+    await wrapper.get('.purity-errors .reason').trigger('click')
+    await flushPromises()
+    const params = new URL(request.mock.calls.at(-1)![0], 'https://fixture.invalid').searchParams
+    expect(params.get('started_at')).toBe('2026-12-13 07:00:00')
+    expect(params.get('reason')).toBe('评分接口 · HTTP 503')
+    expect(wrapper.get('.purity-errors pre').text()).toBe(raw)
+    expect(wrapper.find('.purity-errors img').exists()).toBe(false)
+    expect(wrapper.text()).toContain('重试 1 次')
+    expect(wrapper.text()).toContain('采用缓存')
+    request.mockResolvedValueOnce(json({ total: 21, page_size: 20, items: [{ name: '节点二' }] }))
+    await click('下一页')
+    expect(request.mock.calls.at(-1)![0]).toContain('page=2')
+    expect(wrapper.text()).toContain('节点二')
+    expect(wrapper.text()).toContain('旧报告')
+    expect(wrapper.text()).not.toContain(raw)
+    status.value = { ...idle(), last_run: { ok: true, started_at: '09:00', purity_error_groups: [] } }
+    await nextTick()
+    expect(wrapper.text()).toContain('本轮无异常')
+    expect(wrapper.text()).not.toContain('节点二')
+  })
+
+  it('首页只显示摘要，遮蔽令牌且复制完整地址，未配置时禁用复制', async () => {
+    expect(wrapper.findAll('nav a')).toHaveLength(7)
+    expect(wrapper.findAll('.stat-card')).toHaveLength(4)
+    expect(wrapper.find('table, form').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无执行记录')
+    expect(wrapper.html()).not.toContain('very-private')
+    expect(wrapper.get('[aria-label="复制 v2rayN 订阅地址"]').attributes('disabled')).toBeDefined()
+    const writeText = vi.fn()
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await wrapper.get('[aria-label="复制 Clash 订阅地址"]').trigger('click')
+    expect(writeText).toHaveBeenCalledWith(config.subscription_url)
+  })
+
+  it('区分上次结果、本轮进度、来源部分失败和重新应用规则', async () => {
+    status.value = {
+      ...idle(), running: true,
+      current_run: { phase: '检测中', completed_units: 23, total_units: 50, elapsed_seconds: 10, estimate_basis: '' },
+      last_run: { ok: true, started_at: '08:00', proxies_out: 65, sources_failed_count: 1, sources_failed: [{ source: '示例', error: '超时' }] }
+    }
+    await nextTick()
+    expect(wrapper.text()).toContain('46%')
+    expect(wrapper.text()).toContain('65')
+    expect(wrapper.get('.summary').text()).toContain('部分来源失败')
+    expect(wrapper.get('.btn-primary').attributes('disabled')).toBeDefined()
+    await visit('report')
+    expect(wrapper.text()).toContain('超时')
+    status.value = { ...idle(), last_run: { kind: 'reapply', ok: true, started_at: '09:00' } }
+    await nextTick()
+    expect(wrapper.text()).toContain('本轮未拉取来源')
+    expect(wrapper.text()).not.toContain('连通性')
+  })
+
+  it('显示节点进度并在确认后只结束指定轮次', async () => {
+    status.value = { ...idle(), running: true, current_run: {
+      phase: '评分', completed_units: 80, total_units: 100, elapsed_seconds: 20, estimate_basis: '',
+      total_nodes: 50, completed_nodes: 26, remaining_nodes: 24, connectivity_samples: 120, can_finish: true, run_id: 'round1'
+    } }
+    await nextTick()
+    expect(wrapper.text()).toContain('剩余 24 / 50 个节点')
+    expect(wrapper.text()).toContain('52%')
+    expect(wrapper.get('progress').attributes('value')).toBe('52')
+    expect(wrapper.text()).toContain('已采样 120 次')
+    await click('提前结束并发布')
+    await click('继续检测')
+    expect(submit).not.toHaveBeenCalled()
+    await click('提前结束并发布')
+    await click('确认提前结束')
+    expect(submit).toHaveBeenCalledWith('/api/run/finish?run_id=round1', 'POST', undefined)
+  })
+
+  it('时段外立即执行只弹出一条带自动时段说明的成功提示', async () => {
+    submit.mockReturnValueOnce(json({ ok: true, run_started: true, note: manualNotice }))
+    await click('立即执行')
+    expect(submit).toHaveBeenCalledWith('/api/run', 'POST', undefined)
+    expect(toasts.value).toHaveLength(1)
+    expect(toasts.value[0]).toMatchObject({ type: 'success', message: `已启动完整检测。${manualNotice}` })
+    expect(document.querySelector('[data-testid=toast-region]')?.textContent).toContain(manualNotice)
+  })
+
+  it('时段内执行和已有任务运行时都不显示跳过时段的提示', async () => {
+    submit.mockReturnValueOnce(json({ ok: true, run_started: true }))
+    await click('立即执行')
+    expect(toasts.value[0]).toMatchObject({ type: 'success', message: '已启动完整检测' })
+    submit.mockReturnValueOnce(json({ ok: false, error: 'a round is already running' }))
+    await click('立即执行')
+    expect(toasts.value[1]).toMatchObject({ type: 'error', message: '已有任务在执行' })
+  })
+
+  it('分页查看评分，编辑零分、新增和删除指定出口', async () => {
+    const ip = '192.0.2.7'
+    const result = { page: 1, total: 21, countries: ['JP'], items: [{ ip, sources: ['订阅甲', '订阅乙'], names: ['节点七'], score: 30, updated: '2026-12-13T00:00:00' }] }
+    request.mockImplementation((path: string, init: RequestInit) => init.method === 'GET'
+      ? json(result) : submit(path, init.method, JSON.parse(String(init.body))))
+    await visit('score-cache')
+    expect(wrapper.text()).toContain('节点七')
+    expect(wrapper.text()).toContain('订阅甲、订阅乙')
+    await click('下一页')
+    expect(request.mock.calls.at(-1)?.[0]).toContain('page=2')
+    await wrapper.get('[aria-label="国家或地区"]').setValue('JP')
+    await wrapper.get('[aria-label="纯净度阈值"]').setValue('0')
+    await wrapper.get('[aria-label="纯净度比较方式"]').setValue('gt')
+    await flushPromises()
+    expect(request.mock.calls.at(-1)?.[0]).toContain('page=1&size=20&q=&country=JP&comparison=gt&threshold=0')
+    await click('重置筛选')
+    expect(request.mock.calls.at(-1)?.[0]).toBe('/api/score-cache?page=1&size=20&q=')
+    await click('编辑')
+    input('[name=score]', '0')
+    await click('保存评分')
+    expect(submit).toHaveBeenCalledWith('/api/score-cache', 'PUT', { ip, score: 0 })
+    await click('新增评分')
+    input('[name=ip]', '::1')
+    input('[name=ig_score]', '90')
+    await click('保存评分')
+    expect(submit).toHaveBeenCalledWith('/api/score-cache', 'POST', { ip: '::1', ig_score: 90 })
+    await click('删除')
+    await click('确认删除')
+    expect(submit).toHaveBeenCalledWith('/api/score-cache/clear', 'POST', { scope: 'ip', ip })
+  })
+
+  it('清空全部评分缓存需要确认，不启动任务也不改上轮报告', async () => {
+    status.value = { ...idle(), last_run: { ok: true, started_at: '09:00', cache_hit_nodes: 7, cache_fallback_nodes: 0 } }
+    await click('清空评分缓存')
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('下次完整检测')
+    await click('取消')
+    expect(submit).not.toHaveBeenCalled()
+    await visit('report')
+    await click('清空评分缓存')
+    submit.mockReturnValueOnce(json({ ok: true, cleared: 6, history_cleared: 3 }))
+    await click('确认清空全部')
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(submit).toHaveBeenCalledWith('/api/score-cache/clear', 'POST', { scope: 'all' })
+    expect(document.querySelector('[role=dialog]')).toBeNull()
+    expect(toasts.value[0].message).toContain('6 条评分和 3 条节点历史')
+    expect(wrapper.text()).toContain('当日命中节点7 个')
+  })
+
+  it('按 IP 清理时空值无法提交，失败保留输入，成功仅发送所选出口', async () => {
+    await click('清空评分缓存')
+    document.querySelector<HTMLInputElement>('input[name=cacheScope][value=ip]')!.click()
+    await nextTick()
+    await click('确认清空该 IP')
+    expect(submit).not.toHaveBeenCalled()
+    input('input[name=exitIp]', ' 203.0.113.5 ')
+    await nextTick()
+    submit.mockReturnValueOnce(json({ detail: '任务执行中' }, 409))
+    await click('确认清空该 IP')
+    expect(document.querySelector('[role=dialog] [role=alert]')?.textContent).toBe('任务执行中')
+    expect(busy.value).toBe(false)
+    submit.mockReturnValueOnce(json({ ok: true, cleared: 0, history_cleared: 0 }))
+    await click('确认清空该 IP')
+    expect(submit).toHaveBeenLastCalledWith('/api/score-cache/clear', 'POST', { scope: 'ip', ip: '203.0.113.5' })
+    expect(toasts.value[0].type).toBe('info')
+  })
+
+  it('执行期间禁用清理，打开确认框后任务启动也不能提交', async () => {
+    await click('清空评分缓存')
+    status.value = { ...idle(), running: true }
+    await nextTick()
+    await click('确认清空全部')
+    expect(submit).not.toHaveBeenCalled()
+    await click('取消')
+    await click('清空评分缓存')
+    expect(document.querySelector('[role=dialog]')).toBeNull()
+  })
+
+  it('区分名称初筛与出口复核，未识别数不直接计为移除', async () => {
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '08:00', included_countries: ['JP'], total_in: 12, country_kept: 10,
+      country_unknown: 5, connectivity_passed: 8, country_review_kept: 5, country_recovered: 3,
+      country_corrected: 1, country_not_selected: 2, country_unresolved: 1, purity_filter_kept: 5,
+      renamed_keyword_excluded: 1, renamed_keyword_kept: 4, proxies_out: 4
+    } }
+    await visit('report')
+    const counts = wrapper.get('.node-counts').text()
+    expect(counts).toContain('地区名称初筛后10移除 2')
+    expect(counts).toContain('地区复核后5移除 3')
+    expect(counts).toContain('补识别 3 个，纠正 1 个')
+    expect(counts).toContain('排除未选地区 2 个、仍无法识别 1 个')
+    expect(counts).toContain('改名后再次排除关键词4移除 1')
+  })
+
+  it('按节点去重展示回退数量，并区分各项当日命中和失败回退', async () => {
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '09:00', purity_enabled: true, cloudflare_enabled: true, cloudflare_ig_enabled: true,
+      cache_hit_nodes: 7, cache_fallback_nodes: 2, purity_cache_hit: 6, purity_cache_fallback: 0,
+      cf_cache_hit: 4, cf_cache_fallback: 2, ig_cache_hit: 3, ig_cache_fallback: 1
+    } }
+    await visit('report')
+    const text = wrapper.get('.report-grid').text()
+    expect(text).toContain('出口 IP 评分缓存')
+    expect(text).toContain('当日命中节点7 个（北京时间）')
+    expect(text).toContain('失败回退节点2 个（按节点去重）')
+    expect(text).toContain('纯净度当日命中 6 · 失败回退 0')
+    expect(text).toContain('CF 风险当日命中 4 · 失败回退 2')
+    expect(text).toContain('IG 风险当日命中 3 · 失败回退 1')
+    status.value = { ...idle(), last_run: { ok: true, started_at: '08:00' } }
+    await nextTick()
+    expect(wrapper.text()).not.toContain('出口 IP 评分缓存')
+  })
+
+  it('按本轮配置展示每步剩余量和增减，保留零值，失败时只显示已完成步骤', async () => {
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '08:00', included_countries: ['JP', 'SG'], total_in: 8000, country_kept: 3000,
+      country_unknown: 230, dedup_kept: 2000, prefilter_kept: 1000, protocol_kept: 500,
+      connectivity_passed: 350, purity_filter_kept: 0, proxies_out: 0
+    } }
+    await visit('report')
+    expect(wrapper.get('.node-counts').text()).toContain('本轮只保留 日本、新加坡')
+    expect(wrapper.get('.node-counts').text()).toContain('230 个未识别地区')
+    expect(wrapper.findAll('.node-counts tbody tr').map(row => row.text())).toEqual([
+      '总加载节点8000—', '国家或地区筛选后3000移除 5000', '去重后2000移除 1000',
+      '排除关键词后1000移除 1000', '排除协议后500移除 500', '连通性筛选后350移除 150',
+      '纯净度过滤后0移除 350', '最终发布0—'
+    ])
+    status.value = { ...idle(), last_run: {
+      ok: false, started_at: '09:00', included_countries: [], total_in: 4, country_kept: 4,
+      internal_server_excluded: 1, internal_server_kept: 3, dedup_kept: 3, prefilter_kept: 2,
+      custom_front_added: 1, protocol_input: 3, protocol_kept: 2, failed_step: 'connectivity'
+    } }
+    await nextTick()
+    const counts = wrapper.get('.node-counts').text()
+    expect(counts).toContain('本轮不限国家或地区')
+    expect(counts).toContain('排除内网地址后3移除 1')
+    expect(counts).toContain('加入自定义前置后3新增 1')
+    expect(counts).toContain('排除协议后2移除 1')
+    expect(counts).not.toContain('连通性筛选后')
+    expect(counts).not.toContain('最终发布')
+  })
+})
+
+describe('订阅源管理', () => {
+  beforeEach(() => visit('sources'))
+
+  it('新增并立即执行在时段外同时提示新增结果和自动时段', async () => {
+    await click('新增订阅')
+    input('.modal-body textarea', 'https://extra.example.org/sub')
+    submit.mockReturnValueOnce(json({ ok: true, run_started: true, note: manualNotice }))
+    await click('新增并立即执行')
+    expect(submit).toHaveBeenCalledWith('/api/subscriptions', 'POST', expect.objectContaining({ run_now: true }))
+    expect(toasts.value[0].message).toBe(`已新增 1 个订阅源，已启动检测。${manualNotice}`)
+  })
+
+  it('列表隐藏链接路径、凭据和本地配置，先全量搜索与筛选再分页', async () => {
+    expect(wrapper.html()).not.toMatch(/private-|user:pass|node-secret/)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(10)
+    await click('下一页')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    await wrapper.get('input[type=search]').setValue('site0')
+    expect(wrapper.text()).toContain('线路 0')
+    await wrapper.get('select').setValue('disabled')
+    expect(wrapper.text()).toContain('没有符合条件')
+    await wrapper.get('input[type=search]').setValue('')
+    expect(wrapper.text()).toContain('线路 10')
+  })
+
+  it('只改名时按 ID 读取原文并只提交 name', async () => {
+    const original = config.subscriptions[0].url
+    config.subscriptions[0].url += 'extra-full-content'
+    await wrapper.get('[aria-label="编辑 线路 0"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('textarea')?.value).toBe(original + 'extra-full-content')
+    input('.modal-body input', '主线路')
+    await click('保存修改')
+    expect(submit).toHaveBeenCalledWith('/api/subscriptions/sub-0', 'PATCH', { name: '主线路' })
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('替换已停用来源时不更改启用状态，服务端拒绝重复内容时保留输入', async () => {
+    await click('下一页')
+    await wrapper.get('[aria-label="编辑 线路 10"]').trigger('click')
+    await flushPromises()
+    const url = 'https://new.example.org/sub'
+    input('.modal-body textarea', url)
+    submit.mockReturnValueOnce(json({ detail: 'subscription already exists' }, 400))
+    await click('保存修改')
+    expect(submit).toHaveBeenCalledWith('/api/subscriptions/sub-10', 'PATCH', { url })
+    expect(document.querySelector('textarea')?.value).toBe(url)
+    expect(document.querySelector('.modal-body')?.textContent).toContain('来源已存在')
+  })
+
+  it('取消删除不发送请求，删除末页唯一条目后回到有效页', async () => {
+    await click('下一页')
+    await wrapper.get('[aria-label="删除 线路 10"]').trigger('click')
+    await click('取消')
+    expect(submit).not.toHaveBeenCalled()
+    await wrapper.get('[aria-label="删除 线路 10"]').trigger('click')
+    config.subscriptions.pop()
+    await click('确认删除')
+    expect(submit).toHaveBeenCalledWith('/api/subscriptions/sub-10?run_now=true', 'DELETE', undefined)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(10)
+    expect(wrapper.get('.pager').text()).toContain('1 / 1')
+  })
+
+  it('关闭详情后忽略晚到的原始内容，已删除的目标不转为新增', async () => {
+    let resolve!: (response: Response) => void
+    request.mockReturnValueOnce(new Promise<Response>(done => { resolve = done }))
+    await wrapper.get('[aria-label="查看 线路 0"]').trigger('click')
+    await click('关闭')
+    await wrapper.get('[aria-label="查看 本地节点"]').trigger('click')
+    await flushPromises()
+    resolve(json(config.subscriptions[0]))
+    await flushPromises()
+    expect(document.querySelector('pre')?.textContent).toContain('node-secret')
+    await click('关闭')
+    config.subscriptions.shift()
+    await wrapper.get('[aria-label="编辑 线路 0"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[role=dialog]')).toBeNull()
+    expect(submit).not.toHaveBeenCalled()
+    expect(toasts.value[0].message).toContain('不存在')
+  })
+})
+
+describe('配置视图', () => {
+  it('保存并立即执行按服务端返回的时段提醒，不使用本地旧配置', async () => {
+    await visit('system')
+    expect(wrapper.text()).toContain('手动执行不受限制')
+    await wrapper.get('[name=execution_start]').setValue('07:00')
+    submit.mockReturnValueOnce(json({ ok: true, run_started: true, note: manualNotice }))
+    await click('保存并立即执行')
+    expect(submit).toHaveBeenCalledWith('/api/config', 'PUT', { run_now: true, execution_start: '07:00' })
+    expect(toasts.value[0].message).toBe(`设置已保存，已启动检测。${manualNotice}`)
+  })
+
+  it('执行间隔按小时显示，保存时转换为秒数', async () => {
+    await visit('system')
+    const input = wrapper.get<HTMLInputElement>('[name=interval_hours]')
+    expect(input.element.value).toBe('1')
+    expect(wrapper.text()).toContain('间隔 0.08–24 小时')
+    await input.setValue('3')
+    expect(input.element.validity.valid).toBe(true)
+    expect(draft.interval_seconds).toBe(10800)
+    expect(dirty('system')).toBe(true)
+    expect(prepareSave('system', false, config).body).toEqual({ run_now: false, interval_seconds: 10800 })
+    await input.setValue('0.01')
+    expect(input.element.validity.rangeUnderflow).toBe(true)
+    await input.setValue('25')
+    expect(input.element.validity.rangeOverflow).toBe(true)
+  })
+
+  it('每批节点数验证范围和整数，按并行数提示并单独保存', async () => {
+    await visit('detection')
+    const input = wrapper.get<HTMLInputElement>('[name=connectivity_batch_size]')
+    expect(input.element.value).toBe('50')
+    expect(wrapper.text()).toContain('每次合计最多检测 100 个节点')
+    await input.setValue('225')
+    expect(wrapper.text()).toContain('建议减小批量或并行数')
+    for (const invalid of ['0', '501', '1.5', '']) {
+      await input.setValue(invalid)
+      await click('仅保存')
+      expect(document.activeElement?.getAttribute('name')).toBe('connectivity_batch_size')
+      expect(submit).not.toHaveBeenCalled()
+    }
+    await input.setValue('30')
+    expect(wrapper.text()).toContain('每次合计最多检测 60 个节点')
+    config.connectivity_batch_size = 30
+    await click('仅保存')
+    expect(submit).toHaveBeenCalledWith('/api/config', 'PUT', { run_now: false, connectivity_batch_size: 30 })
+    await input.setValue('0')
+    await wrapper.get('[name=purity_delay_screen]').trigger('click')
+    expect(wrapper.find('[name=connectivity_batch_size]').exists()).toBe(false)
+    config.purity_delay_screen = false
+    await click('仅保存')
+    expect(submit).toHaveBeenLastCalledWith('/api/config', 'PUT', { run_now: false, purity_delay_screen: false })
+    expect(dirty('detection')).toBe(false)
+  })
+
+  it('执行报告使用该轮的批量上限和实测批次，兼容旧记录', async () => {
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '08:00', purity_delay_screen: true, purity_workers: 4,
+      connectivity_batch_size: 35, connectivity_batches: 11, connectivity_batch_max: 33, connectivity_batch_errors: 2,
+      exit_lookup_total: 18, exit_trace_success: 12, exit_ipsb_success: 4, exit_lookup_failed: 2,
+      exit_missing_ip: 1, exit_missing_country: 1,
+      exit_error_groups: [{ reason: 'Trace Timeout / ip.sb HTTP 403', count: 2 }], exit_error_nodes: 2,
+      connectivity_direct_sampled: 129, connectivity_direct_successes: [0, 3, 100]
+    } }
+    await visit('report')
+    expect(wrapper.text()).toContain('每进程每批最多 35 个 · 4 个并行进程')
+    expect(wrapper.text()).toContain('共 11 批（含链路重试） · 最大一批 33 个')
+    expect(wrapper.text()).toContain('批量请求异常2 次')
+    expect(wrapper.text()).toContain('ip.sb 补回4')
+    expect(wrapper.text()).toContain('取得 IP 但缺少地区1')
+    expect(wrapper.text()).toContain('Trace Timeout / ip.sb HTTP 403')
+    expect(wrapper.text()).toContain('直连各次成功数0 / 3 / 100（每次 129 个')
+    status.value = { ...idle(), last_run: { ok: true, started_at: '09:00' } }
+    await nextTick()
+    expect(wrapper.text()).not.toContain('实际批次')
+    expect(wrapper.text()).not.toContain('ip.sb 补回')
+  })
+
+  it('执行报告展示各阶段耗时', async () => {
+    status.value = { ...idle(), last_run: {
+      ok: true, started_at: '08:00', duration_seconds: 2883.7,
+      step_timings: { fetch: 35.2, 'protocol-filter': 0.031, connectivity: 2710.4, convert: 8.1, write: 2.3 },
+      check_timings: { direct: 2560, chain: 150, connectivity: 920, exit: 621.6, purity: 680, cf: 8.9, ig: 0 }
+    } }
+    await visit('report')
+    expect(wrapper.text()).toContain('各步耗时')
+    expect(wrapper.text()).toContain('拉取订阅35.2 秒')
+    expect(wrapper.text()).toContain('协议过滤31 毫秒')
+    expect(wrapper.text()).toContain('节点检测合计45 分 10 秒')
+    expect(wrapper.text()).toContain('前置到后置链路（含重试）2 分 30 秒')
+    expect(wrapper.text()).toContain('连通性采样15 分 20 秒')
+    expect(wrapper.text()).toContain('查询出口 IP 和地区10 分 22 秒')
+    expect(wrapper.text()).toContain('纯净度实测11 分 20 秒')
+    expect(wrapper.text()).toContain('CF（IPPure）实测8.9 秒')
+    expect(wrapper.text()).toContain('IG Systems 实测不足 1 毫秒')
+    expect(wrapper.text()).toContain('耗时不能相加')
+    expect(wrapper.text()).toContain('写入订阅文件2.3 秒')
+    status.value = { ...idle(), last_run: { ok: true, started_at: '09:00', step_timings: { load: 0.1 } } }
+    await nextTick()
+    expect(wrapper.text()).toContain('读取已发布订阅100 毫秒')
+    expect(wrapper.text()).not.toContain('节点检测耗时明细')
+    status.value = { ...idle(), last_run: { ok: true, started_at: '10:00' } }
+    await nextTick()
+    expect(wrapper.text()).not.toContain('各步耗时')
+  })
+
+
+  it('保留地区可多选、展开和清空，保存时与排除协议相互独立', async () => {
+    await visit('detection')
+    const options = () => wrapper.findAll<HTMLInputElement>('[name=included_countries]')
+    expect(options().map(item => item.element.value)).toEqual(['US', 'KR', 'JP', 'SG', 'HK', 'TW'])
+    expect(options().every(item => !item.element.checked)).toBe(true)
+    await click('选中常用六项')
+    expect(options().every(item => item.element.checked)).toBe(true)
+    await click('清空选择')
+    expect(dirty('detection')).toBe(false)
+    await wrapper.get('[name=included_countries][value=JP]').setValue(true)
+    await click('更多国家或地区')
+    await wrapper.get('[name=included_countries][value=GB]').setValue(true)
+    await click('收起')
+    expect(wrapper.get<HTMLInputElement>('[name=included_countries][value=GB]').element.checked).toBe(true)
+    await visit('system')
+    await refresh()
+    await visit('detection')
+    expect(draft.included_countries).toEqual(['JP', 'GB'])
+    config.included_countries = ['JP', 'GB']
+    await click('仅保存')
+    expect(submit).toHaveBeenCalledWith('/api/config', 'PUT', { run_now: false, included_countries: ['JP', 'GB'] })
+    expect(dirty('detection')).toBe(false)
+    await click('清空选择')
+    await wrapper.get('[name=excluded_protocols][value=ss]').setValue(true)
+    await click('保存并立即执行')
+    expect(submit).toHaveBeenLastCalledWith('/api/config', 'PUT', { run_now: true, included_countries: [], excluded_protocols: ['ss'] })
+  })
+
+  it('定位隐藏标签中的无效数值，保存失败时保留草稿和标记', async () => {
+    await visit('detection')
+    await wrapper.get('[name=connectivity_timeout_ms]').setValue('100')
+    await click('风险检测')
+    await click('仅保存')
+    expect(document.activeElement?.getAttribute('name')).toBe('connectivity_timeout_ms')
+    expect(submit).not.toHaveBeenCalled()
+    await wrapper.get('[name=connectivity_timeout_ms]').setValue('2500')
+    submit.mockReturnValueOnce(json({ errors: ['check_front is missing port'] }, 400))
+    await click('仅保存')
+    expect(document.activeElement?.getAttribute('name')).toBe('frontJson')
+    await visit('system')
+    await refresh()
+    expect(draft.connectivity_timeout_ms).toBe(2500)
+    expect(dirty('detection')).toBe(true)
+    expect(wrapper.find('nav [href="#detection"] .dirty-dot').exists()).toBe(true)
+  })
+
+  it('开机启动独立保存，切换视图保留开关选择', async () => {
+    config.desktop.enabled = true
+    await refresh()
+    await visit('system')
+    await wrapper.get('[name=autorun]').trigger('click')
+    await visit('overview')
+    await visit('system')
+    expect(changed('system')).toBe(true)
+    expect(dirty('system')).toBe(false)
+    expect(wrapper.get('[name=autorun]').attributes('aria-checked')).toBe('true')
+    config.desktop.autorun = true
+    submit.mockReturnValueOnce(json({ enabled: true }))
+    await click('保存开机启动设置')
+    expect(submit).toHaveBeenCalledWith('/api/desktop/autorun', 'PUT', { enabled: true })
+    expect(changed('system')).toBe(false)
+  })
+})

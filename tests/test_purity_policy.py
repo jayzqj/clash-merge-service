@@ -242,6 +242,38 @@ class SettingsTests(ConfigFixture, unittest.TestCase):
 
 
 class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_score_switches_refresh_names_without_changing_cache_or_groups(self):
+        proxy = node(server="1.1.1.1")
+        records = result(proxy, 0)
+        records[dedup_key(proxy)].update(exit_ip="1.1.1.1", cf_measured=True, cf_score=81,
+                                         cf_method=CF_SCORE_METHOD, ig_measured=True, ig_score=92)
+        _, doc = await self.run_round([proxy], records)
+        original = doc["proxies"][0]["name"]
+        self.assertTrue(original.startswith("0%-81-IG92% "))
+        base = original.split(" ", 1)[1]
+        self.cfg.data.update(purity_enabled=False, cloudflare_enabled=False)
+        report, doc = await self.run_round([proxy], result(proxy, attempts=0))
+        self.assertEqual(doc["proxies"][0]["name"], base)
+        self.assertEqual((report["purity_prefixed"], report["cf_prefixed"], report["ig_prefixed"]), (0, 0, 0))
+        history = self.root / "purity_history.json"
+        saved = history.read_bytes()
+        ini = "[custom]\ncustom_proxy_group=🚀 手动选择`select`.*\nruleset=🚀 手动选择,[]FINAL\n"
+        with patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)), \
+             patch.object(pipeline, "_write_output", AsyncMock()) as write:
+            for purity, cf, ig, prefix in [
+                    (True, False, True, "0% "), (False, True, False, "81- "),
+                    (False, True, True, "81-IG92% "), (True, True, False, "0%-81 "),
+                    (True, True, True, "0%-81-IG92% "), (False, False, False, ""),
+                    (False, False, False, "")]:
+                self.cfg.data.update(purity_enabled=purity, cloudflare_enabled=cf, cloudflare_ig_enabled=ig)
+                report = await pipeline.reapply_rules(self.cfg, pipeline.ServiceState())
+                self.assertTrue(report["ok"], report)
+                doc = write.await_args.args[1]
+                self.assertEqual(doc["proxies"][0]["name"], prefix + base)
+                self.assertEqual(report["low_purity_members"], 1)
+                self.assertEqual(history.read_bytes(), saved)
+                Path(self.cfg.output_path).write_text(yaml.safe_dump(doc), encoding="utf-8")
+
     async def run_round(self, ps, records, during_check=None):
         async def write(cfg, doc):
             Path(cfg.output_path).write_text(yaml.safe_dump(doc), encoding="utf-8")
@@ -249,6 +281,9 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         def check(_):
             if during_check:
                 during_check()
+            for index, record in enumerate(records.values(), 1):
+                record.update(fixed_exit=True)
+                record.setdefault('exit_ip', '1.1.1.1' if len(records) == 1 else f'8.8.4.{index}')
             return records
 
         ini = "[custom]\ncustom_proxy_group=🚀 手动选择`select`.*\nruleset=🚀 手动选择,[]FINAL\n"
@@ -261,7 +296,7 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["ok"], report)
         return report, yaml.safe_load(Path(self.cfg.output_path).read_text(encoding="utf-8"))
 
-    async def test_ig_only_displays_current_results_and_never_filters_by_ig(self):
+    async def test_ig_with_same_verified_exit_is_reused(self):
         proxy = node(server="1.1.1.1")
         records = result(proxy, 5)
         records[dedup_key(proxy)].update(cf_measured=True, cf_score=84,
@@ -270,10 +305,10 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=5)
         report, doc = await self.run_round([proxy], records)
         self.assertEqual(report["ig_prefixed"], 1)
-        self.assertTrue(doc["proxies"][0]["name"].startswith("84-IG99-5% "))
+        self.assertTrue(doc["proxies"][0]["name"].startswith("5%-84-IG99% "))
         report, doc = await self.run_round([proxy], result(proxy))
-        self.assertEqual(report["ig_prefixed"], 0)
-        self.assertTrue(doc["proxies"][0]["name"].startswith("84-5% "))
+        self.assertEqual(report["ig_prefixed"], 1)
+        self.assertTrue(doc["proxies"][0]["name"].startswith("5%-84-IG99% "))
 
     async def test_full_round_reuses_then_filters_and_restores_on_success(self):
         ps = [node(i) for i in range(3)]
@@ -330,7 +365,9 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
     async def test_skipped_nodes_keep_current_historical_and_missing_scores(self):
         ps = [node(i, name=f"美国 RackNerd {i}") if i < 3 else node(i)
               for i in range(6)]
-        apply_history(self.cfg, [ps[1]], result(ps[1], 80))
+        previous = result(ps[1], 80)
+        previous[dedup_key(ps[1])]['exit_ip'] = '8.8.4.2'
+        apply_history(self.cfg, [ps[1]], previous)
         records = {}
         for i, (p, score) in enumerate(zip(ps, [90, None, None, 90, None, 15])):
             records.update(result(p, score))
@@ -380,7 +417,8 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             report, _ = await self.run_round([p], result(p, 5), during_check=change_interval)
         message = send.await_args.args[1]
         self.assertIn("纯净度过滤：开启（≤15%）", message)
-        self.assertIn("执行间隔：120 分钟", message)
+        self.assertIn("执行间隔：2 小时", message)
+        self.assertIn("## 各步节点数量", message)
         self.assertIn("执行时段：每天 00:00–23:59（北京时间）", message)
         self.assertIn(f"下次执行时间：{report['next_run']}（北京时间）", message)
         self.assertRegex(message, r"本轮用时：\d+(?:\.\d+)? 分钟")
@@ -402,7 +440,8 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         message = send.await_args.args[1]
         self.assertIn("失败步骤：fetch", message)
         self.assertIn("纯净度过滤：关闭（配置值：12.5%）", message)
-        self.assertIn("执行间隔：60 分钟", message)
+        self.assertIn("执行间隔：1 小时", message)
+        self.assertIn("## 各步节点数量", message)
         self.assertIn(f"下次执行时间：{state.next_run}（北京时间）", message)
         self.assertRegex(message, r"本轮用时：\d+(?:\.\d+)? 分钟")
         self.assertNotIn("发送方", message)

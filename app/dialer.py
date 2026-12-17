@@ -7,7 +7,7 @@ is wrong and discarded):
 - hysteria2 itself CANNOT carry dialer-proxy: QUIC runs on UDP and
   cannot ride a TCP stream; mihomo silently skips it. So hysteria2
   is first-hop only.
-- Backend = node name contains "静态". TCP backend nodes get
+- Backend = HTTP protocol or a node name containing "静态". TCP backend nodes get
   ``dialer-proxy: <front group>`` (the ini's 前置 group — see
   ``front_group_from_ini``; the ini governs the name, the FRONT_GROUP
   constant below is only a fallback). UDP backend nodes
@@ -49,8 +49,16 @@ def front_group_from_ini(ini) -> str:
     return FRONT_GROUP
 
 
-def is_backend(proxy: dict) -> bool:
+def is_http(proxy: dict) -> bool:
+    return str(proxy.get("type", "")).lower() == "http"
+
+
+def is_static(proxy: dict) -> bool:
     return "静态" in str(proxy.get("name", ""))
+
+
+def is_backend(proxy: dict) -> bool:
+    return is_http(proxy) or is_static(proxy)
 
 
 def is_udp(proxy: dict) -> bool:
@@ -79,16 +87,24 @@ def inject_dialer(proxies: list[dict], front_group: str = FRONT_GROUP) -> dict:
 
 def fill_backend_groups(doc: dict, proxies: list[dict]) -> dict:
     """Replace the REJECT placeholder in backend groups with the
-    backend node names. A backend group is any group in the doc whose
+    backend node names. HTTP nodes belong exclusively to these groups
+    regardless of their dialer configuration. A backend group is any group whose
     name contains ``后置分组`` — matched by name, not by a hardcoded
     list, so renaming one in the ini (``🎯 ISP链式后置分组`` ->
     ``🎯 链式代理后置分组``) keeps working. Returns
     {group_name: member_count}."""
-    backend_names = [str(p["name"]) for p in proxies if is_backend(p)]
+    http_names = {proxy["name"] for proxy in proxies if is_http(proxy)}
+    backend_names = [proxy["name"] for proxy in proxies if is_backend(proxy)]
     filled: dict[str, int] = {}
-    for group in doc.get("proxy-groups", []) or []:
+    groups = doc.setdefault("proxy-groups", [])
+    if http_names and not any("后置分组" in group["name"] for group in groups):
+        groups.append({"name": "🎯 链式代理后置分组"})
+    for group in groups:
         if "后置分组" in str(group.get("name", "")):
             group["proxies"] = list(backend_names) if backend_names else ["REJECT"]
             group["type"] = "select"
             filled[group["name"]] = len(backend_names)
+        elif http_names and group.get("proxies"):
+            group["proxies"] = [name for name in group["proxies"]
+                                if name not in http_names] or ["REJECT"]
     return filled

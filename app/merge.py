@@ -27,6 +27,8 @@ import ipaddress
 import json
 import re
 
+from app.names import country_allowed, country_from_name, resolved_country
+
 IP_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _NUMERIC_LABEL = re.compile(r"(?:0x[0-9a-f]*|[0-9]+)")
 
@@ -109,12 +111,14 @@ def expected_ip(proxy: dict) -> str | None:
 
 
 def merge_proxies(sources: list[tuple[str, list[dict]]],
-                  trusted: frozenset[str] | set[str] = frozenset()) -> tuple[list[dict], dict]:
+                  trusted: frozenset[str] | set[str] = frozenset(),
+                  included_countries: frozenset[str] | set[str] = frozenset(),
+                  source_ids: dict[str, list[str]] | None = None) -> tuple[list[dict], dict]:
     """Merge proxies from ``[(source_id, proxies), ...]``.
 
-    Returns (merged, stats). Duplicate identities are dropped (first
-    occurrence wins); same-name/different-identity nodes get a
-    `` (n)`` suffix appended, keywords intact.
+    Keep unlabeled nodes pending an exit lookup. Prefer a matching label
+    over an unknown duplicate. Same-name/different-identity
+    nodes get a `` (n)`` suffix appended, keywords intact.
 
     ``trusted`` holds source ids whose nodes may point at the box or the
     LAN: nodes the admin entered directly (share links / YAML) and local
@@ -122,33 +126,79 @@ def merge_proxies(sources: list[tuple[str, list[dict]]],
     ``internal_server`` (security review S6).
     """
     merged: list[dict] = []
-    seen_keys: set[tuple] = set()
+    candidates: dict[str, tuple[dict, str | None]] = {}
     used_names: set[str] = set()
-    stats = {"total_in": 0, "dedup_removed": 0, "renamed": 0,
+    stats = {"total_in": 0, "country_excluded": 0, "country_unknown": 0,
+             "dedup_removed": 0, "renamed": 0, "initial_rejections": {"地区初筛": [], "内网地址": [], "配置重复": []},
              "internal_server_excluded": 0, "internal_server_names": []}
     for source_id, proxies in sources:
         for p in proxies:
             stats["total_in"] += 1
+            country = country_from_name(str(p.get("name", "")))
+            if country is None:
+                stats["country_unknown"] += 1
+            elif included_countries and country not in included_countries:
+                stats["country_excluded"] += 1
+                stats["initial_rejections"]["地区初筛"].append(str(p.get('name', '')))
+                continue
             if source_id not in trusted and internal_server(str(p.get("server", ""))):
                 stats["internal_server_excluded"] += 1
+                stats["initial_rejections"]["内网地址"].append(str(p.get('name', '')))
                 if len(stats["internal_server_names"]) < 50:
                     stats["internal_server_names"].append(str(p.get("name", ""))[:80])
                 continue
             key = dedup_key(p)
-            if key in seen_keys:
+            if source_ids is not None:
+                origins = source_ids.setdefault(key, [])
+                if source_id not in origins:
+                    origins.append(source_id)
+            if key in candidates:
                 stats["dedup_removed"] += 1
-                continue
-            seen_keys.add(key)
-            node = copy.deepcopy(p)
-            node.pop("dialer-proxy", None)  # re-injected after conversion
-            name = str(node.get("name", ""))
-            final = unique_name(name, used_names)
-            used_names.add(final)
-            if final != name:
-                node["name"] = final
-                stats["renamed"] += 1
-            merged.append(node)
+                dropped = p if not country or candidates[key][1] else candidates[key][0]
+                stats["initial_rejections"]["配置重复"].append(str(dropped.get('name', '')))
+                if not country or candidates[key][1]:
+                    continue
+            candidates[key] = (p, country)
+    for proxy, _ in candidates.values():
+        node = copy.deepcopy(proxy)
+        node.pop("dialer-proxy", None)
+        name = str(node.get("name", ""))
+        final = unique_name(name, used_names)
+        if final != name:
+            stats["renamed"] += 1
+        node["name"] = final
+        used_names.add(final)
+        merged.append(node)
+    stats["country_kept"] = stats["total_in"] - stats["country_excluded"]
+    stats["internal_server_kept"] = stats["country_kept"] - stats["internal_server_excluded"]
+    stats["dedup_kept"] = len(merged)
     return merged, stats
+
+
+def filter_by_country(proxies: list[dict], records: dict, included: set[str],
+                      custom_front_key: str | None = None) -> tuple[list[dict], dict]:
+    """Review connected nodes, including exempt nodes, before applying score thresholds."""
+    kept = []
+    stats = {"country_recovered": 0, "country_corrected": 0,
+             "country_unresolved": 0, "country_not_selected": 0}
+    for proxy in proxies:
+        key = dedup_key(proxy)
+        name = str(proxy.get("name", ""))
+        country = resolved_country(name, records.get(key, {}))
+        if not country_allowed(country, included):
+            stats["country_not_selected" if country else "country_unresolved"] += 1
+            if key == custom_front_key:
+                stats["custom_front_country_excluded"] = 1
+            continue
+        advertised = country_from_name(name)
+        if not advertised:
+            stats["country_recovered"] += 1
+        elif advertised != country:
+            stats["country_corrected"] += 1
+        kept.append(proxy)
+    stats["country_review_kept"] = len(kept)
+    stats["country_review_excluded"] = len(proxies) - len(kept)
+    return kept, stats
 
 
 def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
@@ -163,10 +213,10 @@ def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
     return [p for _i, p in sorted(enumerate(proxies), key=sort_key)]
 
 
-def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], dict]:
+def prefix_purity_names(proxies: list[dict], purity: dict, *, settings=None, reserved=()) -> tuple[list[dict], dict]:
     """Prepend CF risk and purity scores to each node's display name:
     ``"日本02 三网高速"`` with fraudScore 5 becomes
-    ``"84-IG47-5% 🇯🇵 日本02 三网高速"`` for IPPure 84 and IG 47 (the base name is normalized by
+    ``"5%-84-IG47% 🇯🇵 日本02 三网高速"`` for IPPure 84 and IG 47 (the base name is normalized by
     ``names.normalize_name`` before this runs, so the flag and the
     Chinese country name are already in place). Cached scores also get
     a prefix; nodes with no score keep their name. Run AFTER the round (records
@@ -177,7 +227,11 @@ def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], 
     """
     stats = {"purity_prefixed": 0, "unmeasured_kept": 0, "purity_reused": 0,
              "cf_prefixed": 0, "cf_reused": 0, "ig_prefixed": 0}
-    used_names: set[str] = set()
+    settings = settings or {}
+    show_purity = settings.get("purity_enabled", True)
+    show_cf = settings.get("cloudflare_enabled", True)
+    show_ig = show_cf and settings.get("cloudflare_ig_enabled", True)
+    used_names = set(reserved)
     out: list[dict] = []
     for p in proxies:
         node = copy.deepcopy(p)
@@ -185,22 +239,23 @@ def prefix_purity_names(proxies: list[dict], purity: dict) -> tuple[list[dict], 
         purity_score = rec.get("score") if rec else None
         cf_score = rec.get("cf_score") if rec else None
         ig_score = rec.get("ig_score") if rec else None
-        has_purity = type(purity_score) is int and 0 <= purity_score <= 100
-        has_cf = type(cf_score) is int and 0 <= cf_score <= 100
-        has_ig = type(ig_score) is int and 1 <= ig_score <= 99
+        has_purity = show_purity and type(purity_score) is int and 0 <= purity_score <= 100
+        has_cf = show_cf and type(cf_score) is int and 0 <= cf_score <= 100
+        has_ig = show_ig and type(ig_score) is int and 1 <= ig_score <= 99
         if has_purity or has_cf or has_ig:
-            prefix = f"{cf_score}-" if has_cf else ""
+            parts = [f"{purity_score}%"] if has_purity else []
+            if has_cf:
+                parts.append(str(cf_score))
             if has_ig:
-                prefix += f"IG{ig_score}-"
+                parts.append(f"IG{ig_score}%")
                 stats["ig_prefixed"] += 1
-            if has_purity:
-                prefix += f"{purity_score}%"
+            prefix = "-".join(parts) if has_purity or has_ig else f"{cf_score}-"
             node["name"] = f"{prefix} {node.get('name', '')}"
         if has_purity:
             stats["purity_prefixed"] += 1
             if rec.get("score_source") == "history":
                 stats["purity_reused"] += 1
-        else:
+        elif show_purity:
             stats["unmeasured_kept"] += 1
         if has_cf:
             stats["cf_prefixed"] += 1

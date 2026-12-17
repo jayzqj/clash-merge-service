@@ -4,10 +4,11 @@ import ipaddress
 import logging
 import re
 import socket
+from collections import Counter
 from app.fetcher import FetchError
 from app.merge import dedup_key, expected_ip
 from app.dialer import is_backend, is_udp
-from app.names import FRONT_MARKER, SCORE_PREFIX, strip_front_marker
+from app.names import SCORE_PREFIX, strip_front_marker
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ async def append_ipv4_names(doc, records):
     async def address(p):
         rec = records.get(dedup_key(p), {})
         # A current measured exit is more informative than a CDN entry address.
-        value = ipv4(rec.get("exit_ip")) if rec.get("measured") else None
+        value = ipv4(rec.get("exit_ip"))
         value = value or ipv4(expected_ip(p)) or ipv4(p.get("server"))
         if value: return value
         host = str(p.get("server", ""))
@@ -52,7 +53,7 @@ async def append_ipv4_names(doc, records):
         return await cache[host]
 
     nodes = doc.get("proxies", [])
-    front_names = {p.get("dialer-proxy") for p in nodes if is_backend(p) and not is_udp(p)}
+    front_counts = Counter(p.get("dialer-proxy") for p in nodes if is_backend(p) and not is_udp(p))
     old_names = [p["name"] for p in nodes]
     if len(set(old_names)) != len(old_names):
         # Earlier steps guarantee unique names. If that ever breaks, the
@@ -74,10 +75,10 @@ async def append_ipv4_names(doc, records):
         # Strip only an existing trailing IPv4, preserving grouping keywords.
         base = strip_front_marker(old)
         base = re.sub(r"\s+\d+\.\d+\.\d+\.\d+$", "", base) if ip else base
-        if old in front_names:
+        if front_counts[old]:
             score = SCORE_PREFIX.match(base)
             offset = score.end() if score else 0
-            base = base[:offset] + FRONT_MARKER + " " + base[offset:]
+            base = base[:offset] + f"【本轮前置-{front_counts[old]}】 " + base[offset:]
         name = f"{base} {ip}" if ip else base
         index = 2
         while name in used:

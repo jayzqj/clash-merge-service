@@ -84,11 +84,10 @@ class FillTests(unittest.TestCase):
         self.assertEqual(group(doc, "🐧 LinuxDo 自动")["proxies"], ["REJECT"])
         self.assertEqual(stats["linuxdo_members"], 0)
 
-    def test_missing_group_is_reported_and_nothing_changes(self):
+    def test_missing_group_skips_threshold_and_report(self):
         doc = {"proxy-groups": [{"name": "🐧 LinuxDo", "type": "select", "proxies": ["DIRECT"]}]}
         stats = fill_linuxdo_group(doc, self.proxies, self.scores, 15)
-        self.assertEqual(stats["linuxdo_group"], "")
-        self.assertEqual(stats["linuxdo_members"], 0)
+        self.assertEqual(stats, {})
         self.assertEqual(doc["proxy-groups"][0]["proxies"], ["DIRECT"])
 
     def test_ini_test_parameters_and_rule_order(self):
@@ -103,14 +102,16 @@ class FillTests(unittest.TestCase):
 
 
 class PipelineLinuxDoTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
-    async def run_with(self, coro_factory, ps, records):
+    async def run_with(self, coro_factory, ps, records, ini=INI):
         async def write(cfg, doc):
             Path(cfg.output_path).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
 
         with patch.object(pipeline, "fetch_subscription", AsyncMock(return_value=copy.deepcopy(ps))), \
-             patch.object(pipeline, "fetch_text", AsyncMock(return_value=INI)), \
+             patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)), \
              patch.object(pipeline, "MihomoChecker") as checker, \
              patch.object(pipeline, "_write_output", side_effect=write):
+            for index, record in enumerate(records.values(), 1):
+                record.update(fixed_exit=True, exit_ip=f'8.8.4.{index}')
             checker.return_value.check_all.side_effect = lambda _: records
             report = await coro_factory()
         self.assertTrue(report["ok"], report)
@@ -119,6 +120,19 @@ class PipelineLinuxDoTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
     def servers(self, doc):
         by_name = {p["name"]: p["server"] for p in doc["proxies"]}
         return [by_name[n] for n in group(doc, "🐧 LinuxDo 自动")["proxies"] if n in by_name]
+
+    async def test_deleted_groups_stay_absent_on_reapply_and_full_round(self):
+        proxies = [node()]
+        records = result(proxies[0], 5)
+        state = pipeline.ServiceState()
+        await self.run_with(lambda: pipeline.run_pipeline(self.cfg, state), proxies, records)
+        ini = "\n".join(line for line in INI.splitlines() if "LinuxDo" not in line)
+        for run in (pipeline.reapply_rules, pipeline.run_pipeline):
+            report, doc = await self.run_with(lambda: run(self.cfg, state), proxies, records, ini)
+            self.assertNotIn("LinuxDo", str(doc))
+            self.assertFalse(any(key.startswith("linuxdo_") for key in report))
+            self.assertEqual(doc["rules"], ["MATCH,🚀 手动选择"])
+            self.assertEqual(len(doc["proxies"]), 1)
 
     async def test_full_round_and_reapply_use_current_threshold(self):
         ps = [node(i) for i in range(4)]
@@ -157,6 +171,13 @@ class LinuxDoSettingsTests(ConfigFixture, unittest.TestCase):
         self.addCleanup(self.client.close)
         self.client.auth = (web.ADMIN_USER, "preview")
         self.client.headers["X-Requested-With"] = "XMLHttpRequest"
+
+    def test_ini_summary_tracks_optional_group(self):
+        with patch.object(web, "_ini_cache", None), patch("app.fetcher.fetch_text", AsyncMock(
+                side_effect=[INI, "[custom]\ncustom_proxy_group=LinuxDo`select`[]DIRECT\n", "[custom]"])):
+            for expected in (True, False, False):
+                response = self.client.get("/api/ini?summary=true&refresh=1")
+                self.assertEqual(response.json()["has_linuxdo_group"], expected)
 
     def test_default_save_and_reload(self):
         self.assertEqual(self.client.get("/api/config").json()["linuxdo_purity_threshold"], 15)

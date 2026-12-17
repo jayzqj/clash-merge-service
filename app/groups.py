@@ -18,12 +18,10 @@ and re-apply (scores parsed back out of the display names with
 """
 from __future__ import annotations
 
-import logging
+from collections import Counter
 
 from app.names import parse_score
 from app.dialer import CURRENT_FRONT_KEYWORD, is_backend, is_udp
-
-log = logging.getLogger(__name__)
 
 GROUP_NAME = "🎯 纯净优选"
 THRESHOLD = 15
@@ -33,16 +31,17 @@ TEST_INTERVAL = 300
 TEST_TOLERANCE = 300
 
 
-def fill_current_front_groups(doc: dict, ini) -> dict:
-    """Fill ini-defined 本轮前置 groups from final, pinned backend chains.
+def tested_fronts(proxies):
+    usage = Counter(p.get("dialer-proxy") for p in proxies if is_backend(p) and not is_udp(p))
+    return sorted((p["name"] for p in proxies if not is_backend(p) and p["name"] in usage),
+                  key=lambda name: -usage[name])
 
-    Run after output renaming, or after restoring chains on reapply. Explicit
-    ini references and policies (such as []DIRECT) remain after the fronts;
-    regex matches and old markers alone never make a node an active front.
-    """
+
+def fill_current_front_groups(doc: dict, ini, members=None) -> dict:
+    """List verified fronts before explicit ini references and policies."""
     proxies = doc.get("proxies", [])
-    used = {p.get("dialer-proxy") for p in proxies if is_backend(p) and not is_udp(p)}
-    members = list(dict.fromkeys(p["name"] for p in proxies if p["name"] in used))
+    if members is None:
+        members = tested_fronts(proxies)
     configured = {g.name: g for g in ini.groups if CURRENT_FRONT_KEYWORD in g.name}
     filled = []
     for group in doc.get("proxy-groups", []):
@@ -119,6 +118,10 @@ def add_low_purity_group(doc: dict, proxies: list[dict],
 LINUXDO_KEYWORD = "LinuxDo"
 
 
+def is_linuxdo_group(name, group_type):
+    return LINUXDO_KEYWORD in str(name) and group_type == "url-test"
+
+
 def fill_linuxdo_group(doc: dict, proxies: list[dict],
                        scores_by_name: dict[str, int | None],
                        threshold: float) -> dict:
@@ -128,15 +131,13 @@ def fill_linuxdo_group(doc: dict, proxies: list[dict],
     the ini owns the name, position, test URL and rules. Select groups
     (the outer ``🐧 LinuxDo``) are left untouched. Returns scalar stats
     for the run report (the admin summary keeps only scalars)."""
+    groups = [group for group in doc.get("proxy-groups") or []
+              if is_linuxdo_group(group.get("name"), group.get("type"))]
+    if not groups:
+        return {}
     members = low_purity_members(proxies, scores_by_name, threshold)
-    filled = []
-    for g in doc.get("proxy-groups", []) or []:
-        name = str(g.get("name", ""))
-        if LINUXDO_KEYWORD in name and str(g.get("type", "")) == "url-test":
-            g["proxies"] = list(members) if members else ["REJECT"]
-            filled.append(name)
-    if not filled:
-        log.info("linuxdo: no url-test group named *%s* in the ini", LINUXDO_KEYWORD)
-    return {"linuxdo_group": "、".join(filled),
-            "linuxdo_members": len(members) if filled else 0,
+    for group in groups:
+        group["proxies"] = list(members) or ["REJECT"]
+    return {"linuxdo_group": "、".join(group["name"] for group in groups),
+            "linuxdo_members": len(members),
             "linuxdo_threshold": threshold}

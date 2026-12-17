@@ -1,0 +1,114 @@
+import hashlib
+import ipaddress
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import httpx
+from curl_cffi import requests as curl_requests
+
+from app.ippure import CHROME_HEADERS
+from app.merge import dedup_key
+from app.purity_history import _replace_history
+
+
+SITES = ('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipv4.icanhazip.com')
+DYNAMIC = '本轮出口变化'
+CHANGED = '历史出口变化'
+UNKNOWN = '出口验证不足'
+DUPLICATE = '同出口同协议重复'
+
+
+def public_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(str(value).strip())
+    except ValueError:
+        return None
+    return str(address) if address.is_global and not address.is_multicast else None
+
+
+def sample_exit(checker, proxy):
+    def query(url):
+        try:
+            with checker._score_session(5, CHROME_HEADERS, True) as client:
+                response = client.get(url)
+                if response.status_code == 200:
+                    return public_ipv4(response.text)
+        except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError, ValueError):
+            return None
+
+    try:
+        checker._select(proxy['name'])
+    except (httpx.HTTPError, OSError, ValueError):
+        return []
+    with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
+        return [list(pool.map(query, SITES)) for attempt in range(2)]
+
+
+class ExitHistory:
+    def __init__(self, cfg):
+        self.path = cfg.path.parent / 'fixed_exits.json'
+        self.entries = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
+        if not isinstance(self.entries, dict):
+            raise ValueError('固定出口历史格式无效')
+
+    def verify(self, proxies, records):
+        for proxy in proxies:
+            key = dedup_key(proxy)
+            record = records.get(key, {})
+            if not record.get('connected'):
+                continue
+            config = {field: value for field, value in proxy.items() if field not in ('sub_tag', 'x-toolall-mihomo')}
+            identity = hashlib.sha256(dedup_key(config).encode()).hexdigest()
+            previous = self.entries.get(identity)
+            samples = record.pop('exit_samples', [])
+            addresses = {address for row in samples for address in row if address}
+            for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip'):
+                if address := public_ipv4(record.get(field)):
+                    addresses.add(address)
+            record['observed_ips'] = sorted(addresses)
+            if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
+                    or record.get('purity_ip_mismatch')):
+                record['exit_rejection'] = DYNAMIC
+                self.entries[identity] = 'changed'
+            elif previous and (previous == 'changed' or addresses - {previous}):
+                record['exit_rejection'] = CHANGED
+                self.entries[identity] = 'changed'
+                if previous != 'changed':
+                    record['observed_ips'].insert(0, previous)
+            elif len(samples) != 2 or sum(all(pair) for pair in zip(*samples)) < 2:
+                record['exit_rejection'] = UNKNOWN
+            else:
+                record['exit_ip'] = self.entries[identity] = addresses.pop()
+                record['fixed_exit'] = True
+        _replace_history(self.path, json.dumps(self.entries).encode())
+
+
+def quality(record):
+    attempts = record.get('connectivity_attempts') or 0
+    rate = record.get('connectivity_successes', 0) / attempts if attempts else -1
+    return -rate, record.get('delay_ms') or float('inf')
+
+
+def best_per_exit(proxies, records, rejected):
+    def group(proxy):
+        return records[dedup_key(proxy)]['exit_ip'], proxy['type'].lower()
+
+    winners = {}
+    for proxy in proxies:
+        current = winners.get(group(proxy))
+        if current is None or quality(records[dedup_key(proxy)]) < quality(records[dedup_key(current)]):
+            winners[group(proxy)] = proxy
+    kept = []
+    for proxy in proxies:
+        winner = winners[group(proxy)]
+        if proxy is winner:
+            kept.append(proxy)
+        else:
+            address, protocol = group(proxy)
+            rejected.append(f"{proxy['name']} · {protocol} {address} → 保留 {winner['name']}")
+    return kept
+
+
+def removed(before, after):
+    retained = {dedup_key(proxy) for proxy in after}
+    return [proxy['name'] for proxy in before if dedup_key(proxy) not in retained]

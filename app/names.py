@@ -14,16 +14,10 @@ a regex relies on):
   Chinese name, the ``「city」`` annotation is dropped, the flag and
   the IP stay. ``静态`` itself is kept, so the backend groups and
   dialer-proxy detection still match.
-- Ordinary nodes: if a flag emoji is already present the name is
-  left alone; otherwise the flag is inserted immediately before the
-  country word found in the name (``台湾`` -> ``🇹🇼 台湾``). All
-  other words stay in place, so ini group regexes (including the
-  ``$``-anchored front-group patterns) keep matching exactly as
-  before.
-- If the name carries no recognizable country, the purity record's
-  country code (ippure ``countryCode`` of the exit IP) is used as a
-  fallback and the flag is prepended, e.g. ``非洲约翰内斯堡`` with
-  exit country ZA becomes ``🇿🇦 非洲约翰内斯堡``.
+- Prefer the current exit's countryCode over the advertised country.
+  Keep grouping keywords and replace conflicting locations and flags.
+  For unknown names with no exit information, the pipeline omits the
+  node rather than inventing a flag.
 - The score prefix is NOT added here; ``merge.prefix_purity_names``
   adds ``{score}% `` (percent + space) afterwards. ``normalize_name``
   strips a leading score prefix first (``5%-`` or ``5% ``), so it is
@@ -51,95 +45,170 @@ CC_TO_CN = {
 # Chinese name -> country code (longest names first for matching).
 CN_TO_CC = {cn: cc for cc, cn in CC_TO_CN.items()}
 CN_TO_CC["印度尼西亚"] = "ID"
-_CN_WORDS = sorted(CN_TO_CC, key=len, reverse=True)
+_COUNTRY_CODES = frozenset("""
+AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ
+CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR
+GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP
+KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ
+NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW
+SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ
+UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW
+""".split())
 
 _FLAG_RX = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
 SCORE_PREFIX = re.compile(
-    r"^(?:(?P<cf>\d+)-)?(?:IG(?P<ig>\d+)-)?"
-    r"(?:(?P<purity>\d+)%[- ]|(?<=-) )"
+    r"^(?:(?P<purity>\d+)%(?:-(?P<cf>\d+))?(?:-IG\d+%)? "
+    r"|(?:(?P<ig_only_cf>\d+)-)?IG\d+% "
+    r"|(?:(?P<legacy_cf>\d+)-)?(?:IG\d+-)?(?:(?P<legacy_purity>\d+)%[- ]|(?<=-) ))"
 )
 _STATIC_RX = re.compile(r"^([A-Z]{2})-静态(\d+)\s*(.*?)\s*$")
 _IP_RX = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _CITY_RX = re.compile(r"「[^」]*」")
 FRONT_MARKER = "【本轮前置】"
+FRONT_MARKER_RX = re.compile(r"【本轮前置(?:-\d+)?】")
 
 
 def strip_front_marker(name: str) -> str:
     """Remove this service's display marker before matching or rebuilding names."""
-    return re.sub(re.escape(FRONT_MARKER) + r"\s*", "", str(name or "")).strip()
+    return re.sub(FRONT_MARKER_RX.pattern + r"\s*", "", str(name or "")).strip()
+
+
+def valid_country_code(value: object) -> str | None:
+    code = value.strip().upper() if isinstance(value, str) and value.isascii() else ""
+    return code if code in _COUNTRY_CODES else None
 
 
 def flag_for_cc(cc: str) -> str:
-    """'US' -> '🇺🇸'. Any two ASCII letters work."""
-    cc = (cc or "").upper()
-    if len(cc) != 2 or not cc.isalpha() or not cc.isascii():
+    """'US' -> '🇺🇸'. Unknown codes must not become placeholder flags."""
+    code = valid_country_code(cc)
+    if not code:
         return ""
     base = 0x1F1E6
-    return chr(base + ord(cc[0]) - ord("A")) + chr(base + ord(cc[1]) - ord("A"))
+    return chr(base + ord(code[0]) - ord("A")) + chr(base + ord(code[1]) - ord("A"))
 
 
-def _prefix_score(name: str, field: str) -> int | None:
+_FLAG_TO_CC = {flag_for_cc(code): code for code in _COUNTRY_CODES}
+_LOCATION_CN = {
+    **CN_TO_CC,
+    "美國": "US", "洛杉矶": "US", "洛杉磯": "US", "圣何塞": "US", "硅谷": "US",
+    "纽约": "US", "西雅图": "US", "旧金山": "US", "芝加哥": "US", "达拉斯": "US",
+    "韓國": "KR", "首尔": "KR", "首爾": "KR", "釜山": "KR",
+    "东京": "JP", "東京": "JP", "大阪": "JP", "名古屋": "JP", "福冈": "JP",
+    "狮城": "SG", "獅城": "SG", "台灣": "TW", "臺灣": "TW", "台北": "TW", "臺北": "TW",
+    "台中": "TW", "高雄": "TW", "澳洲": "AU", "伦敦": "GB", "英國": "GB",
+}
+_LOCATION_CN_RX = re.compile("|".join(sorted(_LOCATION_CN, key=len, reverse=True)))
+_LOCATION_EN = {
+    "USA": "US", "UNITED STATES": "US", "AMERICA": "US", "LOS ANGELES": "US",
+    "SAN JOSE": "US", "NEW YORK": "US", "SEATTLE": "US", "SAN FRANCISCO": "US",
+    "CHICAGO": "US", "DALLAS": "US", "KOREA": "KR", "KOR": "KR", "SEOUL": "KR",
+    "BUSAN": "KR", "JAPAN": "JP", "JPN": "JP", "TOKYO": "JP", "OSAKA": "JP",
+    "SINGAPORE": "SG", "SGP": "SG", "HONG KONG": "HK", "HONGKONG": "HK", "HKG": "HK",
+    "TAIWAN": "TW", "TWN": "TW", "TAIPEI": "TW", "INDIA": "IN", "AUSTRALIA": "AU",
+    "CANADA": "CA", "UK": "GB", "UNITED KINGDOM": "GB", "BRITAIN": "GB", "GERMANY": "DE",
+    "FRANCE": "FR", "NETHERLANDS": "NL", "SPAIN": "ES", "BRAZIL": "BR", "SAUDI ARABIA": "SA",
+    "POLAND": "PL", "SLOVAKIA": "SK", "MALAYSIA": "MY", "NORWAY": "NO", "SWEDEN": "SE",
+    "SOUTH AFRICA": "ZA", "ITALY": "IT", "VIETNAM": "VN", "THAILAND": "TH", "RUSSIA": "RU",
+    "TURKEY": "TR", "UAE": "AE", "UNITED ARAB EMIRATES": "AE", "PHILIPPINES": "PH",
+    "INDONESIA": "ID", "MEXICO": "MX", "ARGENTINA": "AR", "CHILE": "CL", "EGYPT": "EG",
+    "NIGERIA": "NG", "KENYA": "KE", "ISRAEL": "IL", "UKRAINE": "UA", "CZECHIA": "CZ",
+    "AUSTRIA": "AT", "SWITZERLAND": "CH", "FINLAND": "FI", "DENMARK": "DK",
+    "BELGIUM": "BE", "IRELAND": "IE", "PORTUGAL": "PT", "GREECE": "GR", "NEW ZEALAND": "NZ",
+}
+_LOCATION_EN_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(_LOCATION_EN).replace(" ", "[ _-]")
+                             + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
+_CODE_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(CC_TO_CN) + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
+
+
+def has_country_flag(name: str) -> bool:
+    flags = _FLAG_RX.findall(name)
+    return len(flags) == 1 and flags[0] in _FLAG_TO_CC
+
+
+def country_from_name(name: str) -> str | None:
+    """Read the advertised location before probing, without looking up the server IP."""
+    for flag in _FLAG_RX.findall(name):
+        if flag in _FLAG_TO_CC:
+            return _FLAG_TO_CC[flag]
+    static = _STATIC_RX.match(strip_score_prefix(name))
+    if static and static[1] in _COUNTRY_CODES:
+        return static[1]
+    chinese = _LOCATION_CN_RX.search(name)
+    if chinese:
+        return _LOCATION_CN[chinese.group()]
+    english = _LOCATION_EN_RX.search(name)
+    if english:
+        return _LOCATION_EN[english.group().upper().replace("-", " ").replace("_", " ")]
+    code = _CODE_RX.search(name)
+    return code.group().upper() if code else None
+
+
+def resolved_country(name: str, record: dict) -> str | None:
+    return valid_country_code(record.get("country")) or country_from_name(name)
+
+
+def country_allowed(code: str | None, included: set[str] | frozenset[str]) -> bool:
+    return bool(code and (not included or code in included))
+
+
+def _prefix_score(name: str, *fields: str) -> int | None:
     match = SCORE_PREFIX.match(str(name or ""))
-    if not match or match.group(field) is None:
+    if not match:
         return None
-    score = int(match.group(field))
-    return score if 0 <= score <= 100 else None
+    for field in fields:
+        if match.group(field) is not None:
+            score = int(match.group(field))
+            return score if 0 <= score <= 100 else None
+    return None
 
 
 def parse_score(name: str) -> int | None:
-    """Purity is always the number carrying the percent sign."""
-    return _prefix_score(name, "purity")
+    """Read purity from current and legacy prefixes, excluding IG percentages."""
+    return _prefix_score(name, "purity", "legacy_purity")
 
 
 def parse_cf_score(name: str) -> int | None:
-    """IPPure risk from a prefix such as ``84-IG47-35%``."""
-    return _prefix_score(name, "cf")
+    """IPPure risk from a prefix such as ``35%-84-IG47%``."""
+    return _prefix_score(name, "cf", "ig_only_cf", "legacy_cf")
 
 
 def strip_score_prefix(name: str) -> str:
     return SCORE_PREFIX.sub("", str(name or ""), count=1)
 
 
-def _normalize_static(base: str) -> str | None:
+def _normalize_static(base: str, code: str) -> str | None:
     """``US-静态31🇺🇸「梅萨」 168.158.231.49`` ->
     ``🇺🇸 美国 静态31 168.158.231.49``. Returns None when the name
     does not look like a static node."""
     m = _STATIC_RX.match(base)
     if not m:
         return None
-    cc, num, tail = m.group(1), m.group(2), m.group(3)
-    flag = _FLAG_RX.search(tail)
-    flag = flag.group(0) if flag else flag_for_cc(cc)
+    num, tail = m.group(2), m.group(3)
     ip_m = _IP_RX.search(tail)
     ip = ip_m.group(1) if ip_m else ""
-    cn = CC_TO_CN.get(cc, cc)
-    out = f"{flag} {cn} 静态{num}" if flag else f"{cn} 静态{num}"
+    out = f"{flag_for_cc(code)} {CC_TO_CN.get(code, code)} 静态{num}"
     return f"{out} {ip}" if ip else out
 
 
 def normalize_name(name: str, country_code: str | None = None) -> str:
-    """Normalize one node's base name (score prefix stripped first).
-    Never raises: on anything unexpected the name is returned as-is
-    (minus a score prefix)."""
-    try:
-        base = strip_front_marker(strip_score_prefix(name))
-        if "静态" in base:
-            rebuilt = _normalize_static(base)
-            if rebuilt is not None:
-                return rebuilt
-        if _FLAG_RX.search(base):
-            return base
-        for word in _CN_WORDS:
-            idx = base.find(word)
-            if idx >= 0:
-                flag = flag_for_cc(CN_TO_CC[word])
-                if not flag:
-                    return base
-                return base[:idx] + flag + " " + base[idx:]
-        if country_code:
-            flag = flag_for_cc(country_code)
-            if flag:
-                return f"{flag} {base}"
+    """Use one flag, retaining non-location text for grouping and front selection."""
+    base = strip_front_marker(strip_score_prefix(name))
+    advertised = country_from_name(base)
+    code = valid_country_code(country_code) or advertised
+    if not code:
         return base
-    except Exception:  # noqa: BLE001 - a name must never break a run
-        return strip_front_marker(strip_score_prefix(name))
+    rebuilt = _normalize_static(base, code)
+    if rebuilt is not None:
+        return rebuilt
+    flag = flag_for_cc(code)
+    if _FLAG_RX.findall(base) == [flag] and country_from_name(_FLAG_RX.sub("", base)) in (None, code):
+        return base
+    base = _FLAG_RX.sub("", base).strip()
+    if advertised and (advertised != code or country_from_name(base) not in (None, code)):
+        base = _LOCATION_CN_RX.sub("", base)
+        base = _LOCATION_EN_RX.sub("", base)
+        base = _CODE_RX.sub("", base).strip(" -_|/·")
+    label = CC_TO_CN.get(code, code)
+    if label in base:
+        return base.replace(label, f"{flag} {label}", 1)
+    return f"{flag} {label} {base}".strip()

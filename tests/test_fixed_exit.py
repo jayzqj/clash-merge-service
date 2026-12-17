@@ -1,0 +1,70 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
+from app.merge import dedup_key
+from app.notify import failure_text, send_wechat, success_text
+
+
+class FixedExitTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cfg = SimpleNamespace(path=Path(directory.name) / 'config.json')
+        self.node = dict(name='first', type='http', port=443, server='example.org')
+
+    def verify(self, samples):
+        record = dict(connected=True, exit_samples=samples)
+        ExitHistory(self.cfg).verify([self.node], {dedup_key(self.node): record})
+        return record
+
+    def test_independent_sessions_and_public_addresses(self):
+        checker = MagicMock()
+        response = checker._score_session.return_value.__enter__.return_value.get.return_value
+        response.status_code = 200
+        response.text = '8.8.8.8\n'
+        result = self.verify(sample_exit(checker, self.node))
+        self.assertEqual(checker._score_session.call_count, 6)
+        checker._select.assert_called_once_with('first')
+        self.assertEqual(result['exit_ip'], '8.8.8.8')
+        for invalid in ('127.0.0.1', '::1', '10.1.1.1', 'bad', '224.0.0.1'):
+            self.assertIsNone(public_ipv4(invalid))
+
+    def test_history_survives_restart_and_rejects_missing_samples(self):
+        stable = [['1.1.1.1', None, '1.1.1.1']] * 2
+        self.assertTrue(self.verify(stable)['fixed_exit'])
+        self.assertEqual(self.verify([])['exit_rejection'], UNKNOWN)
+        self.assertEqual(self.verify([stable[0], ['1.1.1.1', '1.1.1.1', None]])['exit_rejection'], UNKNOWN)
+        self.node['name'] = 'renamed'
+        self.assertEqual(self.verify([['8.8.8.8'] * 3] * 2)['exit_rejection'], CHANGED)
+        self.assertEqual(self.verify(stable)['exit_rejection'], CHANGED)
+
+    def test_single_conflict_excludes(self):
+        self.assertEqual(self.verify([['1.1.1.1'] * 3, ['1.1.1.1', '1.1.1.1', '8.8.8.8']])['exit_rejection'], DYNAMIC)
+
+    def test_highest_success_then_lowest_delay_per_protocol(self):
+        nodes = [dict(self.node, name=str(port), port=port) for port in range(1, 5)]
+        nodes[-1]['type'] = 'ss'
+        records = {dedup_key(node): dict(exit_ip='1.1.1.1', connectivity_attempts=3,
+                   connectivity_successes=successes, delay_ms=delay)
+                   for node, (successes, delay) in zip(nodes, [(2, 5), (3, 30), (3, 20), (3, 10)])}
+        rejected = []
+        self.assertEqual(best_per_exit(nodes, records, rejected), nodes[2:])
+        self.assertEqual(len(rejected), 2)
+        self.assertIn('保留 3', rejected[0])
+
+    async def test_notification_breakdown_and_byte_limit(self):
+        report = {'rejections': {DYNAMIC: ['node'], UNKNOWN: []}}
+        for message in (success_text(report), failure_text('guard', 'failed', report)):
+            self.assertIn('本轮出口变化：1 · 例 node', message)
+        with patch('app.notify.make_client') as client:
+            post = AsyncMock(return_value=SimpleNamespace(status_code=200, json=lambda: {'errcode': 0}))
+            client.return_value.__aenter__.return_value.post = post
+            content = success_text(report) + '节点' * 1000
+            self.assertTrue(await send_wechat('mock', content))
+            chunks = [call.kwargs['json']['text']['content'] for call in post.await_args_list]
+            self.assertEqual(''.join(chunks), content)
+            self.assertTrue(all(len(chunk.encode()) <= 2048 for chunk in chunks))

@@ -255,7 +255,11 @@ def apply_exclude(proxies: list[dict], ini: IniData,
     if name_of is None:
         def name_of(p):
             return exclude_match_name(str(p.get("name", "")))
-    kept = [p for p in proxies if not (rx.search(name_of(p)) or rx.search(_IPV4_SUFFIX.sub('', name_of(p))))]
+    kept = []
+    for proxy in proxies:
+        name = name_of(proxy)
+        if not (rx.search(name) or rx.search(_IPV4_SUFFIX.sub('', name))):
+            kept.append(proxy)
     return kept, len(proxies) - len(kept)
 
 

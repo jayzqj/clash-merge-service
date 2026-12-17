@@ -56,6 +56,8 @@ class PipelineSkipTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
              patch.object(pipeline, "fetch_text", AsyncMock(return_value=INI)), \
              patch.object(pipeline, "MihomoChecker") as checker, \
              patch.object(pipeline, "_write_output", side_effect=write):
+            for index, record in enumerate(records.values(), 1):
+                record.update(fixed_exit=True, exit_ip=f'8.8.4.{index}')
             checker.return_value.check_all.side_effect = lambda _: records
             report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
         self.assertTrue(report["ok"], report)
@@ -91,6 +93,21 @@ class SkipSettingsTests(ConfigFixture, unittest.TestCase):
         r = self.client.put("/api/config", json={"run_now": False, "connectivity_skip_keywords": []})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(Config.load(self.cfg.path).data["connectivity_skip_keywords"], [])
+
+    def test_batch_limit_default_persistence_and_validation(self):
+        config = self.client.get("/api/config?summary=true").json()
+        self.assertEqual(config["connectivity_batch_size"], 50)
+        self.assertEqual(Config(data={}, path=self.cfg.path).connectivity_batch_size, 50)
+        for size in (1, 500, 75):
+            response = self.client.put("/api/config", json={"run_now": False, "connectivity_batch_size": size})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(Config.load(self.cfg.path).connectivity_batch_size, size)
+        for value in (True, False, 0, -1, 501, 1.5, "50"):
+            response = self.client.put("/api/config", json={"run_now": False, "connectivity_batch_size": value})
+            self.assertIn(response.status_code, (400, 422), response.text)
+            self.assertEqual(self.cfg.connectivity_batch_size, 75)
+            self.assertEqual(Config.load(self.cfg.path).connectivity_batch_size, 75)
+        self.start.assert_not_called()
 
     def test_invalid_values_rejected_without_mutation(self):
         original = copy.deepcopy(self.cfg.data)

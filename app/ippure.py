@@ -10,12 +10,14 @@ import time
 import httpx
 from curl_cffi import requests as curl_requests
 
+from app.purity_diagnostics import CloudflareIPMismatch, InvalidScore, score_step
+
 CF_SUMMARY_URL = "https://cf.999831.xyz/api/cf-summary"
 CF_GATEWAY_URL = "https://api.123169.xyz/api/gateway/cf"
 CF_TIMEOUT = 10
 CF_CHROME_MAJOR = 158
-CF_SCORE_METHOD = f"chrome-tls-win{CF_CHROME_MAJOR}-zh-CN"
-CF_REQUEST_HEADERS = {
+CF_SCORE_METHOD = f"chrome-tls-win{CF_CHROME_MAJOR}-zh-CN-v2"
+CHROME_HEADERS = {
     "Accept": "*/*",
     "Accept-Language": "zh-CN,zh;q=0.9",
     "User-Agent": (
@@ -29,11 +31,19 @@ CF_REQUEST_HEADERS = {
     "Sec-CH-UA-Mobile": "?0",
     "Sec-CH-UA-Platform": '"Windows"',
 }
+INFO_HEADERS = {
+    **CHROME_HEADERS,
+    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,"
+               "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"),
+}
+CF_SUMMARY_HEADERS = {**CHROME_HEADERS, "Referer": "https://cf.999831.xyz/page/test-page"}
+CF_GATEWAY_HEADERS = {
+    **CHROME_HEADERS,
+    "Content-Type": "application/octet-stream",
+    "Origin": "https://ippure.com",
+    "Referer": "https://ippure.com/",
+}
 _MAX_HANDSHAKE_ATTEMPTS = 5
-
-
-class CloudflareIPMismatch(ValueError):
-    """The CF result belongs to an IP different from the selected node."""
 
 
 def checked_exit_ip(result_ip, expected_ip: str | None) -> str:
@@ -77,14 +87,8 @@ class IppureSecureAPI:
         self._clock_offset_ms = 0
 
     def post_binary(self, url: str, body: bytes) -> httpx.Response:
-        headers = {
-            **CF_REQUEST_HEADERS,
-            "Content-Type": "application/octet-stream",
-            "Origin": "https://ippure.com",
-            "Referer": "https://ippure.com/cloudflare",
-        }
         for _ in range(_MAX_HANDSHAKE_ATTEMPTS):
-            request_headers = dict(headers)
+            request_headers = dict(CF_GATEWAY_HEADERS)
             sent_body = body
             if self._key:
                 timestamp = int(time.time() * 1000 + self._clock_offset_ms)
@@ -97,10 +101,10 @@ class IppureSecureAPI:
                 request_headers["x-t"] = token
                 sent_body = _encrypt_gateway_body(body, token)
 
-            response = self._client.post(url, content=sent_body,
-                                         headers=request_headers)
+            response = self._client.post(url, content=sent_body, headers=request_headers)
             next_key = response.headers.get("x-k")
-            if not next_key:
+            if (not next_key or response.status_code == 429 or response.status_code >= 500
+                    or "Retry-After" in response.headers):
                 return response
 
             self._key = next_key
@@ -111,7 +115,8 @@ class IppureSecureAPI:
                 except ValueError:
                     pass
 
-        raise RuntimeError("IPPure 网关握手重试次数超限")
+        with score_step("CF 网关握手（服务器直连）", None, response, gateway=True):
+            raise ValueError("IPPure 网关握手重试次数超限")
 
     def close(self) -> None:
         if self._owns_client:
@@ -128,25 +133,28 @@ class CloudflareRiskClient:
         self._owns_api = api is None
 
     def check(self, proxy_url: str, expected_ip: str | None = None) -> dict:
-        response = curl_requests.get(
-            CF_SUMMARY_URL,
-            proxy=proxy_url,
-            timeout=self.timeout,
-            impersonate="chrome",
-            headers={**CF_REQUEST_HEADERS, "Referer": "https://cf.999831.xyz/page/test-page"},
-        )
-        response.raise_for_status()
-
-        decoded = self.api.post_binary(CF_GATEWAY_URL, response.content)
-        decoded.raise_for_status()
-        data = decoded.json()
-        score = data.get("risk_score")
-        if type(score) is not int or not 0 <= score <= 100:
-            raise ValueError("IPPure 没有返回有效的 Cloudflare 风险指数")
-
+        with score_step("请求 CF 摘要", expected_ip):
+            with curl_requests.Session(proxy=proxy_url, trust_env=False, timeout=self.timeout,
+                                       allow_redirects=False, impersonate="chrome",
+                                       default_headers=False, headers=CF_SUMMARY_HEADERS) as session:
+                response = session.get(CF_SUMMARY_URL)
+        with score_step("请求 CF 摘要", expected_ip, response):
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("CF 摘要响应状态异常")
+        with score_step("CF 网关解析（服务器直连）", expected_ip, gateway=True):
+            decoded = self.api.post_binary(CF_GATEWAY_URL, response.content)
+            decoded.raise_for_status()
+        with score_step("解析评分响应", expected_ip, decoded):
+            data = decoded.json()
+            score = data.get("risk_score") if isinstance(data, dict) else None
+            if type(score) is not int or not 0 <= score <= 100:
+                raise InvalidScore("IPPure 没有返回有效的 Cloudflare 风险指数")
+        with score_step("核对 CF 出口", expected_ip, decoded):
+            address = checked_exit_ip(data.get("ip"), expected_ip)
         return {"cf_measured": True, "cf_score": score,
                 "cf_method": CF_SCORE_METHOD,
-                "cf_exit_ip": checked_exit_ip(data.get("ip"), expected_ip)}
+                "cf_exit_ip": address}
 
     def close(self) -> None:
         if self._owns_api:

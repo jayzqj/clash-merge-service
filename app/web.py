@@ -22,21 +22,29 @@ import asyncio
 import copy
 import logging
 import os
+import re
 import secrets
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import uvicorn
 import yaml
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
+from app.names import CC_TO_CN
 from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
+from app.purity_diagnostics import issue_reasons, issue_summary
+from app.purity_history import change_score_cache, score_page
+from app.schedule import in_execution_window
+from app.score_cache import CacheConflict, METRICS, normalized_ip, valid_score
 from app import runtime
 from app.node_links import import_source, import_sources, is_node_source, normalize_links, source_identity, MAX_SOURCE_LENGTH, PROTOCOLS
 
@@ -178,17 +186,13 @@ def _spawn(coro) -> asyncio.Task:
     return task
 
 
-def _start_run() -> bool:
+def _start_run(*, manual: bool) -> bool:
     """Start a full round in the background unless one is already
     running. Returns whether a round was actually started."""
     state = _state()
     if state.running or state.lock.locked():
         return False
-    from app.schedule import in_execution_window
-    if not in_execution_window(_cfg()):
-        reschedule(state, _cfg())
-        return False
-    _spawn(run_pipeline(_cfg(), state))
+    _spawn(run_pipeline(_cfg(), state, manual=manual))
     return True
 
 
@@ -276,9 +280,8 @@ async def csrf_guard(request: Request, call_next):
 
 # Security response headers (security review S3). CSP: the admin page
 # serves exactly one inline <script> (signed per-request with a nonce,
-# so 'unsafe-inline' script is NOT allowed) and inline styles (the
-# <style> block and two static style= attributes carry no user data, so
-# 'unsafe-inline' style is acceptable). Everything else is denied; the
+# so 'unsafe-inline' script is NOT allowed) and inline styles.
+# Everything else is denied; the
 # page loads no external script, font or image, and talks only to its
 # own origin. frame-ancestors/X-Frame-Options stop click-jacking.
 def _csp(nonce: str) -> str:
@@ -347,24 +350,16 @@ async def admin_page(request: Request, _user: str = Depends(_check_auth)):
     return response
 
 
-_ADMIN_HTML: tuple[str, str] | None = None
+_ADMIN_PAGE = Path(__file__).parent / "static" / "admin.html"
 
 
 def _admin_html(nonce: str) -> str:
-    """admin.html with the single inline <script> tagged with the CSP
-    nonce. The file is read once; the exact tag ``<script>`` must occur
-    exactly once (asserted at load) so a later edit that adds another
-    script can never silently ship unsigned (and thus CSP-blocked)."""
-    global _ADMIN_HTML
-    if _ADMIN_HTML is None:
-        raw = (Path(__file__).parent / "static" / "admin.html").read_text(encoding="utf-8")
-        if raw.count("<script>") != 1 or "<script " in raw:
-            raise RuntimeError("admin.html must contain exactly one unattributed <script> tag "
-                               "for CSP nonce injection")
-        head, tail = raw.split("<script>", 1)
-        _ADMIN_HTML = (head, tail)
-    head, tail = _ADMIN_HTML
-    return f'{head}<script nonce="{nonce}">{tail}'
+    """Read the deployed page on each visit and sign its single inline script."""
+    raw = _ADMIN_PAGE.read_text(encoding="utf-8")
+    if raw.count("<script>") != 1 or len(re.findall(r"<script\b", raw, re.I)) != 1:
+        raise RuntimeError("admin.html must contain exactly one unattributed <script> tag "
+                           "for CSP nonce injection")
+    return raw.replace("<script>", f'<script nonce="{nonce}">', 1)
 
 
 @app.get("/api/status")
@@ -374,14 +369,47 @@ async def api_status(summary: bool = False, _user: str = Depends(_check_auth)):
         last = status["last_run"]
         compact = {key: value for key, value in last.items() if not isinstance(value, (list, dict))}
         compact["excluded_protocols"] = last.get("excluded_protocols", [])
+        if 'rejections' in last:
+            compact['rejection_counts'] = {reason: len(names) for reason, names in last['rejections'].items()}
+        if "included_countries" in last:
+            compact["included_countries"] = last["included_countries"]
+        if "connectivity_direct_successes" in last:
+            compact["connectivity_direct_successes"] = last["connectivity_direct_successes"]
+        for key in ("step_timings", "check_timings"):
+            if key in last:
+                compact[key] = last[key]
         compact["source_routes"] = last.get("source_routes", [])[:30]
         compact["sources_failed_count"] = len(last.get("sources_failed", []))
         compact["sources_failed"] = [{"source": item.get("name") or item.get("id") or "订阅源",
             "error": str(item.get("error", ""))[:250]} for item in last.get("sources_failed", [])[:10]]
         compact["tested_chains_count"] = len(last.get("tested_chains", []))
         compact["front_candidates_count"] = len(last.get("front_candidates", []))
+        if last.get("exit_errors"):
+            compact["exit_error_groups"] = issue_summary(last["exit_errors"])
+            compact["exit_error_nodes"] = len(last["exit_errors"])
+        for metric, enabled in (("purity", "purity_enabled"), ("cf", "cloudflare_enabled"),
+                                ("ig", "cloudflare_ig_enabled")):
+            issues = last.get(metric + "_errors")
+            if issues is not None and last.get(enabled, True):
+                compact[metric + "_error_nodes"] = len(issues)
+                compact[metric + "_error_groups"] = issue_summary(issues)
         status["last_run"] = compact
     return status
+
+
+@app.get("/api/purity-errors")
+async def api_purity_errors(started_at: str, reason: str, page: int = 1, metric: str = "purity",
+                            _user: str = Depends(_check_auth)):
+    last = _state().last_run or {}
+    if last.get("started_at") != started_at:
+        raise HTTPException(status_code=409, detail="执行报告已更新，请刷新后查看")
+    if page < 1:
+        raise HTTPException(status_code=400, detail="页码须大于零")
+    if metric not in ("purity", "cf", "ig", "exit"):
+        raise HTTPException(status_code=400, detail="未知检测类型")
+    matches = [item for item in last.get(metric + "_errors", []) if reason in issue_reasons(item)]
+    offset = (page - 1) * 20
+    return {"items": matches[offset:offset + 20], "total": len(matches), "page_size": 20}
 
 
 @app.get("/api/config")
@@ -392,6 +420,7 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
             value = source.get('url', '')
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
             source['url'] = value[:160] + ('…' if len(value) > 160 else '')
+    view["available_countries"] = CC_TO_CN
     view["available_protocols"] = sorted(set(((_state().last_run or {}).get("protocols_seen", [])))
         | set(view.get("excluded_protocols", []))
         | PROTOCOLS)
@@ -526,9 +555,17 @@ class SettingsIn(BaseModel):
     connectivity_url: str | None = Field(default=None, max_length=_MAX_URL)
     connectivity_timeout_ms: int | None = None
     connectivity_rounds: int | None = Field(default=None, strict=True)
+    connectivity_batch_size: int | None = Field(default=None, strict=True)
+    included_countries: list[str] | None = Field(default=None, max_length=len(CC_TO_CN))
     excluded_protocols: list[str] | None = Field(default=None, max_length=_MAX_PROTOCOLS)
     connectivity_skip_keywords: list[str] | None = Field(default=None, max_length=MAX_SKIP_KEYWORDS)
     check_front: dict | None = None
+
+
+class ScoreCacheClear(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: Literal["all", "ip"]
+    ip: str | None = Field(default=None, max_length=64)
 
 
 class SubscriptionPatch(BaseModel):
@@ -564,17 +601,24 @@ def _saved_sources_response(**extra) -> dict:
             "note": "已保存，下轮执行时使用新订阅源列表", **extra}
 
 
-def _changed_response(**extra) -> dict:
-    started = _start_run()
-    out = {"ok": True, "run_started": started,
-           "next_run": _state().next_run, **extra}
-    if not started:
-        from app.schedule import in_execution_window
-        out["outside_execution_window"] = not in_execution_window(_cfg())
-        out["note"] = ("当前不在任务执行时段内，已安排到允许的时间执行"
-                       if out["outside_execution_window"] else
-                       "a round is already running; the change takes effect from the next round")
+def _request_run(*, manual: bool) -> dict:
+    cfg = _cfg()
+    outside = not in_execution_window(cfg)
+    if outside and not manual:
+        return {"run_started": False, "outside_execution_window": True,
+                "note": "当前不在任务执行时段内，已安排到允许的时间执行"}
+    if not _start_run(manual=manual):
+        return {"run_started": False, "note": "已有任务在执行，改动将在下一轮生效"}
+    out = {"run_started": True}
+    if outside:
+        start, end = cfg.data["execution_start"], cfg.data["execution_end"]
+        out["note"] = f"本次手动执行已跳过时段限制，自动任务仍只在北京时间 {start}–{end} 启动。"
     return out
+
+
+def _changed_response(*, manual: bool, **extra) -> dict:
+    reschedule(_state(), _cfg())
+    return {"ok": True, **_request_run(manual=manual), "next_run": _state().next_run, **extra}
 
 
 @app.put("/api/config")
@@ -624,9 +668,13 @@ async def api_put_config(body: SettingsIn, request: Request,
         data["merged_public_url"] = body.merged_public_url.strip()
     if body.fetch_proxy_url is not None:
         data["fetch_proxy_url"] = body.fetch_proxy_url.strip()
-    for key in ("fetch_direct_fallback", "min_nodes_per_subscription", "linuxdo_purity_threshold", "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds", "excluded_protocols"):
+    for key in ("fetch_direct_fallback", "min_nodes_per_subscription", "linuxdo_purity_threshold",
+                "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds",
+                "connectivity_batch_size", "excluded_protocols"):
         if getattr(body, key) is not None:
             data[key] = getattr(body, key)
+    if body.included_countries is not None:
+        data["included_countries"] = list(dict.fromkeys(code.strip().upper() for code in body.included_countries))
     if body.connectivity_skip_keywords is not None:
         # Trim, drop blanks and case-insensitive duplicates; validate() checks the rest.
         keywords = []
@@ -648,9 +696,7 @@ async def api_put_config(body: SettingsIn, request: Request,
         return {"ok": True, "run_started": False, "saved_only": True,
                 "next_run": _state().next_run,
                 "note": "已保存，下轮执行时使用新配置"}
-    reschedule(_state(), cfg)
-    # Legacy/default action still saves and triggers a round within its window.
-    return _changed_response()
+    return _changed_response(manual="run_now" in body.model_fields_set)
 
 
 @app.post("/api/subscriptions")
@@ -681,8 +727,7 @@ async def api_add_subscription(body: SubscriptionIn,
     imported["added_subscriptions"] = len(sources)
     if not body.run_now:
         return _saved_sources_response(**imported)
-    reschedule(_state(), cfg)
-    return {**_changed_response(), **imported}
+    return _changed_response(manual=True, **imported)
 
 
 @app.delete("/api/subscriptions")
@@ -726,8 +771,7 @@ async def api_delete_subscription(sub_id: str,
     cfg.save()
     if not run_now:
         return _saved_sources_response(deleted_subscriptions=before - len(cfg.subscriptions))
-    reschedule(_state(), cfg)
-    return _changed_response()
+    return _changed_response(manual=True)
 
 
 @app.patch("/api/subscriptions/{sub_id}")
@@ -757,20 +801,23 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
     if body.url is None and body.enabled is None:
         return {"ok": True, "run_started": False,
                 "next_run": _state().next_run}
-    reschedule(_state(), cfg)
-    return {**_changed_response(), **imported}
+    return _changed_response(manual=False, **imported)
 
 
 @app.post("/api/run")
 async def api_run_now(_user: str = Depends(_check_auth)):
-    if not _start_run():
-        from app.schedule import in_execution_window
-        if not in_execution_window(_cfg()):
-            return {"ok": False, "outside_execution_window": True,
-                    "next_run": _state().next_run,
-                    "error": f"当前不在任务执行时段内，下次执行：{_state().next_run}（北京时间）"}
+    result = _request_run(manual=True)
+    if not result["run_started"]:
         return {"ok": False, "error": "a round is already running"}
-    return {"ok": True, "run_started": True}
+    return {"ok": True, **result}
+
+
+@app.post("/api/run/finish")
+async def api_finish_run(run_id: str, _user: str = Depends(_check_auth)):
+    state = _state()
+    if not state.running or not state.progress or not state.progress.request_finish(run_id):
+        raise HTTPException(status_code=409, detail="当前任务无法提前结束，请刷新进度")
+    return {"ok": True}
 
 
 @app.post("/api/reapply")
@@ -793,6 +840,7 @@ async def api_ini(refresh: bool = False, summary: bool = False, _user: str = Dep
     (``?refresh=1`` bypasses the cache)."""
     global _ini_cache
     from app.converter import parse_ini
+    from app.groups import is_linuxdo_group
     from app.fetcher import fetch_text, make_client
     url = _cfg().ini_url
     now = time.monotonic()
@@ -810,9 +858,68 @@ async def api_ini(refresh: bool = False, summary: bool = False, _user: str = Dep
     last = (_state().last_run or {})
     return {"ok": True,
             "exclude_remarks": ini.exclude_regex,
+            "has_linuxdo_group": any(is_linuxdo_group(group.name, group.type) for group in ini.groups),
             "prefilter_excluded": last.get("prefilter_excluded", 0),
             "prefilter_excluded_names":
                 [] if summary else last.get("prefilter_excluded_names", [])}
+
+
+class ScoreEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ip: str = Field(max_length=64)
+    score: int | None = None
+    cf_score: int | None = None
+    ig_score: int | None = None
+
+
+@app.get("/api/score-cache")
+def api_score_page(q: str = Query("", max_length=256), page: int = Query(1, ge=1),
+                   size: int = Query(20, ge=1, le=100), country: str = Query("", max_length=7),
+                   comparison: Literal["lt", "gt"] = "lt", threshold: float | None = Query(None, ge=0, le=100),
+                   _user: str = Depends(_check_auth)):
+    try:
+        return score_page(_cfg(), q, page, size, country, comparison, threshold)
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, "读取评分缓存失败，请稍后重试") from None
+
+
+@app.post("/api/score-cache")
+@app.put("/api/score-cache")
+def api_save_score(payload: ScoreEntry, request: Request, _user: str = Depends(_check_auth)):
+    ip = normalized_ip(payload.ip)
+    if not ip:
+        raise HTTPException(400, "请输入有效的出口 IPv4 或 IPv6 地址")
+    scores = {key: getattr(payload, key) for key in METRICS}
+    if all(value is None for value in scores.values()):
+        raise HTTPException(400, "请至少填写一项评分")
+    if any(value is not None and not valid_score(key, value) for key, value in scores.items()):
+        raise HTTPException(400, "纯净度和 CF 需为 0–100 的整数，IG 需为 1–99 的整数")
+    return _change_scores(ip, scores, request.method == "POST")
+
+
+@app.post("/api/score-cache/clear")
+def api_clear_score_cache(payload: ScoreCacheClear, _user: str = Depends(_check_auth)):
+    ip = normalized_ip(payload.ip)
+    if payload.scope == "ip" and not ip:
+        raise HTTPException(status_code=400, detail="请输入有效的出口 IPv4 或 IPv6 地址")
+    if payload.scope == "all" and payload.ip is not None:
+        raise HTTPException(status_code=400, detail="清空全部评分缓存时不能指定 IP")
+    return _change_scores(ip)
+
+
+def _change_scores(ip, scores=None, create=False):
+    state = _state()
+    if state.running or not state.lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="任务执行中，请在结束后修改评分缓存")
+    try:
+        return {"ok": True, **change_score_cache(_cfg(), ip, scores, create)}
+    except CacheConflict as error:
+        raise HTTPException(409, str(error)) from None
+    except (OSError, ValueError, sqlite3.Error) as error:
+        log.warning("score cache clear failed: %s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="修改评分缓存失败，请检查缓存文件和写入权限后重试") from None
+    finally:
+        state.lock.release()
 
 
 @app.get("/api/availability")

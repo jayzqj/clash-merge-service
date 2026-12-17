@@ -1,13 +1,11 @@
 """Mandatory current-round connectivity; scoring is independent and optional.
 
-TCP backend nodes use a front verified during this round. Output pins that
-exact front, so client selection cannot silently change the tested chain.
+TCP backend nodes use the same verified front during checks and publication.
 """
 from __future__ import annotations
 
 import logging
 import ipaddress
-import re
 import os
 import shutil
 import subprocess
@@ -15,20 +13,28 @@ import time
 import secrets
 import socket
 import statistics
+import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote
-from app.dialer import is_backend, is_udp
+from urllib.parse import quote, urljoin, urlsplit
+from curl_cffi import CurlOpt, requests as curl_requests
+from app.config import DEFAULTS
+from app.fixed_exit import best_per_exit, sample_exit
+from app.dialer import is_backend, is_http, is_udp
 from app.ig import IGRiskClient
-from app.ippure import CloudflareIPMismatch, CloudflareRiskClient
+from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
+from app.purity_diagnostics import InvalidScore, PurityCooldown, failure_detail
 from app.purity_history import apply_history, filter_by_purity
-from app.names import CC_TO_CN
+from app.names import country_allowed, country_from_name, resolved_country, valid_country_code
+from app.score_cache import ScoreCache, normalized_ip
 
 import httpx
 import yaml
 
 from app.merge import dedup_key, expected_ip
 from app.processes import start_process, stop_process, STOPPING
+from app.progress import CheckTimings
 
 log = logging.getLogger(__name__)
 
@@ -51,9 +57,7 @@ def diversify_fronts(candidates, results):
     selected, regions, endpoints = [], set(), set()
     for p in candidates:
         rec = results.get(dedup_key(p), {})
-        flag = re.search(r"[\U0001f1e6-\U0001f1ff]{2}", p["name"])
-        region = rec.get("country") or next((cc for cc, cn in CC_TO_CN.items() if cn in p["name"]), None)
-        region = region or (flag.group() if flag else str(p.get("server")))
+        region = resolved_country(p["name"], rec) or str(p.get("server"))
         endpoint = (p.get("server"), p.get("type"))
         if region in regions or endpoint in endpoints:
             continue
@@ -142,16 +146,15 @@ def build_mihomo_config(proxies: list[dict], front_name: str | None,
     cfg_proxies = []
     for p in proxies:
         node = copy_for_check(p)
-        # Never inherit a dialer-proxy from the source: by default
-        # every node (backend included) is checked direct.
         node.pop("dialer-proxy", None)
-        # Only with an explicitly enabled check front do backend TCP
-        # nodes ride it; UDP nodes cannot carry dialer-proxy.
-        if front_name and "静态" in str(node.get("name", "")):
-            if not is_udp(node):
-                node["dialer-proxy"] = front_name
+        if is_backend(node) and not is_udp(node):
+            if not front_name:
+                raise ValueError("后置 TCP 节点必须通过前置检测")
+            node["dialer-proxy"] = front_name
         cfg_proxies.append(node)
     for p in (extra_proxies or []):
+        if is_http(p):
+            raise ValueError("HTTP 节点不能作为检测前置")
         cfg_proxies.append(copy_for_check(p))
     # NOTE: the rule MUST send traffic through the selector group.
     # An earlier version used ["MATCH,DIRECT"] here, which silently
@@ -194,9 +197,28 @@ def _log_mode(path: Path) -> str:
         return "a"
 
 
+class BatchStats:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.count = 0
+        self.largest = 0
+        self.errors = 0
+
+    def record(self, size):
+        with self.lock:
+            self.count += 1
+            self.largest = max(self.largest, size)
+
+    def failed(self):
+        with self.lock:
+            self.errors += 1
+
+
 class MihomoChecker:
     def __init__(self, config, worker_id: int = 0):
         self.cfg = config
+        self.exit_history = None
+        self.included_countries = frozenset(config.data.get("included_countries", []))
         self.worker_id = worker_id
         self.proc: subprocess.Popen | None = None
         base_workdir = Path(config.data.get("mihomo_workdir",
@@ -206,23 +228,35 @@ class MihomoChecker:
         # mihomo instances never collide.
         self.mixed_port = int(config.data.get("mihomo_mixed_port", 7890)) + worker_id
         self.controller_port = int(config.data.get("mihomo_controller_port", 9090)) + worker_id
-        self.info_url = config.data.get("purity_info_url",
-                                        "https://my.123169.xyz/v1/info")
+        self.info_url = config.data.get("purity_info_url", DEFAULTS["purity_info_url"])
         self.controller_secret = secrets.token_urlsafe(24)
         self.front_internal_name = "__merge_front_" + secrets.token_hex(8)
-        self.score_failures = 0
-        self.cf_failures = 0
+        self.purity_cooldown = PurityCooldown()
+        self.cf_cooldown = PurityCooldown()
         self.cf_client = None
-        self.ig_failures = 0
         self.ig_client = IGRiskClient()
+        self.score_cache: ScoreCache | None = None
         self.summary = {}
         self.connection_samples = {}
+        self.batch_stats = BatchStats()
+        self.timings = CheckTimings()
+        self.batch_prefix = "MERGE-BATCH-" + secrets.token_hex(6)
+        self.batch_members = {}
         self.progress = lambda **values: None
+        self.finish_requested = threading.Event()
         # Assigned by the backend stage; the entire chain must pass before use.
         self.check_front: dict | None = None
 
     def _controller(self, path: str) -> str:
         return f"http://127.0.0.1:{self.controller_port}{path}"
+
+    def _batches(self, proxies, start=0):
+        size = self.cfg.connectivity_batch_size
+        for offset in range(0, len(proxies), size):
+            yield f"{self.batch_prefix}-{start + offset}", proxies[offset:offset + size]
+
+    def _tested(self, proxies, front):
+        return [proxy for proxy in proxies if front is not None or not self.cfg.skips_connectivity(proxy)]
 
     def start(self, proxies: list[dict]) -> bool:
         binary = shutil.which(str(self.cfg.data.get("mihomo_bin", "mihomo")))
@@ -257,6 +291,13 @@ class MihomoChecker:
             extra = []
         cfg = build_mihomo_config(proxies, front_name, self.mixed_port,
                                   self.controller_port, extra_proxies=extra)
+        self.batch_members = {}
+        if self.cfg.data.get("purity_delay_screen", True):
+            tested = self._tested(proxies, self.check_front)
+            for group, batch in self._batches(tested):
+                members = [proxy["name"] for proxy in batch]
+                self.batch_members[group] = members
+                cfg["proxy-groups"].append({"name": group, "type": "select", "proxies": members})
         cfg["secret"] = self.controller_secret
         self.workdir.mkdir(parents=True, exist_ok=True)
         cfg_path = self.workdir / "config.yaml"
@@ -300,21 +341,77 @@ class MihomoChecker:
                       json={"name": name}, timeout=10, trust_env=False)
         r.raise_for_status()
 
-    def _info_once(self, timeout: float = INFO_TIMEOUT) -> dict:
-        proxy = f"http://127.0.0.1:{self.mixed_port}"
-        with httpx.Client(proxy=proxy, timeout=timeout,
-                          trust_env=False) as client:
-            r = client.get(self.info_url,
-                           headers={"User-Agent": "Mozilla/5.0"})
-            r.raise_for_status()
-            return r.json()
+    def _score_session(self, timeout, headers, ipv4):
+        scheme = "socks5" if ipv4 else "http"
+        return curl_requests.Session(proxy=f"{scheme}://127.0.0.1:{self.mixed_port}",
+                                     curl_options={CurlOpt.IPRESOLVE: 1} if ipv4 else {},
+                                     timeout=timeout, trust_env=False, allow_redirects=False,
+                                     default_headers=False, headers=headers)
 
+    def _info_once(self, timeout: float = INFO_TIMEOUT, *, ipv4=False):
+        official = self.info_url == DEFAULTS["purity_info_url"]
+        with self._score_session(timeout, INFO_HEADERS if official else CHROME_HEADERS,
+                                 official and ipv4) as client:
+            response = client.get(self.info_url)
+            for _ in range(3):
+                if not official or not response.is_redirect:
+                    break
+                target = urljoin(response.url, response.headers["location"])
+                parsed = urlsplit(target)
+                if parsed.scheme != "https" or parsed.netloc != urlsplit(self.info_url).netloc:
+                    break
+                response = client.get(target)
+            return response
+
+    def _query_exit(self, provider, ipv4):
+        primary = provider == "trace"
+        url = "https://www.cloudflare.com/cdn-cgi/trace" if primary else "https://api.ip.sb/geoip"
+        try:
+            with self._score_session(5, CHROME_HEADERS, ipv4) as client:
+                response = client.get(url)
+                if response.status_code != 200:
+                    return None, None, f"HTTP {response.status_code}"
+                data = (dict(line.split("=", 1) for line in response.text.splitlines() if "=" in line)
+                        if primary else response.json())
+                if not isinstance(data, dict):
+                    return None, None, "响应格式无效"
+                address = normalized_ip(data.get("ip"))
+                country = valid_country_code(data.get("loc" if primary else "country_code"))
+                if not address:
+                    return None, None, "缺少有效 IP"
+                return address, country, None if country else "缺少有效地区"
+        except (httpx.HTTPError, curl_requests.exceptions.RequestException, OSError) as exc:
+            return None, None, type(exc).__name__
+        except ValueError:
+            return None, None, "响应格式无效"
+
+    def _exit_trace(self, proxy, record=None):
+        if record is None:
+            record = {}
+        record["exit_lookup"] = "failed"
+        try:
+            self._select(str(proxy["name"]))
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            record["exit_error"] = f"切换节点失败 ({type(exc).__name__})"
+            return None, None
+        ipv4 = self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]
+        address, country, error = self._query_exit("trace", ipv4)
+        if country:
+            record["exit_lookup"] = "trace"
+            return address, country
+        backup, country, backup_error = self._query_exit("ipsb", ipv4)
+        if country:
+            record["exit_lookup"] = "ipsb"
+            return backup, country
+        record["exit_error"] = f"Trace {error} / ip.sb {backup_error}"
+        record["exit_ip_only"] = bool(address or backup)
+        return address or backup, None
 
     def _probe_once(self, proxy):
         """One sample only; retries must never turn one sample into multiple votes."""
         url = str(self.cfg.data.get("connectivity_url") or DELAY_URL)
         timeout = int(self.cfg.data.get("connectivity_timeout_ms", 10000))
-        if not STOPPING.is_set():
+        if not STOPPING.is_set() and not self.finish_requested.is_set():
             try:
                 r = httpx.get(self._controller("/proxies/" + quote(str(proxy["name"]), safe="") + "/delay"),
                               headers={"Authorization": f"Bearer {self.controller_secret}"},
@@ -341,15 +438,29 @@ class MihomoChecker:
         return {name for name in names
                 if proxies.get(name, {}).get("extra", {}).get(url, {}).get("alive") is True}
 
-    def connection_batch(self, proxies, individual=False):
+    def connection_batch(self, proxies, individual=False, *, start=0):
+        self.connection_samples = {}
+        if individual or not self.cfg.data.get("purity_delay_screen", True):
+            return self._sample(proxies, None)
+        passed = {}
+        for group, batch in self._batches(proxies, start):
+            if STOPPING.is_set() or self.finish_requested.is_set():
+                break
+            if self.batch_members and self.batch_members.get(group) != [proxy["name"] for proxy in batch]:
+                raise RuntimeError("连通性检测分组与待测节点不一致，已停止本轮检测")
+            self.batch_stats.record(len(batch))
+            passed.update(self._sample(batch, group))
+        return passed
+
+    def _sample(self, proxies, group):
         url = str(self.cfg.data.get("connectivity_url") or DELAY_URL)
         timeout = int(self.cfg.data.get("connectivity_timeout_ms", 10000))
         rounds = int(self.cfg.data.get("connectivity_rounds", 3))
         required = rounds // 2 + 1
         samples = {p["name"]: [] for p in proxies}
-        individual = individual or not self.cfg.data.get("purity_delay_screen", True)
+        individual = group is None
         for index in range(rounds):
-            if STOPPING.is_set():
+            if STOPPING.is_set() or self.finish_requested.is_set():
                 break
             if index and STOPPING.wait(0.5):
                 break
@@ -360,25 +471,28 @@ class MihomoChecker:
                         delays = list(pool.map(self._probe_once, proxies))
                     passed = {p["name"]: d for p, d in zip(proxies, delays) if d is not None}
                 else:
-                    passed = self._batch_once(proxies, url, timeout)
+                    passed = self._batch_once(proxies, url, timeout, group)
             except (httpx.HTTPError, ValueError, TypeError):
+                if not individual:
+                    self.batch_stats.failed()
                 # This sample failed. Switch subsequent samples to individual
                 # requests without giving the failed sample extra chances.
                 individual = True
             for p in proxies:
                 samples[p["name"]].append(passed.get(p["name"]))
-            self.progress(units=len(proxies), phase="连通性采样")
-        self.connection_samples = {
+            self.progress(units=len(proxies), samples=len(proxies),
+                          phase="后置链路采样" if self.check_front else "连通性采样")
+        self.connection_samples.update({
             name: {"connectivity_attempts": len(values),
                    "connectivity_successes": sum(v is not None for v in values),
                    "connectivity_required": required, "connectivity_samples_ms": values}
-            for name, values in samples.items()}
+            for name, values in samples.items()})
         return {name: round(statistics.median([v for v in values if v is not None]))
                 for name, values in samples.items()
                 if len(values) == rounds and sum(v is not None for v in values) >= required}
 
-    def _batch_once(self, proxies, url, timeout):
-        r = httpx.get(self._controller(f"/group/{SELECTOR_GROUP}/delay"),
+    def _batch_once(self, proxies, url, timeout, group):
+        r = httpx.get(self._controller(f"/group/{group}/delay"),
                       headers={"Authorization": f"Bearer {self.controller_secret}"},
                       params={"url": url, "timeout": timeout, "expected": "200-299"}, timeout=timeout / 1000 + 20, trust_env=False)
         if r.status_code == 504:
@@ -389,38 +503,74 @@ class MihomoChecker:
         return {p["name"]: data[p["name"]] for p in proxies
                 if p["name"] in http_ok and type(data.get(p["name"])) is int and data[p["name"]] > 0}
 
-    def check_one(self, proxy, attempts=2, timeout=10, count_failure=True):
-        """Only the score lookup. A failure here never changes connected=True.
-
-        ``count_failure=False`` for nodes that skipped connectivity: their
-        failure may just mean the node is down, not that scoring is broken,
-        so it must not pause scoring for the rest of the shard."""
+    def check_one(self, proxy, attempts=2, timeout=10, exit_ip=None):
+        """Read exit location and score independently. Neither changes connectivity."""
         empty = {"measured": False, "score": None, "attempts": 0}
         if not self.cfg.data.get("purity_enabled", True):
             return {**empty, "score_error": "纯净度检测已关闭"}
-        if self.score_failures >= 3:
-            return {**empty, "score_error": "该检测链路连续三次评分失败，本分片暂停评分"}
-        last = ""
-        for attempt in range(attempts):
+        failures = []
+        address = exit_ip
+        prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"]
+        for attempt in range(1, attempts + 1):
             if STOPPING.is_set():
                 break
+            cooldown = self.purity_cooldown.remaining(address)
+            if cooldown:
+                empty["score_cooldown"] = cooldown
+                break
+            stage = "切换节点"
+            response = None
+            challenge = False
+            empty["attempts"] = attempt
             try:
-                self._select(str(proxy["name"]))
-                data = self._info_once(timeout)
+                with self.timings.measure("purity"):
+                    self._select(str(proxy["name"]))
+                    stage = "请求评分"
+                    response = self._info_once(timeout, ipv4=prefer_ipv4)
+                    challenge = (response.headers.get("cf-mitigated", "").lower() == "challenge"
+                                 or (response.status_code == 403 and
+                                     "<title>just a moment..." in response.text.lower()))
+                    if challenge:
+                        raise ValueError("Cloudflare 验证页")
+                    response.raise_for_status()
+                    if response.status_code >= 300:
+                        raise ValueError("纯净度接口重定向超限或目标不受支持")
+                    stage = "解析评分响应"
+                    data = response.json()
+                if not isinstance(data, dict):
+                    raise InvalidScore("评分响应不是 JSON 对象")
+                country = valid_country_code(data.get("countryCode"))
+                observed = normalized_ip(data.get("ip"))
+                address = observed or exit_ip
+                if not country and observed and observed == empty.get("exit_ip"):
+                    country = empty.get("country")
                 score = data.get("fraudScore")
                 if type(score) not in (int, float) or not 0 <= score <= 100:
-                    raise ValueError("评分接口没有返回有效分数")
-                self.score_failures = 0
+                    if country or observed:
+                        empty.update(country=country, exit_ip=observed)
+                    raise InvalidScore("评分接口没有返回有效分数")
+                self.purity_cooldown.success()
                 expected = expected_ip(proxy)
-                return {"measured": True, "score": int(score), "exit_ip": data.get("ip"),
-                        "country": data.get("countryCode", ""), "expected_ip": expected,
-                        "match": data.get("ip") == expected if expected else None,
-                        "ippure_url": ippure_url(data.get("ip")), "attempts": attempt + 1}
+                return {"measured": True, "score": int(score), "exit_ip": observed,
+                        "country": country, "expected_ip": expected,
+                        "match": observed == expected if expected else None,
+                        "ippure_url": ippure_url(observed), "attempts": attempt,
+                        "score_failures": failures}
             except Exception as exc:
-                last = type(exc).__name__
-        if count_failure:
-            self.score_failures += 1
-        return {**empty, "attempts": attempts, "score_error": last}
+                failure = failure_detail(stage, exc, response, attempt, address)
+                if challenge:
+                    failure["reason"] = f"评分接口 · HTTP {response.status_code} Cloudflare 验证页"
+                failures.append(failure)
+                self.purity_cooldown.failed(address, failure)
+                if challenge:
+                    break
+                if response is None and stage == "请求评分":
+                    prefer_ipv4 = False
+                elif isinstance(exc, InvalidScore) and address and ":" in address:
+                    prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"]
+        return {**empty, "score_failures": failures,
+                "score_error": failures[-1]["reason"] if failures else
+                empty.get("score_cooldown", {}).get("reason", "评分中止")}
 
     @property
     def ig_enabled(self):
@@ -428,80 +578,156 @@ class MihomoChecker:
                     and self.cfg.data.get("cloudflare_ig_enabled", True))
 
     def check_cloudflare(self, proxy, exit_ip=None):
-        """Select once and keep both risk lookups independent of connectivity."""
+        """Refresh missing risk scores separately, using only the verified exit."""
         empty = {"cf_measured": False, "cf_score": None}
-        if not self.cfg.data.get("cloudflare_enabled", True):
+        enabled = self.cfg.data.get("cloudflare_enabled", True)
+        if not enabled and not self.score_cache:
             return {**empty, "cf_error": "Cloudflare 检测已关闭"}
-        check_ig = self.ig_enabled and self.ig_failures < 3 and not self.ig_client.paused
-        if self.cf_failures >= 3 and not check_ig:
-            return {**empty, "cf_error": "该检测链路连续三次 CF 检测失败，本分片暂停检测"}
-        try:
-            self._select(str(proxy["name"]))
-        except Exception as exc:
-            return {**empty, "cf_error": type(exc).__name__}
         proxy_url = f"http://127.0.0.1:{self.mixed_port}"
-        result = self._check_ippure(proxy_url, exit_ip)
-        if check_ig and not STOPPING.is_set():
+        selected = False
+
+        def select():
+            nonlocal selected
+            if not selected:
+                self._select(str(proxy["name"]))
+                selected = True
+
+        def probe(metric, address, cooldown, check):
+            if STOPPING.is_set():
+                return {}
+            remaining = cooldown.remaining(address)
+            if remaining:
+                return {metric + "_score_cooldown": remaining}
+            stage = "切换节点"
             try:
-                result.update(self.ig_client.check(proxy_url, exit_ip or result.get("cf_exit_ip")))
-                self.ig_failures = 0
-            except CloudflareIPMismatch:
-                result["ig_ip_mismatch"] = True
+                with self.timings.measure(metric):
+                    select()
+                    stage = "请求评分"
+                    measured = check(proxy_url, address)
+                if measured.get(metric + "_measured"):
+                    cooldown.success()
+                return measured
             except Exception as exc:
-                self.ig_failures += 1
-                log.warning("worker %d: IG risk check failed: %s",
-                            self.worker_id, type(exc).__name__)
+                failure = failure_detail(stage, exc, None, 1, address)
+                failure["exit_ip"] = failure["exit_ip"] or address
+                cooldown.failed(failure["exit_ip"], failure, shared_limit=failure.get("gateway", False))
+                failed = {metric + "_error": failure["reason"],
+                          metric + "_attempts": 1, metric + "_score_failures": [failure]}
+                if isinstance(exc, CloudflareIPMismatch) or isinstance(exc.__cause__, CloudflareIPMismatch):
+                    failed[metric + "_ip_mismatch"] = True
+                if metric == "ig" and failure["exit_ip"] and not address:
+                    failed["ig_exit_ip"] = failure["exit_ip"]
+                return failed
+
+        def check_cf():
+            return probe("cf", exit_ip, self.cf_cooldown, self._check_ippure)
+
+        result = dict(empty)
+        if self.score_cache:
+            result.update(self.score_cache.check(exit_ip, "cf_score", check_cf, enabled=enabled))
+        else:
+            result.update(check_cf())
+        if not self.ig_enabled:
+            return result
+        address = exit_ip or result.get("cf_exit_ip")
+
+        def check_ig():
+            return probe("ig", address, self.ig_client.cooldown, self.ig_client.check)
+
+        result.update(self.score_cache.check(address, "ig_score", check_ig) if self.score_cache else check_ig())
         return result
 
     def _check_ippure(self, proxy_url, exit_ip):
-        empty = {"cf_measured": False, "cf_score": None}
-        if self.cf_failures >= 3:
-            return {**empty, "cf_error": "该检测链路连续三次 CF 检测失败，本分片暂停检测"}
-        try:
-            if self.cf_client is None:
-                self.cf_client = CloudflareRiskClient()
-            result = self.cf_client.check(proxy_url, expected_ip=exit_ip)
-            self.cf_failures = 0
-            return result
-        except CloudflareIPMismatch:
-            self.cf_failures += 1
-            return {**empty, "cf_error": "Cloudflare 检测出口 IP 不匹配",
-                    "cf_ip_mismatch": True}
-        except Exception as exc:
-            self.cf_failures += 1
-            log.warning("worker %d: IPPure risk check failed: %s",
-                        self.worker_id, type(exc).__name__)
-            return {**empty, "cf_error": type(exc).__name__}
+        if self.cf_client is None:
+            self.cf_client = CloudflareRiskClient()
+        return self.cf_client.check(proxy_url, expected_ip=exit_ip)
 
     def _score_units(self):
         return (int(bool(self.cfg.data.get("purity_enabled", True)))
                 + int(bool(self.cfg.data.get("cloudflare_enabled", True)))
                 + int(self.ig_enabled))
 
+    def _score_connected(self, checker, proxy, record):
+        enabled = self.cfg.data.get("purity_enabled", True)
+        needs_location = not country_from_name(proxy["name"])
+        if needs_location and not self._score_units():
+            self.progress(add_total=1, phase="查询出口地区")
+            with self.timings.measure("exit"):
+                address, location = checker._exit_trace(proxy, record)
+            if address:
+                record.update(exit_ip=address, country=location)
+            self.progress(units=1)
+        elif self.score_cache and self._score_units():
+            with self.timings.measure("exit"):
+                address, location = checker._exit_trace(proxy, record)
+            record['trace_ip'] = address
+            record.update(self.score_cache.check(address, "score",
+                          lambda: checker.check_one(proxy, exit_ip=address), enabled=enabled))
+            if address and not record.get("exit_ip"):
+                record["exit_ip"] = address
+            if (enabled or needs_location) and address and address == record.get("exit_ip") and not record.get("country"):
+                record["country"] = location
+        else:
+            record.update(checker.check_one(proxy))
+        if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
+            record["country_rejected"] = True
+            return
+        check_cf = getattr(type(checker), "check_cloudflare", None)
+        if check_cf:
+            record.update(check_cf(checker, proxy, record.get("exit_ip")))
+        if self.score_cache and not record.get("exit_ip"):
+            address = normalized_ip(record.get("cf_exit_ip") or record.get("ig_exit_ip"))
+            if address:
+                record["exit_ip"] = address
+                if record.get("score") is None:
+                    record.update(self.score_cache.check(address, "score", enabled=enabled))
+                if record.get("cf_score") is None:
+                    record.update(self.score_cache.check(address, "cf_score"))
+
     def _check_shard(self, shard, worker_id, front=None):
         checker = MihomoChecker(self.cfg, worker_id=worker_id)
+        checker.purity_cooldown = self.purity_cooldown
+        checker.cf_cooldown = self.cf_cooldown
         checker.ig_client = self.ig_client
+        checker.score_cache = self.score_cache
+        checker.batch_stats = self.batch_stats
+        checker.timings = self.timings
         checker.check_front = front
         checker.progress = self.progress
+        checker.finish_requested = self.finish_requested
         if not checker.start(shard):
             raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
         results = {}
         try:
             # The keyword exemption applies only to independent node checks.
             # A backend must verify the whole chain, even if its name matches.
-            skipped = {p["name"] for p in shard
-                       if front is None and self.cfg.skips_connectivity(p)}
-            tested = [p for p in shard if p["name"] not in skipped]
-            passed = checker.connection_batch(tested) if tested else {}
-            log.info("worker %d: connectivity passed %d/%d, skipped %d; front=%s", worker_id,
-                     len(passed), len(tested), len(skipped),
-                     front.get("name") if front else "direct")
+            tested = self._tested(shard, front)
+            skipped = {proxy["name"] for proxy in shard} - {proxy["name"] for proxy in tested}
+            passed = {}
+            sampled = 0
+            processed = 0
+            batch_size = self.cfg.connectivity_batch_size
+            score_units = self._score_units()
             for p in shard:
                 if STOPPING.is_set():
                     raise RuntimeError("application is shutting down")
+                if self.finish_requested.is_set():
+                    break
                 if checker.proc.poll() is not None:
                     raise RuntimeError("检测内核在本轮中途退出")
                 skip = p["name"] in skipped
+                if not skip:
+                    if processed == sampled:
+                        batch = tested[sampled:sampled + batch_size]
+                        with self.timings.measure("connectivity"):
+                            passed.update(checker.connection_batch(batch, start=sampled) if sampled
+                                          else checker.connection_batch(batch))
+                        sampled += len(batch)
+                        if self.finish_requested.is_set():
+                            break
+                        if STOPPING.is_set():
+                            raise RuntimeError("application is shutting down")
+                    processed += 1
                 connected = skip or p["name"] in passed
                 rec = {"connected": connected, "delay_ms": passed.get(p["name"]),
                        "measured": False, "score": None, "attempts": 0}
@@ -512,14 +738,18 @@ class MihomoChecker:
                 if front is not None:
                     rec["front_key"] = dedup_key(front)
                 if connected:
-                    rec.update(checker.check_one(p, count_failure=not skip))
-                    check_cf = getattr(type(checker), "check_cloudflare", None)
-                    if check_cf:
-                        rec.update(check_cf(checker, p, rec.get("exit_ip")))
+                    self._score_connected(checker, p, rec)
+                    if self.exit_history is not None:
+                        self.progress(phase="跨站复核出口 IPv4")
+                        with self.timings.measure("exit"):
+                            rec["exit_samples"] = sample_exit(checker, p)
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
-                self.progress(units=self._score_units(), phase="纯净度与 Cloudflare 检测")
+                self.progress(units=score_units, nodes=int(front is None or connected),
+                              phase="节点评分" if score_units and connected else None)
+            log.info("worker %d: connectivity passed %d/%d, skipped %d; front=%s", worker_id,
+                     len(passed), sampled, len(skipped), front.get("name") if front else "direct")
             log.info("worker %d: scoring complete, measured %d/%d", worker_id,
                      sum(bool(rec.get("measured")) for rec in results.values()), len(passed))
             return results
@@ -545,22 +775,61 @@ class MihomoChecker:
         return results
 
     def check_all(self, proxies):
-        self.ig_client = IGRiskClient()
+        self.summary = {}
+        self.timings = CheckTimings()
+        self.batch_stats = BatchStats()
+        batch_size = self.cfg.connectivity_batch_size
+        self.score_cache = ScoreCache(self.cfg.path.parent)
+        try:
+            return self._check_all(proxies)
+        finally:
+            self.summary["check_timings"] = self.timings.snapshot()
+            self.summary.update({"purity_delay_screen": self.cfg.data.get("purity_delay_screen", True),
+                                 "connectivity_batch_size": batch_size,
+                                 "connectivity_batches": self.batch_stats.count,
+                                 "connectivity_batch_max": self.batch_stats.largest,
+                                 "connectivity_batch_errors": self.batch_stats.errors})
+            self.summary["score_cache_failed"] = self.score_cache.failed
+            self.score_cache.close()
+            self.score_cache = None
+
+    def _check_all(self, proxies):
+        self.ig_client = IGRiskClient(self.ig_client.cooldown)
         score_units = self._score_units()
         units = int(self.cfg.data.get("connectivity_rounds", 3)) + score_units
         direct = [p for p in proxies if not is_backend(p) or is_udp(p)]
         backends = [p for p in proxies if is_backend(p) and not is_udp(p)]
         self.progress(total=sum(score_units if self.cfg.skips_connectivity(p) else units for p in direct)
-                      + len(backends) * units, phase="检测普通节点")
-        results = self._run_stage(direct)
+                      + len(backends) * units, total_nodes=len(proxies), phase="检测普通节点")
+        results = {}
+        if direct:
+            with self.timings.measure("direct"):
+                results = self._run_stage(direct)
+            if self.exit_history is not None:
+                self.exit_history.verify(direct, results)
+        direct_samples = [record["connectivity_samples_ms"] for record in results.values()
+                          if record.get("connectivity_samples_ms")]
         # RackNerd is preferred even when exempt from independent sampling:
         # its availability as a front is established by the full backend chain.
         # Other fallback fronts must have actually passed this round's probes.
-        candidates = [p for p in direct if not is_backend(p) and results[dedup_key(p)].get("connected")
-                      and (is_racknerd(p) or not results[dedup_key(p)].get("connectivity_skipped"))]
-        scored = apply_history(self.cfg, direct, results)
-        eligible, _ = filter_by_purity(self.cfg, candidates, scored)
+        candidates = []
+        for proxy in direct:
+            record = results.get(dedup_key(proxy), {})
+            if is_backend(proxy) or not record.get("connected"):
+                continue
+            if self.exit_history is not None and not record.get('fixed_exit'):
+                continue
+            if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
+                continue
+            if is_racknerd(proxy) or not record.get("connectivity_skipped"):
+                candidates.append(proxy)
+        eligible = candidates
+        if backends and candidates and self.cfg.data.get("purity_filter_enabled", False):
+            scored = apply_history(self.cfg, candidates, results)
+            eligible, _ = filter_by_purity(self.cfg, candidates, scored)
         eligible_keys = {dedup_key(p) for p in eligible}
+        if self.exit_history is not None:
+            candidates = best_per_exit(eligible, results, [])
 
         def quality(p):
             return (dedup_key(p) not in eligible_keys,
@@ -578,35 +847,73 @@ class MihomoChecker:
         # test the remaining ones if those chains all fail (or none qualify).
         candidates.sort(key=lambda p: dedup_key(p) not in eligible_keys)
         self.summary = {"front_candidates": [p["name"] for p in candidates],
+                        "connectivity_direct_sampled": len(direct_samples),
+                        "connectivity_direct_successes": [sum(value is not None for value in values)
+                                                         for values in zip(*direct_samples)],
                         "connectivity_rounds": self.cfg.data.get("connectivity_rounds", 3),
                         "connectivity_url": self.cfg.data.get("connectivity_url") or DELAY_URL,
                         "connectivity_timeout_ms": self.cfg.data.get("connectivity_timeout_ms", 10000)}
         pending = backends
         for index, front in enumerate(candidates):
-            if not pending:
+            if not pending or self.finish_requested.is_set():
                 break
             self.progress(add_total=len(pending) * units if index else 0,
-                          phase="检测静态节点链路")
-            checked = self._run_stage(pending, front)
+                          phase="检测后置节点链路")
+            with self.timings.measure("chain"):
+                checked = self._run_stage(pending, front)
             results.update(checked)
-            pending = [p for p in pending if not checked[dedup_key(p)].get("connected")]
+            pending = [p for p in pending if not checked.get(dedup_key(p), {}).get("connected")]
+        if self.exit_history is not None:
+            self.exit_history.verify(backends, results)
+        if self.finish_requested.is_set():
+            for proxy in pending:
+                results.pop(dedup_key(proxy), None)
+            backends = []
+        else:
+            self.progress(nodes=len(pending))
         for p in backends:
             results.setdefault(dedup_key(p), {"connected": False, "connectivity_attempts": 0,
                                "connectivity_error": "本轮没有测通的前置节点，无法验证后置链路",
                                "measured": False, "score": None, "attempts": 0})
+        self.summary["purity_backfilled"] = self._backfill_purity(results)
+        lookups = Counter(rec["exit_lookup"] for rec in results.values() if "exit_lookup" in rec)
+        errors = [{"name": proxy["name"], "reason": rec["exit_error"], "ip_only": bool(rec.get("exit_ip_only"))}
+                  for proxy in proxies if (rec := results.get(dedup_key(proxy), {})).get("exit_error")]
+        ip_only = sum(item["ip_only"] for item in errors)
         self.summary.update({
+            "exit_lookup_total": sum(lookups.values()),
+            "exit_trace_success": lookups["trace"],
+            "exit_ipsb_success": lookups["ipsb"],
+            "exit_lookup_failed": lookups["failed"],
+            "exit_missing_ip": lookups["failed"] - ip_only,
+            "exit_missing_country": ip_only,
+            "exit_errors": errors,
             "cloudflare_enabled": bool(self.cfg.data.get("cloudflare_enabled", True)),
             "cloudflare_measured": sum(bool(r.get("cf_measured")) for r in results.values()),
             "cloudflare_unmeasured": sum(
-                bool(r.get("connected")) and not r.get("cf_measured")
+                bool(r.get("connected")) and not r.get("country_rejected") and r.get("cf_score") is None
                 for r in results.values()),
             "cloudflare_ip_mismatched": sum(bool(r.get("cf_ip_mismatch"))
                                              for r in results.values()),
             "cloudflare_ig_enabled": self.ig_enabled,
             "ig_measured": sum(bool(r.get("ig_measured")) for r in results.values()),
-            "ig_unmeasured": sum(bool(r.get("connected")) and not r.get("ig_measured")
-                                 for r in results.values()),
+            "ig_unmeasured": sum(bool(r.get("connected")) and not r.get("country_rejected")
+                                 and r.get("ig_score") is None for r in results.values()),
             "ig_ip_mismatched": sum(bool(r.get("ig_ip_mismatch")) for r in results.values()),
-            "ig_paused": self.ig_client.paused,
         })
         return results
+
+    def _backfill_purity(self, results):
+        if not self.score_cache or not self.cfg.data.get("purity_enabled", True):
+            return 0
+        count = 0
+        for record in results.values():
+            if not record.get("connected") or not record.get("exit_ip") or record.get("country_rejected"):
+                continue
+            if record.get("score") is not None and record.get("score_source") != "history":
+                continue
+            cached = self.score_cache.check(record["exit_ip"], "score")
+            if cached.get("score_source") == "daily":
+                record.update(score=cached["score"], score_source="daily", measured=False)
+                count += 1
+        return count

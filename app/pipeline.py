@@ -6,20 +6,19 @@ Pipeline order (hard requirement):
    ``sources_failed`` with its URL + reason) and the run continues
    with the rest; the run fails only if ALL sources fail. The ini
    fetch below is still fail-fast — the run cannot convert without it.
-2. merge + dedup
-3. pre-filter by the ini's exclude_remarks (nodes the converter
-   would drop anyway are never tested)
-4. mandatory per-node connectivity, then optional purity (history on score failure);
+2. reject known country mismatches and internal servers, merge + dedup
+3. pre-filter by the ini's exclude_remarks and excluded protocols
+4. mandatory per-node connectivity, then optional purity and Cloudflare checks;
    ordinary nodes matching ``connectivity_skip_keywords`` skip independent connectivity
    and are only scored; backend chains always require a current-round pass
-5. omit every node without a current-round connectivity pass
+5. require connectivity and a permitted country, preferring the current exit
 6. optional filter: current or last successful scores <= configured threshold;
    normalize display names (flag + Chinese country name; static
    nodes rebuilt as "🇺🇸 美国 静态31 1.2.3.4"), then sort by purity
    (measured asc, unmeasured last in original order) and prefix
    names with the measured score ("5% ...")
 7. apply the ini locally using only verified nodes
-8. pin each backend to the exact verified front AFTER conversion, fill groups
+8. record verified chains and bind TCP backends to the selectable front group
 9. add the low-purity group (measured score <= 15, http excluded)
    to 手动选择 and 国外AI
 10. guard: refuse unexpected empty/collapsed output, accounting for
@@ -63,23 +62,26 @@ from app.connectivity import (ensure_ipv6_entries, filter_connected,
                               retain_chain_dependencies, pin_tested_chains)
 from app.config import Config
 from app.converter import apply_exclude, parse_ini
-from app.dialer import (fill_backend_groups, front_group_from_ini,
-                        inject_dialer)
+from app.dialer import (CURRENT_FRONT_KEYWORD, fill_backend_groups, front_group_from_ini,
+                        inject_dialer, is_backend, is_http, is_static, is_udp)
 from app.fetcher import FetchError, fetch_subscription, fetch_text, make_client
 from app.groups import (add_low_purity_group, fill_current_front_groups,
-                        fill_linuxdo_group, scores_from_names)
-from app.merge import (dedup_key, merge_proxies, prefix_purity_names,
-                       sort_by_purity)
-from app.names import normalize_name
+                        fill_linuxdo_group, tested_fronts)
+from app.merge import (dedup_key, filter_by_country, merge_proxies, prefix_purity_names,
+                       sort_by_purity, unique_name)
+from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc,
+                       has_country_flag, normalize_name, strip_score_prefix)
 from app.notify import failure_text, send_wechat, success_text
 from app.purity import MihomoChecker
-from app.purity_history import apply_history, filter_by_purity
+from app.fixed_exit import CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, removed
+from app.purity_diagnostics import PurityCooldown, score_issues
+from app.purity_history import apply_history, filter_by_purity, published_scores
 from app.schedule import in_execution_window, next_execution, normalize_next_run
+from app.score_cache import cache_counts
 from app.processes import run_process, STOPPING
 from app.runtime import subscription_url
 from app.progress import RunProgress
 from app.output_names import append_ipv4_names
-from app.dialer import is_backend
 
 log = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
@@ -109,6 +111,29 @@ def _now_cst() -> str:
     return datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
 
 
+class StepTimer:
+    def __init__(self):
+        self.current: str | None = None
+        self.started: float | None = None
+        self.values: dict[str, float] = {}
+
+    def start(self, name: str) -> None:
+        self.finish()
+        self.current = name
+        self.started = time.monotonic()
+
+    def finish(self) -> None:
+        if self.current is None or self.started is None:
+            return
+        self.values[self.current] = self.values.get(self.current, 0.0) + (
+            time.monotonic() - self.started)
+        self.current = None
+        self.started = None
+
+    def snapshot(self) -> dict[str, float]:
+        return {name: round(seconds, 3) for name, seconds in self.values.items()}
+
+
 @dataclass
 class ServiceState:
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -119,6 +144,9 @@ class ServiceState:
     runs_started: int = 0
     runs_skipped_overlap: int = 0
     progress: RunProgress | None = None
+    purity_cooldown: PurityCooldown = field(default_factory=PurityCooldown)
+    cf_cooldown: PurityCooldown = field(default_factory=PurityCooldown)
+    ig_cooldown: PurityCooldown = field(default_factory=PurityCooldown)
 
     def status(self) -> dict:
         return {
@@ -175,13 +203,20 @@ def _published_proxy_count(out_path: Path) -> int | None:
 
 
 def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
-    """Refuse unexpected empty/collapsed output, allowing purity exclusions. Raises
+    """Refuse unexpected empty/collapsed output, allowing deliberate exclusions. Raises
     FetchError("guard", ...); the last good file stays in place."""
     new = len(doc.get("proxies") or [])
     prev = _published_proxy_count(Path(cfg.output_path))
     report["guard_previous_proxies"] = prev
-    intentional = (report.get("connectivity_excluded", 0) + report.get("chain_dependency_excluded", 0)
-                   + report.get("purity_filter_excluded", 0) + report.get("protocol_excluded", 0))
+    intentional = sum(report.get(key, 0) for key in (
+        "country_excluded", "protocol_excluded", "connectivity_excluded", "country_review_excluded",
+        "purity_filter_excluded", "renamed_keyword_excluded", "chain_dependency_excluded",
+        "fixed_exit_excluded", "exit_dedup_removed"))
+    if not new and report.get('fixed_exit_excluded'):
+        raise FetchError('guard', '固定出口筛选后无可发布节点，已保留原订阅')
+    if report.get("early_finish") and not new:
+        raise FetchError("guard", "提前结束后没有可发布的节点，已保留原订阅")
+    intentional += report.get("skipped_nodes", 0)
     empty_by_filter = intentional > 0 and new == 0
     if new == 0 and not empty_by_filter:
         raise FetchError("guard", "new output has 0 proxies, not publishing")
@@ -191,6 +226,46 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
             "guard", f"new output has {new} proxies vs {prev} published "
             f"(< {int(GUARD_MIN_RATIO * 100)}%), not publishing — "
             "keep the last good file; check the sources")
+
+
+def published_fronts(doc):
+    proxies = doc["proxies"]
+    groups = {group["name"]: group for group in doc.get("proxy-groups", [])}
+    fronts = tested_fronts(proxies)
+    targets = {p.get("dialer-proxy") for p in proxies if is_backend(p) and not is_udp(p)}
+    if targets - set(fronts) - groups.keys():
+        raise FetchError("chain", "现有后置节点缺少有效前置，请先完成一轮检测")
+    if targets & groups.keys():
+        marked = [p["name"] for p in proxies if not is_backend(p) and FRONT_MARKER_RX.search(p["name"])]
+        for name, group in groups.items():
+            if CURRENT_FRONT_KEYWORD in name:
+                fronts.extend(member for member in group.get("proxies", []) if member in marked)
+        fronts.extend(marked)
+    return list(dict.fromkeys(fronts))
+
+
+def bind_front_group(doc, front_group, fronts):
+    stats = inject_dialer(doc["proxies"], front_group)
+    if not stats["backend_tcp_injected"]:
+        return stats
+    groups = {group["name"]: group for group in doc["proxy-groups"]}
+    if front_group not in groups:
+        if not fronts:
+            raise FetchError("chain", "缺少可用前置，无法生成前置分组")
+        doc["proxy-groups"].append({"name": front_group, "type": "select", "proxies": fronts})
+        return stats
+    backends = {p["name"] for p in doc["proxies"] if p.get("dialer-proxy") == front_group}
+    pending, seen = [front_group], set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        members = groups[name].get("proxies", [])
+        if backends.intersection(members):
+            raise FetchError("chain", f"前置分组引用后置节点形成循环：{name}")
+        pending.extend(member for member in members if member in groups)
+    return stats
 
 
 async def _write_output(cfg: Config, doc: dict) -> None:
@@ -204,6 +279,8 @@ async def _write_output(cfg: Config, doc: dict) -> None:
     OpenResty serves the output directory statically, and a
     half-written or rejected candidate must never be downloadable.
     It is always removed on failure."""
+    if any(not has_country_flag(str(proxy.get("name", ""))) for proxy in doc.get("proxies", [])):
+        raise FetchError("validate", "存在缺少有效地区旗帜或含多个旗帜的节点，请先执行完整检测")
     errors = cfg.output_path_errors()
     if errors:
         raise FetchError("write", "; ".join(errors))
@@ -261,13 +338,8 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
     re-testing purity. For when the user edits the ini on gist and
     does not want to wait for the next hourly round.
 
-    Input is the published file itself, so this can only re-derive
-    groups/rules (and the low-purity group, from the scores embedded
-    in the names) for nodes that are already in the file. Nodes the
-    pre-filter or the availability rule removed are NOT restored by
-    a re-apply — only the next full round brings them back. Names
-    are left untouched (no re-normalization); the next full round
-    applies name changes.
+    Refresh score prefixes from local history for the published nodes.
+    Only a full round can restore nodes removed by earlier filters.
     No WeChat notification: this is a manual admin action and the
     result is shown on the admin page (last_run, kind="reapply").
     The hourly schedule (next_run) is untouched.
@@ -283,7 +355,9 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
                     "ok": False}
     state.progress = RunProgress()
     state.progress.update(phase="重新应用规则")
+    step_timer = StepTimer()
     step = "load"
+    step_timer.start(step)
     try:
         out_path = Path(cfg.output_path)
         if not out_path.exists():
@@ -291,47 +365,58 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
                              "run a full round first")
         doc = yaml.safe_load(out_path.read_text(encoding="utf-8")) or {}
         proxies = doc.get("proxies") or []
-        tested_chains = {dedup_key(p): p.get("dialer-proxy") for p in proxies}
         if not proxies:
             raise FetchError("load", "published file has no proxies")
+        fronts = published_fronts(doc)
         report["proxies_in"] = len(proxies)
 
         step = "fetch-ini"
+        step_timer.start(step)
         async with make_client(timeout=60, cfg=cfg) as client:
             ini_text = await fetch_text(cfg.ini_url, client)
+            ini = parse_ini(ini_text)
+            records = published_scores(cfg, proxies)
+            stripped = [dict(proxy, name=strip_score_prefix(proxy["name"])) for proxy in proxies]
+            renamed, stats = prefix_purity_names(stripped, records, settings=cfg.data,
+                                                  reserved={group.name for group in ini.groups})
+            report.update(stats)
+            mapping = {old["name"]: new["name"] for old, new in zip(proxies, renamed)}
+            pinned = {dedup_key(proxy): mapping[proxy['dialer-proxy']] for proxy in proxies
+                      if proxy.get('dialer-proxy') in mapping}
+            fronts = [mapping[name] for name in fronts]
             step = "convert"
-            doc, cstats = await converter_mod.convert(proxies, ini_text,
+            step_timer.start(step)
+            doc, cstats = await converter_mod.convert(renamed, ini_text,
                                                       client)
         report.update(cstats)
 
         step = "dialer-proxy"
-        ini = parse_ini(ini_text)
+        step_timer.start(step)
         front_group = front_group_from_ini(ini)
         report["dialer_front_group"] = front_group
-        report.update(inject_dialer(doc["proxies"], front_group))
-        published_names = {p["name"] for p in doc["proxies"]}
-        for p in doc["proxies"]:
-            if "静态" in p["name"] and p.get("dialer-proxy"):
-                front = tested_chains.get(dedup_key(p))
-                if front not in published_names:
-                    raise FetchError("chain", "现有后置节点缺少固定的已验证前置，请先完成一轮检测")
-                p["dialer-proxy"] = front
-        report["backend_groups_filled"] = fill_backend_groups(
-            doc, doc["proxies"])
+        published_names = {p["name"] for p in doc["proxies"] if not is_backend(p)}
+        fronts = [name for name in fronts if name in published_names]
 
         step = "low-purity-group"
-        scores = scores_from_names(doc["proxies"])
+        step_timer.start(step)
+        scores = {proxy["name"]: records[dedup_key(proxy)].get("score") for proxy in doc["proxies"]}
         report.update(add_low_purity_group(doc, doc["proxies"], scores))
         report.update(fill_linuxdo_group(doc, doc["proxies"], scores,
                                          cfg.linuxdo_purity_threshold))
-        report.update(fill_current_front_groups(doc, ini))
+        report.update(fill_current_front_groups(doc, ini, fronts))
+        report["backend_groups_filled"] = fill_backend_groups(doc, doc["proxies"])
+        report.update(bind_front_group(doc, front_group, fronts))
+        for proxy in doc['proxies']:
+            if dedup_key(proxy) in pinned:
+                proxy['dialer-proxy'] = pinned[dedup_key(proxy)]
         report.update(ensure_ipv6_entries(doc))
 
         step = "write"
+        step_timer.start(step)
         await _write_output(cfg, doc)
         report["output_path"] = str(out_path)
-        report["static_nodes_out"] = sum(is_backend(p) for p in doc["proxies"])
-        report["ordinary_nodes_out"] = len(doc["proxies"]) - report["static_nodes_out"]
+        report["static_nodes_out"] = sum(is_static(p) for p in doc["proxies"])
+        report["ordinary_nodes_out"] = report["front_or_ordinary"]
 
         report["ok"] = True
         report["duration_seconds"] = round(time.time() - started, 1)
@@ -347,6 +432,8 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
                        "duration_seconds": round(time.time() - started, 1)})
         log.exception("reapply failed at %s", step)
     finally:
+        step_timer.finish()
+        report["step_timings"] = step_timer.snapshot()
         state.running = False
         state.lock.release()
         state.last_run = report
@@ -356,10 +443,10 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
     return report
 
 
-async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
+async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False) -> dict:
     """Run one full round. Returns a report dict. Never raises for
     pipeline failures — they are recorded in the report and notified."""
-    if not in_execution_window(cfg):
+    if not manual and not in_execution_window(cfg):
         if not state.running:
             reschedule(state, cfg)
         return {"ok": False, "outside_execution_window": True,
@@ -377,10 +464,17 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
     started = time.time()
     state.progress = RunProgress(state.last_run, cfg.data.get("connectivity_rounds", 3), cfg.purity_workers)
     report: dict = {"started_at": _now_cst(), "ok": False,
+                    "purity_enabled": cfg.data.get("purity_enabled", True),
                     "purity_filter_enabled": cfg.data.get("purity_filter_enabled", False),
                     "purity_threshold": cfg.data.get("purity_threshold", 15)}
-    step = "fetch"
+    step_timer = StepTimer()
+    step = "country-filter"
+    step_timer.start(step)
     try:
+        report["included_countries"] = cfg.included_countries
+        included_countries = set(report["included_countries"])
+        step = "fetch"
+        step_timer.start(step)
         subs = cfg.enabled_subscriptions
         report["sources_total"] = len(subs)
         if not subs:
@@ -413,12 +507,14 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
             report["source_routes"] = [{"id": s.get("id"), "route": getattr(client, "merge_routes", {}).get(s["url"], "failed")}
                                        for s in subs]
             if not fetched:
+                report["total_in"] = 0
                 raise FetchError(
                     "fetch",
                     "all %d subscription sources failed: %s"
                     % (len(subs), "; ".join(f["error"] for f in failed)))
 
             step = "merge"
+            step_timer.start(step)
             # S6: nodes the admin entered directly, or fetched from a local
             # URL, may legitimately point at this box (e.g. a local proxy on
             # Windows); only remote providers' nodes are checked.
@@ -434,28 +530,25 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
                     local = False
                 if local:
                     trusted.add(s.get("id", "?"))
-            merged, mstats = merge_proxies(fetched, trusted=trusted)
+            source_ids = {}
+            merged, mstats = merge_proxies(fetched, trusted=trusted, included_countries=included_countries,
+                                          source_ids=source_ids)
             report.update(mstats)
-            report["protocols_seen"] = sorted({str(p.get("type", "")).lower() for p in merged})
+            rejected = report['rejections'] = report.pop('initial_rejections')
+            protocols_seen = {str(p.get("type", "")).lower() for p in merged}
+            report["protocols_seen"] = sorted(protocols_seen)
 
             step = "fetch-ini"
-            # Fetch the ini early: its exclude_remarks decides which
-            # nodes are worth testing at all. Same matching as the
-            # converter (apply_exclude, re.search on the name), so a
-            # node dropped here is one the converter would drop
-            # later anyway — with the current ini (no ^ anchors) the
-            # two agree exactly. The converter still runs its own
-            # apply_exclude as a safety net.
+            step_timer.start(step)
             ini_text = await fetch_text(cfg.ini_url, client)
             step = "prefilter"
+            step_timer.start(step)
             ini = parse_ini(ini_text)
-            # Match on the normalized name (what the converter and
-            # reapply see once the score prefix is stripped — see
-            # converter.exclude_match_name), not the raw airport name.
             to_test, pre_excluded = apply_exclude(
                 merged, ini,
                 name_of=lambda p: normalize_name(str(p.get("name", "")), None))
             report["prefilter_excluded"] = pre_excluded
+            report["prefilter_kept"] = len(to_test)
             kept_ids = {id(p) for p in to_test}
             report["prefilter_excluded_names"] = [
                 str(p.get("name", "")) for p in merged
@@ -465,37 +558,73 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
                      len(merged), pre_excluded, len(to_test))
 
             # Optional user front joins the same verification pool; it is never trusted unchecked.
+            custom_front_key = None
             if cfg.check_front_enabled and cfg.check_front:
                 front = copy.deepcopy(cfg.check_front)
                 if dedup_key(front) not in {dedup_key(p) for p in to_test}:
-                    front["name"] = "自定义检测前置"
+                    custom_front_key = dedup_key(front)
+                    country = country_from_name(str(front.get("name", "")))
+                    location = (CC_TO_CN.get(country) or flag_for_cc(country)) if country else ""
+                    label = (f"自定义 HTTP 后置 {location}" if is_http(front) else f"自定义检测前置 {location}").strip()
+                    front["name"] = unique_name(label, {p["name"] for p in to_test})
                     to_test.append(front)
+                    report["custom_front_added"] = 1
+                    protocols_seen.add(str(front.get("type", "")).lower())
+                    report["protocols_seen"] = sorted(protocols_seen)
+            step = "protocol-filter"
+            step_timer.start(step)
             excluded_protocols = set(cfg.data.get("excluded_protocols", []))
-            report["protocols_seen"] = sorted(set(report["protocols_seen"]) | {str(p.get("type", "")).lower() for p in to_test})
+            report["protocol_input"] = len(to_test)
+            rejected['关键词初筛'] = report['prefilter_excluded_names']
             eligible = [p for p in to_test if str(p.get("type", "")).lower() not in excluded_protocols]
+            rejected['协议过滤'] = removed(to_test, eligible)
             report["protocol_excluded"] = len(to_test) - len(eligible)
+            report["protocol_kept"] = len(eligible)
             report["excluded_protocols"] = sorted(excluded_protocols)
             to_test = eligible
             step = "connectivity"
+            step_timer.start(step)
             report["purity_workers"] = cfg.purity_workers
             checker = MihomoChecker(cfg)
+            checker.exit_history = ExitHistory(cfg)
+            checker.purity_cooldown = state.purity_cooldown
+            checker.cf_cooldown = state.cf_cooldown
+            checker.ig_client.cooldown = state.ig_cooldown
             checker.progress = state.progress.update
-            purity = await asyncio.to_thread(checker.check_all, to_test)
-            if isinstance(checker.summary, dict):
-                report.update(checker.summary)
-            purity = apply_history(cfg, to_test, purity)
+            checker.finish_requested = state.progress.finish_requested
+            try:
+                purity = await asyncio.to_thread(checker.check_all, to_test)
+            finally:
+                state.progress.end_checks()
+                if isinstance(checker.summary, dict):
+                    report.update(checker.summary)
+            if state.progress.finish_requested.is_set():
+                total_nodes = len(to_test)
+                rejected['提前结束未检测'] = [proxy['name'] for proxy in to_test if dedup_key(proxy) not in purity]
+                to_test = [proxy for proxy in to_test if dedup_key(proxy) in purity]
+                report.update(early_finish=True, total_nodes=total_nodes, completed_nodes=len(to_test),
+                              skipped_nodes=total_nodes - len(to_test))
+                state.progress.update(phase="正在筛选已检测节点")
+            step = "score-history"
+            step_timer.start(step)
+            purity = apply_history(cfg, to_test, purity, source_ids)
+            report.update(cache_counts(cfg, purity))
             measured = sum(1 for r in purity.values() if r.get("measured"))
             report["purity_measured"] = measured
             report["purity_unscored_connected"] = sum(1 for r in purity.values()
-                                                      if r.get("connected") and not r.get("measured"))
-            report["purity_errors"] = [{"name": p["name"], "reason": purity[dedup_key(p)].get("score_error", "未取得评分")}
-                                       for p in to_test if purity[dedup_key(p)].get("connected")
-                                       and not purity[dedup_key(p)].get("measured")]
-            report["purity_unmeasured"] = len(to_test) - measured
+                                                      if r.get("connected") and r.get("score") is None)
+            for metric in ("purity", "cf", "ig"):
+                report[metric + "_errors"] = score_issues(to_test, purity, metric)
+            report["purity_unmeasured"] = sum(record.get("score") is None for record in purity.values())
+            for metric, field in (("cloudflare", "cf_score"), ("ig", "ig_score")):
+                report[metric + "_unmeasured"] = sum(
+                    bool(record.get("connected")) and not record.get("country_rejected") and record.get(field) is None
+                    for record in purity.values())
             report["purity_mismatched_exit_ip"] = sum(
                 1 for r in purity.values()
                 if r.get("measured") and r.get("match") is False)
             step = "availability"
+            step_timer.start(step)
             # Current connectivity decides output; history is display-only.
             records = load_availability(cfg)
             kept, astats = update_availability(cfg, records, to_test, purity)
@@ -512,31 +641,65 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
                                               if purity[dedup_key(p)].get("connectivity_skipped")]
             report["connectivity_skipped_count"] = len(report["connectivity_skipped"])
 
+            rejected['连通性失败'] = removed(to_test, kept)
+            rejected.update({DYNAMIC: [], CHANGED: [], UNKNOWN: []})
+            verified = []
+            for proxy in kept:
+                record = purity[dedup_key(proxy)]
+                if record.get('fixed_exit'):
+                    verified.append(proxy)
+                else:
+                    observed = '、'.join(record.get('observed_ips', [])) or '未获取 IPv4'
+                    rejected[record.get('exit_rejection', UNKNOWN)].append(f"{proxy['name']} · {observed}")
+            report.update(fixed_exit_kept=len(verified), fixed_exit_excluded=len(kept) - len(verified))
+            step = "country-review"
+            step_timer.start(step)
+            kept, country_stats = filter_by_country(verified, purity, included_countries, custom_front_key)
+            rejected['地区复核'] = removed(verified, kept)
+            report.update(country_stats)
+
             step = "purity-filter"
+            step_timer.start(step)
+            before = kept
             kept, filter_stats = filter_by_purity(cfg, kept, purity)
+            rejected['纯净度过滤'] = removed(before, kept)
             report.update(filter_stats)
-            kept, report["chain_dependency_excluded"] = retain_chain_dependencies(kept, purity)
 
             step = "normalize-names"
-            # Uniform display names: flag + Chinese country name,
-            # static nodes rebuilt as "🇺🇸 美国 静态31 1.2.3.4".
-            # The purity record's exit country is only a fallback
-            # for names carrying no recognizable country. Runs on
-            # the merged dicts; dedup keys exclude names, so the
-            # purity lookup below still works.
-            for p in kept:
-                rec = purity.get(dedup_key(p))
-                country = (rec or {}).get("country") or None
-                p["name"] = normalize_name(str(p.get("name", "")), country)
+            step_timer.start(step)
+            for proxy in kept:
+                record = purity[dedup_key(proxy)]
+                proxy["name"] = normalize_name(proxy["name"], record.get("country"))
+            step = "renamed-filter"
+            step_timer.start(step)
+            before = kept
+            kept, report["renamed_keyword_excluded"] = apply_exclude(kept, ini)
+            rejected['改名后关键词'] = removed(before, kept)
+            report["renamed_keyword_kept"] = len(kept)
+            step = "chain-filter"
+            step_timer.start(step)
+            before = kept
+            kept, _ = retain_chain_dependencies(kept, purity)
+            rejected['前置失效'] = removed(before, kept)
+            rejected[DUPLICATE] = []
+            winners = best_per_exit(kept, purity, rejected[DUPLICATE])
+            report.update(exit_dedup_removed=len(rejected[DUPLICATE]), exit_dedup_kept=len(winners))
+            kept, _ = retain_chain_dependencies(winners, purity)
+            rejected['前置失效'].extend(removed(winners, kept))
+            report['chain_dependency_excluded'] = len(rejected['前置失效'])
+            report["chain_dependency_kept"] = len(kept)
 
+            step = "sort"
+            step_timer.start(step)
             ordered = sort_by_purity(kept, purity)
             # Display names carry the measured purity score, e.g.
             # "5% 🇹🇼 日本02 三网高速"; unmeasured nodes keep their
             # (normalized) name.
-            ordered, nstats = prefix_purity_names(ordered, purity)
+            ordered, nstats = prefix_purity_names(ordered, purity, settings=cfg.data)
             report.update(nstats)
 
             step = "convert"
+            step_timer.start(step)
             state.progress.update(phase="生成分组与规则")
             # Remote conversion fetches an external URL rather than ordered.
             # Filtering must consume this round's actual eligible nodes.
@@ -545,17 +708,16 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
             report.update(cstats)
 
             step = "dialer-proxy"
+            step_timer.start(step)
             # The front group name comes from the ini (see
             # front_group_from_ini) so renaming it on gist just works.
             front_group = front_group_from_ini(ini)
             report["dialer_front_group"] = front_group
-            dstats = inject_dialer(doc["proxies"], front_group)
-            report["tested_chains"] = pin_tested_chains(doc["proxies"], purity)
-            report.update(dstats)
-            filled = fill_backend_groups(doc, doc["proxies"])
-            report["backend_groups_filled"] = filled
+            inject_dialer(doc["proxies"], front_group)
+            pin_tested_chains(doc["proxies"], purity)
 
             step = "low-purity-group"
+            step_timer.start(step)
             # Nodes with a measured score <= 15 (http nodes excluded)
             # go into 🎯 纯净优选 (url-test), which is also added to
             # 🚀 手动选择 and 🤖 国外AI. Scores are looked up by final
@@ -573,18 +735,30 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
             report.update(fill_linuxdo_group(doc, doc["proxies"], scores_by_name,
                                              cfg.linuxdo_purity_threshold))
 
+            step = "output-names"
+            step_timer.start(step)
             state.progress.update(phase="补充 IPv4 与校验输出")
             report.update(await append_ipv4_names(doc, purity))
+            for proxy in doc['proxies']:
+                record = purity.get(dedup_key(proxy), {})
+                if not record.get('fixed_exit') or not proxy['name'].endswith(' ' + record['exit_ip']):
+                    raise FetchError('output-names', '节点名称缺少本轮验证的出口 IPv4，已保留原订阅')
             report["tested_chains"] = pin_tested_chains(doc["proxies"], purity)
-            report.update(fill_current_front_groups(doc, ini))
+            fronts = tested_fronts(doc["proxies"])
+            report.update(fill_current_front_groups(doc, ini, fronts))
+            report["backend_groups_filled"] = fill_backend_groups(doc, doc["proxies"])
+            report.update(bind_front_group(doc, front_group, fronts))
+            pin_tested_chains(doc['proxies'], purity)
             report.update(ensure_ipv6_entries(doc))
-            report["static_nodes_out"] = sum(is_backend(p) for p in doc["proxies"])
-            report["ordinary_nodes_out"] = len(doc["proxies"]) - report["static_nodes_out"]
+            report["static_nodes_out"] = sum(is_static(p) for p in doc["proxies"])
+            report["ordinary_nodes_out"] = report["front_or_ordinary"]
 
             step = "guard"
+            step_timer.start(step)
             _guard_output(cfg, doc, report)
 
             step = "write"
+            step_timer.start(step)
             await _write_output(cfg, doc)
             report["output_path"] = str(Path(cfg.output_path))
 
@@ -602,6 +776,8 @@ async def run_pipeline(cfg: Config, state: ServiceState) -> dict:
                        "duration_seconds": round(time.time() - started, 1)})
         log.exception("pipeline failed at %s", step)
     finally:
+        step_timer.finish()
+        report["step_timings"] = step_timer.snapshot()
         state.running = False
         state.lock.release()
         state.last_run = report

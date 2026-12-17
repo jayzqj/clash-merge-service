@@ -1,0 +1,209 @@
+"""Last successful scores per verified exit, with independent Beijing calendar days."""
+from __future__ import annotations
+
+import ipaddress
+import logging
+import sqlite3
+import threading
+from contextlib import closing, contextmanager, nullcontext
+from pathlib import Path
+
+from app.ippure import CF_SCORE_METHOD
+from app.names import valid_country_code
+from app.schedule import now_cst
+
+log = logging.getLogger(__name__)
+SCORE_DB = "ip_scores.sqlite3"
+IG_SCORE_METHOD = f"ig-bot-v1-{CF_SCORE_METHOD}"
+METRICS = {
+    "score": ("purity", "measured", "exit_ip", "fraud-v1"),
+    "cf_score": ("cf", "cf_measured", "cf_exit_ip", CF_SCORE_METHOD),
+    "ig_score": ("ig", "ig_measured", "ig_exit_ip", IG_SCORE_METHOD),
+}
+
+
+def normalized_ip(value: object) -> str | None:
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return str(address)
+
+
+def valid_score(field: str, value: object) -> bool:
+    return type(value) is int and (1 <= value <= 99 if field == "ig_score" else 0 <= value <= 100)
+
+
+class CacheConflict(Exception):
+    pass
+
+
+def list_ip_scores(directory: Path) -> list[dict]:
+    path = directory / SCORE_DB
+    if not path.exists():
+        return []
+    rows = {}
+    with closing(sqlite3.connect(path, timeout=2)) as database:
+        for ip, field, method, score, country, stamp in database.execute(
+                "SELECT ip, metric, method, score, country, checked_at FROM scores ORDER BY checked_at DESC, ip"):
+            row = rows.setdefault(ip, {"ip": ip, "updated": stamp, "names": []})
+            if field in METRICS and method == METRICS[field][3] and valid_score(field, score):
+                row[field] = score
+                if field == "score":
+                    row["country"] = valid_country_code(country)
+    return list(rows.values())
+
+
+@contextmanager
+def changing_ip_scores(directory: Path, ip: str | None, scores=None, create=False):
+    """Commit the deletion only after the node history has been updated."""
+    path = directory / SCORE_DB
+    if scores is not None and not path.exists():
+        with closing(ScoreCache(directory)) as cache:
+            if cache.failed:
+                raise sqlite3.DatabaseError()
+    if not path.exists():
+        yield 0
+        return
+    with closing(sqlite3.connect(path, timeout=2)) as database, database:
+        database.execute("BEGIN EXCLUSIVE")
+        if scores is not None:
+            previous = {field: (value, method) for field, value, method in database.execute(
+                "SELECT metric, score, method FROM scores WHERE ip=?", (ip,))}
+            if create and previous:
+                raise CacheConflict("该出口已有评分，请直接编辑")
+            if not create and not previous:
+                raise CacheConflict("该出口已删除，请刷新列表")
+            stamp = now_cst().isoformat()
+            for field, value in scores.items():
+                method = METRICS[field][3]
+                if previous.get(field) == (value, method):
+                    continue
+                if value is None:
+                    database.execute("DELETE FROM scores WHERE ip=? AND metric=?", (ip, field))
+                else:
+                    database.execute("""INSERT INTO scores (ip,metric,method,score,checked_at)
+                        VALUES (?,?,?,?,?) ON CONFLICT(ip,metric) DO UPDATE SET
+                        method=excluded.method, score=excluded.score, checked_at=excluded.checked_at""",
+                        (ip, field, method, value, stamp))
+            yield 0
+            return
+        if ip is None:
+            deleted = database.execute("DELETE FROM scores")
+        else:
+            deleted = database.execute("DELETE FROM scores WHERE ip=?", (ip,))
+        yield deleted.rowcount
+
+
+class ScoreCache:
+    def __init__(self, directory: Path):
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._db = None
+        self.failed = False
+        try:
+            self._db = sqlite3.connect(directory / SCORE_DB, timeout=2, check_same_thread=False)
+            self._db.execute("""CREATE TABLE IF NOT EXISTS scores (
+                ip TEXT NOT NULL, metric TEXT NOT NULL, method TEXT NOT NULL,
+                score INTEGER NOT NULL, country TEXT, checked_at TEXT NOT NULL,
+                PRIMARY KEY (ip, metric))""")
+        except sqlite3.Error as error:
+            self._disable(error)
+
+    def close(self):
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def _disable(self, error):
+        self.failed = True
+        self.close()
+        log.warning("IP score cache unavailable; continuing with live checks: %s", type(error).__name__)
+
+    def _read(self, ip, field):
+        if not ip:
+            return None
+        with self._lock:
+            if self._db is None:
+                return None
+            try:
+                row = self._db.execute(
+                    "SELECT score, country, checked_at FROM scores WHERE ip=? AND metric=? AND method=?",
+                    (ip, field, METRICS[field][3])).fetchone()
+                if row and valid_score(field, row[0]) and isinstance(row[2], str):
+                    return row
+            except sqlite3.Error as error:
+                self._disable(error)
+        return None
+
+    def _write(self, ip, field, record):
+        country = valid_country_code(record.get("country")) if field == "score" else None
+        with self._lock:
+            if self._db is None:
+                return
+            try:
+                with self._db:
+                    self._db.execute("""INSERT INTO scores (ip, metric, method, score, country, checked_at)
+                        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(ip, metric) DO UPDATE SET
+                        method=excluded.method, score=excluded.score, country=excluded.country,
+                        checked_at=excluded.checked_at""",
+                        (ip, field, METRICS[field][3], record[field], country, now_cst().isoformat()))
+            except sqlite3.Error as error:
+                self._disable(error)
+
+    def check(self, exit_ip, field, probe=None, enabled=True):
+        """Serialize only equal (exit, metric) probes, never network I/O under the DB lock."""
+        ip = normalized_ip(exit_ip)
+        with self._lock:
+            guard = self._pending.setdefault((ip, field), threading.Lock()) if ip else nullcontext()
+        with guard:
+            cached = self._read(ip, field)
+            today = now_cst().date().isoformat()
+            result = {}
+            _, measured, ip_field, method = METRICS[field]
+            if enabled and probe is not None and (not cached or cached[2][:10] != today):
+                result = probe()
+                observed = normalized_ip(result.get(ip_field))
+                if field != "score" and ip and observed and ip != observed:
+                    result = {METRICS[field][0] + "_ip_mismatch": True}
+                    observed = None
+                if observed and ip != observed:
+                    ip = observed
+                    cached = self._read(ip, field)
+                matching_method = field != "cf_score" or result.get("cf_method") == method
+                if result.get(measured) and matching_method and valid_score(field, result.get(field)):
+                    if observed:
+                        self._write(observed, field, result)
+                    result[field + "_source"] = "current"
+                    return result
+                result.update({measured: False, field: None})
+            if cached:
+                fresh = cached[2][:10] == today
+                result.update({field: cached[0], measured: False, ip_field: ip,
+                               field + "_source": "daily" if enabled and fresh else "history"})
+                if field == "score" and enabled and fresh and not result.get("country"):
+                    result["country"] = valid_country_code(cached[1])
+                if field == "cf_score":
+                    result["cf_method"] = method
+            return result
+
+
+def cache_counts(config, records: dict) -> dict:
+    enabled = {"purity": config.data.get("purity_enabled", True),
+               "cf": config.data.get("cloudflare_enabled", True)}
+    enabled["ig"] = enabled["cf"] and config.data.get("cloudflare_ig_enabled", True)
+    counts = {}
+    for source, label in (("daily", "hit"), ("history", "fallback")):
+        all_nodes = set()
+        for field, (metric, _, _, _) in METRICS.items():
+            nodes = {key for key, record in records.items()
+                     if enabled[metric] and record.get("connected") and record.get(field + "_source") == source
+                     and (field == "score" or not record.get("country_rejected"))}
+            counts[f"{metric}_cache_{label}"] = len(nodes)
+            all_nodes.update(nodes)
+        counts[f"cache_{label}_nodes"] = len(all_nodes)
+    return counts

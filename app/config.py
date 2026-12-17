@@ -20,6 +20,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from app.names import CC_TO_CN
 from app.runtime import (default_output_path, defaults_for_platform, desktop_mode,
                          desktop_data_dir, output_root)
 
@@ -27,6 +28,7 @@ from app.runtime import (default_output_path, defaults_for_platform, desktop_mod
 # saturate a 2 GB VPS under MemoryMax=512M; a day is the longest
 # sensible interval.
 MAX_PURITY_WORKERS = 8
+MAX_CONNECTIVITY_BATCH_SIZE = 500
 MAX_INTERVAL_SECONDS = 86400
 MAX_SKIP_KEYWORDS = 50
 MAX_SKIP_KEYWORD_LENGTH = 64
@@ -55,7 +57,7 @@ DEFAULTS: dict = {
     "cloudflare_ig_enabled": True,
     "purity_filter_enabled": False,
     "purity_threshold": 15,
-    "purity_info_url": "https://my.123169.xyz/v1/info",
+    "purity_info_url": "https://my.ippure.com/v1/info",
     "purity_workers": 1,
     # Batch vs sequential connectivity testing; both are mandatory.
     "purity_delay_screen": True,
@@ -75,6 +77,8 @@ DEFAULTS: dict = {
     "connectivity_url": "https://cp.cloudflare.com/generate_204",
     "connectivity_timeout_ms": 10000,
     "connectivity_rounds": 3,
+    "connectivity_batch_size": 50,
+    "included_countries": [],
     "excluded_protocols": [],
     # Nodes whose name contains one of these (case-insensitive) skip the
     # connectivity test and only get a purity score; they count as connected.
@@ -126,6 +130,8 @@ class Config:
     path: Path = field(default_factory=default_config_path)
 
     def __post_init__(self) -> None:
+        if self.data.get("purity_info_url") == "https://my.123169.xyz/v1/info":
+            self.data["purity_info_url"] = DEFAULTS["purity_info_url"]
         if not self.data.get("output_path"):
             self.data["output_path"] = str(default_output_path(self.path))
 
@@ -198,6 +204,21 @@ class Config:
                 or not math.isfinite(value)):
             return 15
         return value
+
+    @property
+    def connectivity_batch_size(self) -> int:
+        size = self.data.get("connectivity_batch_size", DEFAULTS["connectivity_batch_size"])
+        if type(size) is not int or not 1 <= size <= MAX_CONNECTIVITY_BATCH_SIZE:
+            raise ValueError(f"连通性每批节点数须为 1–{MAX_CONNECTIVITY_BATCH_SIZE} 之间的整数")
+        return size
+
+    @property
+    def included_countries(self) -> list[str]:
+        countries = self.data.get("included_countries", [])
+        if (not isinstance(countries, list) or len(countries) > len(CC_TO_CN)
+                or any(not isinstance(code, str) or code not in CC_TO_CN for code in countries)):
+            raise ValueError("保留国家或地区须为支持的两位大写代码列表")
+        return list(dict.fromkeys(countries))
 
     @property
     def connectivity_skip_keywords(self) -> list[str]:
@@ -332,6 +353,14 @@ class Config:
         rounds = self.data.get("connectivity_rounds", 3)
         if type(rounds) is not int or rounds not in (3, 5):
             errors.append("连通性检测次数须为 3 或 5")
+        try:
+            self.connectivity_batch_size
+        except ValueError as exc:
+            errors.append(str(exc))
+        try:
+            self.included_countries
+        except ValueError as exc:
+            errors.append(str(exc))
         protocols = self.data.get("excluded_protocols", [])
         if not isinstance(protocols, list) or any(not isinstance(p, str) or not re.fullmatch(r"[a-z0-9-]{1,32}", p) for p in protocols):
             errors.append("排除协议须为协议名称列表")

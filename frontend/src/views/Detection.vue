@@ -1,0 +1,149 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import type { Config } from '@/api'
+import { dirty, draft, tabs, type Tab } from '@/settings'
+import Icon from '@/components/icons/Icon.vue'
+import OptionRow from '@/components/OptionRow.vue'
+
+const props = defineProps<{ config: Config }>()
+const tab = defineModel<Tab>('tab', { required: true })
+const resources = computed(() => props.config.desktop.resources)
+const commonCountries = ['US', 'KR', 'JP', 'SG', 'HK', 'TW']
+const expanded = ref(false)
+const countries = computed(() => {
+  const codes = Object.keys(props.config.available_countries)
+  return [...commonCountries, ...codes.filter(code => !commonCountries.includes(code)
+    && (expanded.value || draft.included_countries.includes(code)))]
+})
+function selectCommon() {
+  draft.included_countries = [...new Set([...draft.included_countries, ...commonCountries])]
+}
+const protocols = computed(() => [...new Set([...(props.config.available_protocols ?? []), ...draft.excluded_protocols])])
+</script>
+<template>
+  <div class="tab-strip" role="group" aria-label="检测策略分组">
+    <button v-for="(title, key) in tabs" :key="key" :aria-pressed="tab === key" type="button" @click="tab = key">
+      {{ title }}<i v-if="dirty(key)" class="dirty-dot" aria-label="有未保存修改"></i>
+    </button>
+  </div>
+  <div v-show="tab === 'connectivity'" class="space-y-5">
+    <section class="panel block-panel">
+      <h2><Icon name="pulse" />连通性检测</h2>
+      <OptionRow v-model="draft.purity_delay_screen" name="purity_delay_screen" label="批量检测连通性">
+        开启后每个检测进程分批采样，关闭后逐个检测。两种方式都要求多数采样通过。
+      </OptionRow>
+      <div class="fields">
+        <label class="field wide">测试地址
+          <input v-model="draft.connectivity_url" name="connectivity_url" type="url" required pattern="https?://.+" maxlength="2048" spellcheck="false" />
+        </label>
+        <label class="field">单次超时（毫秒）
+          <input v-model="draft.connectivity_timeout_ms" name="connectivity_timeout_ms" type="number" min="1000" max="30000" required />
+        </label>
+        <label class="field">连续检测次数
+          <select v-model="draft.connectivity_rounds" name="connectivity_rounds">
+            <option :value="3">3 次，至少通过 2 次</option>
+            <option :value="5">5 次，至少通过 3 次</option>
+          </select>
+        </label>
+        <label v-if="draft.purity_delay_screen" class="field wide">每批节点数（每个检测进程）
+          <input v-model="draft.connectivity_batch_size" name="connectivity_batch_size" type="number" min="1" max="500" step="1" required />
+          <small>范围 1–500，建议从 50 开始。批量越大，越容易因资源竞争而超时。</small>
+          <small v-if="draft.purity_workers > 0 && draft.connectivity_batch_size > 0 && draft.connectivity_batch_size <= 500">
+            按「纯净度检测」中的 {{ draft.purity_workers }} 个并行进程计算，每次合计最多检测 {{ draft.purity_workers * draft.connectivity_batch_size }} 个节点。
+          </small>
+          <small v-if="draft.purity_workers * draft.connectivity_batch_size > 400" class="error-text">
+            同时检测超过 400 个节点，低配服务器可能出现整批超时。建议减小批量或并行数。
+          </small>
+        </label>
+      </div>
+    </section>
+    <section class="panel block-panel">
+      <h2><Icon name="sliders" />节点筛选与豁免</h2>
+      <div class="fields">
+        <fieldset class="field wide">
+          <legend>仅保留选定国家或地区</legend>
+          <p class="hint mt-1">不勾选时不限地区。先按名称排除明确不匹配的普通节点，名称未识别的节点和自定义前置留待复核。优先按本轮出口 IP 归属判断并更新旗帜，仍无法识别或不在所选地区的节点不发布。</p>
+          <p class="hint mt-1">名称无法识别地区时，即使关闭全部评分，也会通过节点查询出口 IP 和地区。连通性豁免节点也会查询，后置节点通过前置链路查询。</p>
+          <div class="flex flex-wrap gap-2 mt-3">
+            <label v-for="code in countries" :key="code" class="protocol">
+              <input v-model="draft.included_countries" type="checkbox" name="included_countries" :value="code" />
+              {{ config.available_countries[code] }} <span class="hint">{{ code }}</span>
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 mt-2">
+            <span class="hint">{{ draft.included_countries.length ? `已选 ${draft.included_countries.length} 项` : '不限国家或地区' }}</span>
+            <button type="button" class="text-link" :aria-expanded="expanded" @click="expanded = !expanded">{{ expanded ? '收起' : '更多国家或地区' }}</button>
+            <button type="button" class="text-link" @click="selectCommon">选中常用六项</button>
+            <button v-if="draft.included_countries.length" type="button" class="text-link" @click="draft.included_countries = []">清空选择</button>
+          </div>
+        </fieldset>
+        <fieldset class="field wide"><legend>排除协议</legend>
+          <p class="hint mt-1">选中的协议不会参与检测，也不会出现在合并订阅中。</p>
+          <div class="flex flex-wrap gap-2 mt-3">
+            <label v-for="protocol in protocols" :key="protocol" class="protocol">
+              <input v-model="draft.excluded_protocols" type="checkbox" name="excluded_protocols" :value="protocol" />{{ protocol }}
+            </label>
+          </div>
+        </fieldset>
+        <label class="field wide">跳过连通性测试的节点关键字
+          <input v-model="draft.connectivity_skip_keywords" name="connectivity_skip_keywords" placeholder="多个关键字用逗号分隔" />
+          <small>不区分大小写。匹配的普通节点仍测纯净度，免于连通性测试和纯净度过滤。HTTP 和静态 TCP 节点仍须验证完整链路。</small>
+        </label>
+      </div>
+    </section>
+  </div>
+  <section v-show="tab === 'purity'" class="panel block-panel">
+    <h2><Icon name="shield" />纯净度检测</h2>
+    <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="启用纯净度检测">
+      评分越低越纯净。同一出口 IP 当天复用评分，北京时间零点后重新检测。关闭后仍检测连通性，保留缓存并隐藏名称中的纯净度。保存后可重新应用规则更新名称。
+    </OptionRow>
+    <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="纯净度过滤">
+      对通过连通性检测的节点按本轮或历史评分筛选。无评分的节点会被排除，豁免节点除外。
+    </OptionRow>
+    <div class="fields">
+      <label v-if="draft.purity_filter_enabled" class="field">纯净度预留上限（%）
+        <input v-model="draft.purity_threshold" name="purity_threshold" type="number" min="0" max="100" step="any" required />
+        <small>保留评分小于或等于该值的节点。没有符合条件的节点时输出为空。</small>
+      </label>
+      <label class="field">检测并行数
+        <input v-model="draft.purity_workers" name="purity_workers" type="number" min="1" max="8" required />
+        <small>范围 1–8，每个并行任务使用一个独立内核。2 GB 服务器建议不超过 4。</small>
+      </label>
+    </div>
+    <div v-if="config.desktop.enabled" class="info mt-4">
+      <template v-if="resources?.available">
+        推荐并行数 {{ resources.recommended_workers }} · 可用内存 {{ resources.available_memory_gib }} / {{ resources.total_memory_gib }} GiB · CPU {{ resources.cpu_percent }}%（{{ resources.logical_cpus }} 核）
+        <p v-if="resources.memory_tight">当前内存紧张，建议关闭空闲程序后再检测。</p>
+        <button type="button" class="text-link" @click="draft.purity_workers = resources.recommended_workers">采用当前推荐值</button>
+      </template>
+      <template v-else>{{ resources?.reason || '暂时无法读取本机资源' }}</template>
+    </div>
+  </section>
+  <section v-show="tab === 'risk'" class="panel block-panel">
+    <h2><Icon name="shield" />Cloudflare 风险检测</h2>
+    <OptionRow v-model="draft.cloudflare_enabled" name="cloudflare_enabled" label="启用 IPPure 风险检测">
+      同一出口 IP 的 CF 和 IG 分开缓存，当天只测缺失项。关闭后暂停两项检测并隐藏名称中的 CF 和 IG 分数，保留缓存。
+    </OptionRow>
+    <OptionRow v-model="draft.cloudflare_ig_enabled" name="cloudflare_ig_enabled" :disabled="!draft.cloudflare_enabled" label="同时检测 IG Systems">
+      遇到站点限流会暂停本轮 IG 请求，已有缓存仍可使用。关闭时不显示 IG 分数。
+    </OptionRow>
+  </section>
+  <section v-show="tab === 'front'" class="panel block-panel">
+    <h2><Icon name="merge" />前置节点</h2>
+    <p class="hint mt-3">所有 HTTP 节点和静态 TCP 节点只通过前置检测。优先尝试名称含 RackNerd 的前置，按 TUIC、AnyTLS、Hysteria2、VLESS、其他协议的顺序验证。链路均失败时再尝试本轮已测通的普通节点。名称中的【本轮前置-300】表示本轮有 300 个已发布的后置节点通过该前置测通，使用时仍可切换前置。</p>
+    <div class="info mt-4">
+      <template v-if="config.check_front?.configured">已配置 {{ config.check_front.name }} · {{ config.check_front.type }} · {{ config.check_front.server }}:{{ config.check_front.port }}</template>
+      <template v-else>尚未配置自定义前置</template>
+    </div>
+    <OptionRow v-model="draft.check_front_enabled" :disabled="draft.clearFront" name="check_front_enabled" label="加入自定义前置候选">
+      名称未识别或地区不符时仍可参与检测。按本轮出口 IP 归属复核，未取得归属时按配置中的 name 判断。通过地区和协议筛选后才能作为前置验证后置链路。
+    </OptionRow>
+    <label class="field mt-5">前置节点 JSON
+      <textarea v-model="draft.frontJson" name="frontJson" :disabled="draft.clearFront" rows="5" maxlength="8192" spellcheck="false" placeholder="填写一个完整的 Clash 节点对象，留空保持不变"></textarea>
+      <small>HTTP 节点只能作为后置。已保存的密码不会回显。</small>
+    </label>
+    <label v-if="config.check_front?.configured" class="flex items-center gap-2 mt-4 error-text">
+      <input v-model="draft.clearFront" name="clearFront" type="checkbox" />保存时清除已配置的前置并关闭开关
+    </label>
+  </section>
+</template>
