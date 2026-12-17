@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
 from app.merge import dedup_key
 from app.notify import failure_text, send_wechat, success_text
+from app.config import Config, DEFAULTS
+from app.purity import MihomoChecker
 
 
 class FixedExitTests(unittest.IsolatedAsyncioTestCase):
@@ -44,6 +47,49 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
 
     def test_single_conflict_excludes(self):
         self.assertEqual(self.verify([['1.1.1.1'] * 3, ['1.1.1.1', '1.1.1.1', '8.8.8.8']])['exit_rejection'], DYNAMIC)
+
+    def test_first_round_conflict_never_retries(self):
+        checker = MagicMock()
+        response = checker._score_session.return_value.__enter__.return_value.get
+        response.side_effect = lambda url: SimpleNamespace(status_code=200, text='8.8.8.8' if 'amazonaws' in url else '1.1.1.1')
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_rejection'], DYNAMIC)
+        self.assertEqual(response.call_count, 3)
+        self.assertTrue(ExitHistory(self.cfg).known_dynamic(dict(self.node, name='renamed')))
+
+    def test_next_batch_overlaps_exit_and_keeps_samples_separate(self):
+        config = Config(data=dict(DEFAULTS, connectivity_batch_size=1), path=self.cfg.path)
+        checker = MihomoChecker(config)
+        checker.exit_history = ExitHistory(config)
+        first = dict(self.node, type='ss')
+        second = dict(first, name='second', port=444)
+        checker.exit_history.entries[ExitHistory.identity(second)] = 'changed'
+        worker = MagicMock()
+        worker.proc.poll.return_value = None
+        sampling = threading.Event()
+        ready = threading.Event()
+
+        def connect(batch, start=0):
+            if start:
+                self.assertTrue(sampling.wait(3))
+            name = batch[0]['name']
+            worker.connection_samples = {name: {'connectivity_successes': 3 - start}}
+            if start:
+                ready.set()
+            return {name: 10 + start}
+
+        def sample(worker, proxy):
+            sampling.set()
+            self.assertTrue(ready.wait(3))
+            return [['1.1.1.1'] * 3] * 2
+
+        worker.connection_batch.side_effect = connect
+        with patch('app.purity.MihomoChecker', return_value=worker), patch.object(checker, '_score_connected'), \
+                patch('app.purity.sample_exit', side_effect=sample) as probe:
+            results = checker._check_shard([first, second], 0)
+        probe.assert_called_once_with(worker, first)
+        self.assertEqual(results[dedup_key(first)]['connectivity_successes'], 3)
+        self.assertEqual(results[dedup_key(second)]['connectivity_successes'], 2)
+        self.assertTrue(results[dedup_key(second)]['exit_history_skipped'])
 
     def test_highest_success_then_lowest_delay_per_protocol(self):
         nodes = [dict(self.node, name=str(port), port=port) for port in range(1, 5)]

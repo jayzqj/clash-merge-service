@@ -41,7 +41,10 @@ def sample_exit(checker, proxy):
     except (httpx.HTTPError, OSError, ValueError):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
-        return [list(pool.map(query, SITES)) for attempt in range(2)]
+        first = list(pool.map(query, SITES))
+        if len(set(first) - {None}) > 1:
+            return [first]
+        return [first, list(pool.map(query, SITES))]
 
 
 class ExitHistory:
@@ -51,14 +54,21 @@ class ExitHistory:
         if not isinstance(self.entries, dict):
             raise ValueError('固定出口历史格式无效')
 
+    @staticmethod
+    def identity(proxy):
+        config = {field: value for field, value in proxy.items() if field not in ('sub_tag', 'x-toolall-mihomo')}
+        return hashlib.sha256(dedup_key(config).encode()).hexdigest()
+
+    def known_dynamic(self, proxy):
+        return self.entries.get(self.identity(proxy)) == 'changed'
+
     def verify(self, proxies, records):
         for proxy in proxies:
             key = dedup_key(proxy)
             record = records.get(key, {})
             if not record.get('connected'):
                 continue
-            config = {field: value for field, value in proxy.items() if field not in ('sub_tag', 'x-toolall-mihomo')}
-            identity = hashlib.sha256(dedup_key(config).encode()).hexdigest()
+            identity = self.identity(proxy)
             previous = self.entries.get(identity)
             samples = record.pop('exit_samples', [])
             addresses = {address for row in samples for address in row if address}

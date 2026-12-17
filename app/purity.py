@@ -698,6 +698,7 @@ class MihomoChecker:
         if not checker.start(shard):
             raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
         results = {}
+        prefetch = ThreadPoolExecutor(max_workers=1)
         try:
             # The keyword exemption applies only to independent node checks.
             # A backend must verify the whole chain, even if its name matches.
@@ -708,6 +709,16 @@ class MihomoChecker:
             processed = 0
             batch_size = self.cfg.connectivity_batch_size
             score_units = self._score_units()
+
+            def probe_batch(offset):
+                batch = tested[offset:offset + batch_size]
+                with self.timings.measure('connectivity'):
+                    delays = checker.connection_batch(batch, start=offset) if offset else checker.connection_batch(batch)
+                samples = checker.connection_samples
+                return delays, dict(samples) if isinstance(samples, dict) else {}, len(batch)
+
+            upcoming = prefetch.submit(probe_batch, 0) if tested else None
+            samples = {}
             for p in shard:
                 if STOPPING.is_set():
                     raise RuntimeError("application is shutting down")
@@ -718,31 +729,35 @@ class MihomoChecker:
                 skip = p["name"] in skipped
                 if not skip:
                     if processed == sampled:
-                        batch = tested[sampled:sampled + batch_size]
-                        with self.timings.measure("connectivity"):
-                            passed.update(checker.connection_batch(batch, start=sampled) if sampled
-                                          else checker.connection_batch(batch))
-                        sampled += len(batch)
+                        delays, samples, size = upcoming.result()
+                        passed.update(delays)
+                        sampled += size
                         if self.finish_requested.is_set():
                             break
                         if STOPPING.is_set():
                             raise RuntimeError("application is shutting down")
+                        if sampled < len(tested):
+                            upcoming = prefetch.submit(probe_batch, sampled)
                     processed += 1
                 connected = skip or p["name"] in passed
                 rec = {"connected": connected, "delay_ms": passed.get(p["name"]),
                        "measured": False, "score": None, "attempts": 0}
                 if skip:
                     rec["connectivity_skipped"] = True
-                elif isinstance(checker.connection_samples, dict):
-                    rec.update(checker.connection_samples.get(p["name"], {}))
+                else:
+                    rec.update(samples.get(p['name'], {}))
                 if front is not None:
                     rec["front_key"] = dedup_key(front)
-                if connected:
+                if connected and self.exit_history is not None and self.exit_history.known_dynamic(p):
+                    rec['exit_history_skipped'] = True
+                elif connected:
                     self._score_connected(checker, p, rec)
                     if self.exit_history is not None:
                         self.progress(phase="跨站复核出口 IPv4")
                         with self.timings.measure("exit"):
                             rec["exit_samples"] = sample_exit(checker, p)
+                            if len(rec['exit_samples']) == 1:
+                                rec['exit_early_conflict'] = True
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
@@ -754,6 +769,7 @@ class MihomoChecker:
                      sum(bool(rec.get("measured")) for rec in results.values()), len(passed))
             return results
         finally:
+            prefetch.shutdown(wait=True, cancel_futures=True)
             checker.stop()
             cf_client = getattr(checker, "cf_client", None)
             if cf_client is not None:
@@ -876,6 +892,8 @@ class MihomoChecker:
                                "connectivity_error": "本轮没有测通的前置节点，无法验证后置链路",
                                "measured": False, "score": None, "attempts": 0})
         self.summary["purity_backfilled"] = self._backfill_purity(results)
+        self.summary['exit_history_skipped'] = sum(bool(record.get('exit_history_skipped')) for record in results.values())
+        self.summary['exit_early_conflicts'] = sum(bool(record.get('exit_early_conflict')) for record in results.values())
         lookups = Counter(rec["exit_lookup"] for rec in results.values() if "exit_lookup" in rec)
         errors = [{"name": proxy["name"], "reason": rec["exit_error"], "ip_only": bool(rec.get("exit_ip_only"))}
                   for proxy in proxies if (rec := results.get(dedup_key(proxy), {})).get("exit_error")]
