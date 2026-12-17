@@ -114,7 +114,7 @@ describe('运行概览与报告', () => {
   })
 
   it('首页只显示摘要，遮蔽令牌且复制完整地址，未配置时禁用复制', async () => {
-    expect(wrapper.findAll('nav a')).toHaveLength(7)
+    expect(wrapper.findAll('nav a')).toHaveLength(8)
     expect(wrapper.findAll('.stat-card')).toHaveLength(4)
     expect(wrapper.find('table, form').exists()).toBe(false)
     expect(wrapper.text()).toContain('暂无执行记录')
@@ -179,6 +179,20 @@ describe('运行概览与报告', () => {
     submit.mockReturnValueOnce(json({ ok: false, error: 'a round is already running' }))
     await click('立即执行')
     expect(toasts.value[1]).toMatchObject({ type: 'error', message: '已有任务在执行' })
+  })
+
+  it('动态出口仅在确认后解除对应节点标记', async () => {
+    const id = 'a'.repeat(64)
+    const result = { page: 1, total: 1, items: [{ id, name: '动态节点甲', protocol: 'http', ips: ['1.1.1.1', '8.8.8.8'] }] }
+    request.mockImplementation((path: string, init: RequestInit) => init.method === 'GET'
+      ? json(result) : submit(path, init.method, JSON.parse(String(init.body))))
+    await visit('dynamic-exits')
+    expect(wrapper.text()).toContain('动态节点甲')
+    expect(wrapper.text()).toContain('8.8.8.8')
+    await click('解除标记')
+    expect(submit).not.toHaveBeenCalled()
+    await click('确认解除')
+    expect(submit).toHaveBeenCalledWith('/api/dynamic-exits/clear', 'POST', { scope: 'node', id })
   })
 
   it('分页查看评分，编辑零分、新增和删除指定出口', async () => {

@@ -7,6 +7,7 @@ export const links = [
   { id: 'sources', label: '订阅源', icon: 'link' },
   { id: 'detection', label: '检测策略', icon: 'pulse' },
   { id: 'score-cache', label: '评分缓存', icon: 'clock' },
+  { id: 'dynamic-exits', label: '动态出口', icon: 'pulse' },
   { id: 'rules', label: '规则与转换', icon: 'sliders' },
   { id: 'report', label: '执行报告', icon: 'report' },
   { id: 'system', label: '系统设置', icon: 'gear' }

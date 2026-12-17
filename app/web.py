@@ -39,6 +39,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
+from app.fixed_exit import ExitHistory
 from app.names import CC_TO_CN
 from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
 from app.purity_diagnostics import issue_reasons, issue_summary
@@ -870,6 +871,35 @@ class ScoreEntry(BaseModel):
     score: int | None = None
     cf_score: int | None = None
     ig_score: int | None = None
+
+
+class DynamicClear(BaseModel):
+    scope: Literal['node', 'all']
+    id: str | None = Field(None, pattern='^[a-f0-9]{64}$')
+
+
+@app.get('/api/dynamic-exits')
+def api_dynamic_exits(q: str = Query('', max_length=256), page: int = Query(1, ge=1),
+                      size: int = Query(20, ge=1, le=100), _user: str = Depends(_check_auth)):
+    try:
+        return ExitHistory(_cfg()).page(q, page, size)
+    except (OSError, ValueError):
+        raise HTTPException(503, '读取动态出口缓存失败') from None
+
+
+@app.post('/api/dynamic-exits/clear')
+def api_clear_dynamic(payload: DynamicClear, _user: str = Depends(_check_auth)):
+    if (payload.scope == 'node') != bool(payload.id):
+        raise HTTPException(400, '清理范围与节点标识不匹配')
+    state = _state()
+    if state.running or not state.lock.acquire(blocking=False):
+        raise HTTPException(409, '检测结束后才能解除动态标记')
+    try:
+        return {'ok': True, 'cleared': ExitHistory(_cfg()).clear_dynamic(payload.id)}
+    except (OSError, ValueError):
+        raise HTTPException(503, '解除动态标记失败') from None
+    finally:
+        state.lock.release()
 
 
 @app.get("/api/score-cache")

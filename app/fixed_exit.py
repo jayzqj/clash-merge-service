@@ -9,6 +9,7 @@ from curl_cffi import requests as curl_requests
 from app.ippure import CHROME_HEADERS
 from app.merge import dedup_key
 from app.purity_history import _replace_history
+from app.schedule import now_cst
 
 
 SITES = ('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipv4.icanhazip.com')
@@ -60,16 +61,52 @@ class ExitHistory:
         return hashlib.sha256(dedup_key(config).encode()).hexdigest()
 
     def known_dynamic(self, proxy):
-        return self.entries.get(self.identity(proxy)) == 'changed'
+        return self.dynamic(self.entries.get(self.identity(proxy)))
+
+    @staticmethod
+    def dynamic(entry):
+        return entry == 'changed' or isinstance(entry, dict) and entry.get('status') == 'changed'
+
+    def save(self):
+        _replace_history(self.path, json.dumps(self.entries, ensure_ascii=False).encode())
+
+    def page(self, query, page, size):
+        rows = []
+        query = query.strip().casefold()
+        for identity, entry in self.entries.items():
+            if not self.dynamic(entry):
+                continue
+            detail = entry if isinstance(entry, dict) else {}
+            row = {field: detail.get(field, '') for field in ('name', 'protocol', 'server', 'seen', 'marked')}
+            row.update(id=identity, ips=detail.get('ips', []))
+            if not query or query in ' '.join((row['name'], row['protocol'], row['server'], identity, *row['ips'])).casefold():
+                rows.append(row)
+        rows.sort(key=lambda row: (row['marked'], row['seen'], row['id']), reverse=True)
+        page = min(page, max(1, (len(rows) + size - 1) // size))
+        return {'items': rows[(page - 1) * size:page * size], 'total': len(rows), 'page': page}
+
+    def clear_dynamic(self, identity=None):
+        keys = [key for key, value in self.entries.items()
+                if (identity is None or key == identity) and self.dynamic(value)]
+        for key in keys:
+            del self.entries[key]
+        if keys:
+            self.save()
+        return len(keys)
 
     def verify(self, proxies, records):
+        stamp = now_cst().strftime('%Y-%m-%d %H:%M:%S')
         for proxy in proxies:
             key = dedup_key(proxy)
             record = records.get(key, {})
-            if not record.get('connected'):
-                continue
             identity = self.identity(proxy)
             previous = self.entries.get(identity)
+            if self.dynamic(previous):
+                previous = 'changed'
+            if previous == 'changed' and record:
+                self.remember(identity, proxy, [], stamp, legacy=True)
+            if not record.get('connected'):
+                continue
             samples = record.pop('exit_samples', [])
             addresses = {address for row in samples for address in row if address}
             for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip'):
@@ -79,10 +116,8 @@ class ExitHistory:
             if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
                     or record.get('purity_ip_mismatch')):
                 record['exit_rejection'] = DYNAMIC
-                self.entries[identity] = 'changed'
             elif previous and (previous == 'changed' or addresses - {previous}):
                 record['exit_rejection'] = CHANGED
-                self.entries[identity] = 'changed'
                 if previous != 'changed':
                     record['observed_ips'].insert(0, previous)
             elif len(samples) != 2 or sum(all(pair) for pair in zip(*samples)) < 2:
@@ -90,7 +125,19 @@ class ExitHistory:
             else:
                 record['exit_ip'] = self.entries[identity] = addresses.pop()
                 record['fixed_exit'] = True
-        _replace_history(self.path, json.dumps(self.entries).encode())
+            if record.get('exit_rejection') in (CHANGED, DYNAMIC):
+                self.remember(identity, proxy, record['observed_ips'], stamp, legacy=previous == 'changed')
+        self.save()
+
+    def remember(self, identity, proxy, addresses, stamp, legacy):
+        old = self.entries.get(identity)
+        detail = old if isinstance(old, dict) else {}
+        self.entries[identity] = {
+            'status': 'changed', 'name': str(proxy.get('name', ''))[:256],
+            'server': str(proxy.get('server', ''))[:256], 'protocol': str(proxy.get('type', '')),
+            'marked': detail.get('marked', '' if legacy else stamp), 'seen': stamp,
+            'ips': sorted(set(detail.get('ips', [])) | set(addresses)),
+        }
 
 
 def quality(record):

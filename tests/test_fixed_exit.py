@@ -48,6 +48,22 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
     def test_single_conflict_excludes(self):
         self.assertEqual(self.verify([['1.1.1.1'] * 3, ['1.1.1.1', '1.1.1.1', '8.8.8.8']])['exit_rejection'], DYNAMIC)
 
+    def test_dynamic_page_legacy_and_clear(self):
+        history = ExitHistory(self.cfg)
+        identity = history.identity(self.node)
+        history.entries = {identity: 'changed', 'fixed': '1.1.1.1'}
+        self.assertEqual(history.page('', 1, 20)['total'], 1)
+        history.verify([self.node], {dedup_key(self.node): {'connected': True}})
+        row, = ExitHistory(self.cfg).page('EXAMPLE', 1, 20)['items']
+        self.assertEqual((row['name'], row['marked'], row['ips']), ('first', '', []))
+        self.assertEqual(history.clear_dynamic('fixed'), 0)
+        self.assertEqual(history.clear_dynamic(identity), 1)
+        self.verify([['1.1.1.1', '8.8.8.8']])
+        history = ExitHistory(self.cfg)
+        self.assertEqual(history.page('8.8.8.8', 1, 20)['total'], 1)
+        self.assertEqual(history.clear_dynamic(), 1)
+        self.assertEqual(ExitHistory(self.cfg).entries, {'fixed': '1.1.1.1'})
+
     def test_first_round_conflict_never_retries(self):
         checker = MagicMock()
         response = checker._score_session.return_value.__enter__.return_value.get

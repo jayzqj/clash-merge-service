@@ -5,6 +5,7 @@ import Toast from './components/common/Toast.vue'
 import Overview from './views/Overview.vue'
 import Sources from './views/Sources.vue'
 import ScoreCache from './views/ScoreCache.vue'
+import DynamicExits from './views/DynamicExits.vue'
 import Report from './views/Report.vue'
 import Settings from './views/Settings.vue'
 import { config, status, changed, connectionError, current, links, mobileOpen, refresh, stopPolling } from './state'
@@ -45,6 +46,7 @@ onUnmounted(() => {
       <Overview v-if="current.id === 'overview'" :config="config" :status="status" />
       <Sources v-else-if="current.id === 'sources'" :config="config" />
       <ScoreCache v-else-if="current.id === 'score-cache'" :running="status.running" />
+      <DynamicExits v-else-if="current.id === 'dynamic-exits'" :running="status.running" />
       <Report v-else-if="current.id === 'report'" :status="status" :countries="config.available_countries" />
       <Settings v-else :key="current.id" :page="current.id" :config="config" />
     </template>
