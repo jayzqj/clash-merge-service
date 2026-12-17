@@ -340,6 +340,17 @@ describe('运行概览与报告', () => {
 describe('订阅源管理', () => {
   beforeEach(() => visit('sources'))
 
+  it('新增 MCII 订阅时按来源 ID 查重，可取消保存', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    await click('新增订阅')
+    input('.modal-body textarea', 'https://proxy.mcii.cc/sub/example?format=clash')
+    submit.mockReturnValueOnce(json({ items: [{ updated: 'today', missing: 0, follows: [{ name: '家宽', source_id: 7, owners: ['甲'] }] }] }))
+    await click('仅保存')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('【甲】已经包含了「家宽」订阅源（#7）'))
+    expect(submit).toHaveBeenCalledTimes(1)
+    confirm.mockRestore()
+  })
+
   it('新增并立即执行在时段外同时提示新增结果和自动时段', async () => {
     await click('新增订阅')
     input('.modal-body textarea', 'https://extra.example.org/sub')

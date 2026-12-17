@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { api, ApiError, resultText, type Config, type Source } from '@/api'
+import { api, ApiError, resultText, type Config, type Source, type MciiInfo } from '@/api'
 import { copyText, errorText, notify, refresh } from '@/state'
 import Icon from '@/components/icons/Icon.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -14,7 +14,7 @@ import SourceApi from './SourceApi.vue'
 const props = defineProps<{ config: Config }>()
 const columns = [
   { key: 'name', label: '订阅名称' }, { key: 'type', label: '来源类型' },
-  { key: 'preview', label: '来源摘要' }, { key: 'enabled', label: '启用状态' },
+  { key: 'preview', label: '来源摘要' }, { key: 'follow', label: '跟随来源' }, { key: 'enabled', label: '启用状态' },
   { key: 'actions', label: '操作' }
 ]
 const query = ref('')
@@ -36,7 +36,8 @@ const filtered = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   return sources.value.filter(source =>
     (filter.value === 'all' || source.enabled === (filter.value === 'enabled')) &&
-    [source.name || '未命名', source.id, summary(source)].some(value => value.toLowerCase().includes(keyword)))
+    [source.name || '未命名', source.id, summary(source), ...(source.mcii?.follows || []).map(item => `${item.name} #${item.source_id}`)]
+      .some(value => value.toLowerCase().includes(keyword)))
 })
 const rows = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 watch([query, filter], () => { page.value = 1 })
@@ -48,6 +49,30 @@ const mode = ref<Mode>()
 const target = ref<Source>()
 const name = ref('')
 const url = ref('')
+const setup = ref(false)
+const matches = ref<MciiInfo[]>([])
+const mciiUrls = computed(() => url.value.split(/[|\r\n]+/).map(value => value.trim()).filter(value => value.startsWith('https://proxy.mcii.cc/')))
+let lookupId = 0
+let timer: number
+async function checkSources() {
+  const id = ++lookupId
+  window.clearTimeout(timer)
+  if (!mciiUrls.value.length) return []
+  const result = await api<{ items: MciiInfo[] }>('mcii/preview', 'POST', { urls: mciiUrls.value, exclude: target.value?.id || '' })
+  if (id === lookupId) matches.value = result.items
+  return result.items
+}
+watch(url, () => {
+  lookupId++
+  matches.value = []
+  window.clearTimeout(timer)
+  if (mciiUrls.value.length && mode.value !== 'view') timer = window.setTimeout(() => checkSources().catch(() => { failure.value = '跟随来源查询失败，请重试。' }), 350)
+})
+async function copyKey() {
+  try { await copyText((await api<{ key: string }>('mcii/key')).key) }
+  catch (error) { notify(errorText(error), 'error') }
+}
+onUnmounted(() => window.clearTimeout(timer))
 const preview = computed(() => {
   if (!/^\s*[\[{]/.test(url.value)) return url.value
   try {
@@ -114,6 +139,13 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
   failure.value = ''
   try {
     let message: string
+    if ((action === 'add' || action === 'edit') && mciiUrls.value.length) {
+      const items = await checkSources()
+      const warnings = items.flatMap(item => item.follows.flatMap(follow => follow.owners.map(owner =>
+        `【${owner}】已经包含了「${follow.name}」订阅源（#${follow.source_id}）`)))
+      if (items.some(item => !item.updated || item.missing)) warnings.push('存在未同步的 MCII 订阅，查重结果不完整。')
+      if (warnings.length && !window.confirm(warnings.join('\n') + '\n\n仍要保存吗？')) return
+    }
     if (action === 'add') {
       const result = await api(path, 'POST', { name: name.value.trim(), url: content, run_now: runNow })
       message = resultText(result, result.imported_nodes == null ? `已新增 ${result.added_subscriptions ?? 1} 个订阅源`
@@ -151,13 +183,14 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
   <div class="page-title">
     <div class="flex items-center gap-3"><h1>订阅源</h1><span class="hint">{{ enabled }} / {{ sources.length }} 已启用</span></div>
     <div class="actions">
+      <button class="btn btn-secondary" @click="setup = true">MCII 同步</button>
       <button class="btn btn-secondary" :disabled="pending" @click="open('api')"><Icon name="book" size="sm" />API 文档</button>
       <button class="btn btn-primary" :disabled="pending" @click="open('add')"><Icon name="plus" size="sm" />新增订阅</button>
     </div>
   </div>
-  <section class="panel overflow-hidden">
+  <section class="panel overflow-hidden subscription-list">
     <div class="filter-bar">
-      <SearchInput v-model="query" placeholder="搜索名称、ID 或域名" />
+      <SearchInput v-model="query" placeholder="搜索名称、ID、域名或跟随来源" />
       <select v-model="filter" aria-label="启用状态筛选">
         <option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option>
       </select>
@@ -169,6 +202,18 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
         <span class="badge" :class="row.source_kind === 'nodes' ? 'violet' : 'blue'">{{ row.source_kind === 'nodes' ? '本地节点' : '远程订阅' }}</span>
       </template>
       <template #cell-preview="{ row }"><span class="hint">{{ summary(row) }}</span></template>
+      <template #cell-follow="{ row }">
+        <span v-if="!row.mcii" class="hint">—</span>
+        <button v-else-if="!row.mcii.updated" class="text-link" @click="setup = true">待同步</button>
+        <div v-else>
+          <div v-for="item in row.mcii.follows" :key="item.source_id">
+            {{ item.name }} <span class="hint">#{{ item.source_id }}</span>
+            <small v-if="item.owners.length" class="error-text">重复 · {{ item.owners.join('、') }}</small>
+          </div>
+          <span v-if="!row.mcii.follows.length">未跟随</span>
+          <small>{{ row.mcii.updated }} 同步</small>
+        </div>
+      </template>
       <template #cell-enabled="{ row }">
         <Toggle :model-value="row.enabled" :disabled="pending" :aria-label="`${row.enabled ? '停用' : '启用'} ${row.name || row.id}`"
           @update:model-value="mutate('toggle', row)" />
@@ -183,6 +228,15 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
     </DataTable>
     <div class="pager"><Pagination v-model:page="page" :total="filtered.length" :page-size="pageSize" /></div>
   </section>
+  <BaseDialog :show="setup" title="MCII 同步" @close="setup = false">
+    <div class="space-y-4">
+      <p>1. 在装有 Tampermonkey 的浏览器中，<a class="text-link" href="/api/mcii/follow.user.js" target="_blank" rel="noopener">安装跟随来源查重脚本</a>。</p>
+      <p>2. <button class="text-link" @click="copyKey">复制同步码</button>，在 MCII 网站打开油猴菜单，选择「配置同步码」并粘贴。同步码可写入跟随记录并查询订阅名称，请勿分享。</p>
+      <p>3. 每个账号登录后打开 MCII 页面，脚本会同步订阅地址指纹、来源名称和 ID。登录 Cookie 留在浏览器内。页面处于前台时每两分钟刷新一次，也可在菜单中立即同步。</p>
+      <a class="text-link" href="https://proxy.mcii.cc/subscriptions" target="_blank" rel="noreferrer">前往 MCII 订阅页</a>
+    </div>
+    <template #footer><button class="btn btn-primary" @click="setup = false; refresh()">刷新列表</button></template>
+  </BaseDialog>
   <BaseDialog :show="mode === 'view' || mode === 'edit' || mode === 'add'" :title="mode ? titles[mode] : ''"
     :show-close-button="!pending" @close="close">
     <div v-if="loading" role="status">正在读取来源…</div>
@@ -196,6 +250,17 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
         <textarea v-model="url" :disabled="pending" rows="7" maxlength="1048576" spellcheck="false" autocomplete="off"
           :placeholder="mode === 'edit' ? '填写单个来源的完整内容' : '粘贴订阅链接、节点分享链接、YAML、JSON 或 Base64'"></textarea>
       </label>
+      <div v-if="mciiUrls.length" class="space-y-2">
+        <strong>跟随来源</strong> · <a class="text-link" href="https://proxy.mcii.cc/subscriptions" target="_blank" rel="noreferrer">登录对应账号同步</a>
+        <button class="text-link ml-3" :disabled="pending" @click="checkSources().catch(() => failure = '查询失败')">重新查重</button>
+        <div v-for="(item, index) in matches" :key="index">
+          <small>MCII {{ index + 1 }} · {{ item.updated || '待同步，请在 MCII 页面运行油猴脚本' }}</small>
+          <div v-for="follow in item.follows" :key="follow.source_id">{{ follow.name }} #{{ follow.source_id }}
+            <span v-if="follow.owners.length" class="error-text">已包含在 {{ follow.owners.join('、') }}</span>
+          </div>
+          <span v-if="item.updated && !item.follows.length">未跟随</span>
+        </div>
+      </div>
       <p v-if="mode === 'add'" class="hint">多条订阅链接用换行或竖线分隔，共用同一名称。节点配置请单独提交，支持 Markdown 代码块。最多 200 个来源，每次可导入 5000 个节点。</p>
       <p v-else class="hint">仅改名不会启动检测。替换来源内容后会尝试执行完整检测。</p>
       <p v-if="failure" class="alert" role="alert">{{ failure }}</p>

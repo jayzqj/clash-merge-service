@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hmac
 import logging
 import os
 import re
@@ -46,7 +47,7 @@ from app.purity_diagnostics import issue_reasons, issue_summary
 from app.purity_history import change_score_cache, score_page
 from app.schedule import in_execution_window
 from app.score_cache import CacheConflict, METRICS, normalized_ip, valid_score
-from app import runtime
+from app import mcii, runtime
 from app.node_links import import_source, import_sources, is_node_source, normalize_links, source_identity, MAX_SOURCE_LENGTH, PROTOCOLS
 
 log = logging.getLogger(__name__)
@@ -417,6 +418,7 @@ async def api_purity_errors(started_at: str, reason: str, page: int = 1, metric:
 async def api_get_config(request: Request, summary: bool = False, _user: str = Depends(_check_auth)):
     view = _cfg().public_view()
     if summary:
+        mcii.describe(view.get('subscriptions', []), _cfg().subscriptions, mcii.read(_cfg()))
         for source in view.get('subscriptions', []):
             value = source.get('url', '')
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
@@ -698,6 +700,56 @@ async def api_put_config(body: SettingsIn, request: Request,
                 "next_run": _state().next_run,
                 "note": "已保存，下轮执行时使用新配置"}
     return _changed_response(manual="run_now" in body.model_fields_set)
+
+
+def _mcii_key():
+    return hmac.digest(_subscription_api_token().encode(), b'mcii-follow-sync-v1', 'sha256').hex()
+
+
+def _check_mcii(request: Request):
+    if not secrets.compare_digest(request.headers.get('authorization', '').encode(), ('Bearer ' + _mcii_key()).encode()):
+        raise HTTPException(401, '同步码无效')
+
+
+@app.get('/api/mcii/key')
+async def mcii_key(_user: str = Depends(_check_auth)):
+    return {'key': _mcii_key()}
+
+
+@app.get('/api/mcii/follow.user.js')
+async def mcii_script():
+    origin = runtime.public_base()
+    if not origin:
+        raise HTTPException(503, '未配置公开服务地址')
+    script = (_ADMIN_PAGE.parent / 'follow.user.js').read_text(encoding='utf-8')
+    return PlainTextResponse(script.replace('__HOST__', origin[8:].split(':')[0]).replace('__ORIGIN__', origin),
+                             media_type='application/javascript')
+
+
+@app.post('/api/mcii/sync')
+async def mcii_sync(items: list[mcii.Snapshot], _auth=Depends(_check_mcii)):
+    if len(items) > MAX_SUBSCRIPTIONS or sum(len(item.follows) for item in items) > 5000:
+        raise HTTPException(400, '同步条目过多')
+    return {'matched': mcii.sync(_cfg(), items)}
+
+
+@app.get('/api/mcii/check/{source_id}')
+async def mcii_check(source_id: int, _auth=Depends(_check_mcii)):
+    owners, missing = mcii.lookup(_cfg().subscriptions, mcii.read(_cfg()))
+    return {'owners': owners.get(source_id, []), 'missing': missing}
+
+
+class MciiPreview(BaseModel):
+    urls: list[str] = Field(max_length=MAX_SUBSCRIPTIONS)
+    exclude: str = ''
+
+
+@app.post('/api/mcii/preview')
+async def mcii_preview(body: MciiPreview, _user: str = Depends(_check_auth)):
+    rows = [{'url': url, 'id': f'draft-{index}', 'name': f'本次第 {index} 条'} for index, url in enumerate(body.urls, 1)]
+    existing = [row for row in _cfg().subscriptions if row['id'] != body.exclude]
+    mcii.describe(rows, existing + rows, mcii.read(_cfg()))
+    return {'items': [row.get('mcii') for row in rows]}
 
 
 @app.post("/api/subscriptions")
