@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MCII 跟随来源查重
 // @namespace    __ORIGIN__
-// @version      2.1.0
+// @version      2.1.1
 // @match        https://proxy.mcii.cc/*
 // @connect      __HOST__
 // @grant        GM_xmlhttpRequest
@@ -34,7 +34,8 @@
     if (key == null) return
     if (key.trim() && !/^[a-f0-9]{64}$/.test(key.trim())) return alert('查重码格式不正确')
     GM_setValue(storage, key.trim())
-    if (key.trim()) summary().then(result => alert('查重已开启，服务器共有 ' + result.items.length + ' 个来源')).catch(error => alert(error.message))
+    if (!key.trim()) return alert('查重码已清除，查重已停用。')
+    summary().then(result => alert('查重已开启，服务器共有 ' + result.items.length + ' 个来源')).catch(error => alert(error.message))
   })
 
   function sourceId(card) {
@@ -75,8 +76,17 @@
   const approved = new WeakSet()
   document.addEventListener('click', async event => {
     const button = event.target.closest?.('button')
-    if (!button || approved.has(button) || !GM_getValue(storage, '')) return
+    if (!button || approved.has(button)) return
     if (!/跟随来源|已单选\s*\d+/.test(button.textContent)) return
+    const key = GM_getValue(storage, null)
+    if (!key) {
+      const reason = key === '' ? '查重码已清除，查重已停用。' : '尚未配置查重码。'
+      if (!confirm(`${reason}本次未检查重复来源。\n请在油猴菜单选择「配置查重码」。\n\n仍要跳过查重，直接跟随吗？`)) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+      }
+      return
+    }
     const card = button.closest('article.gallery-card')
     const name = card?.querySelector('header strong')?.textContent.trim()
     event.preventDefault()

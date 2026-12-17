@@ -22,7 +22,18 @@ it('跟随前只查汇总，按 ID 区分同名来源，允许取消或继续', 
   const request = vi.fn(options => options.onload({ status: 200, responseText: JSON.stringify({ items, missing: 0 }) }))
   const install = new Function('GM_registerMenuCommand', 'GM_getValue', 'GM_xmlhttpRequest', 'fetch', 'confirm', 'unsafeWindow', script)
   const page = { document }
-  install(vi.fn(), () => 'readonly', request, fetch, confirm, page)
+  let storedKey = null
+  const skip = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+  install(vi.fn(), () => storedKey, request, fetch, message => storedKey ? confirm(message) : skip(message), page)
+  button.click()
+  expect(skip).toHaveBeenCalledWith(expect.stringContaining('尚未配置查重码'))
+  expect(follow).not.toHaveBeenCalled()
+  storedKey = ''
+  button.click()
+  expect(skip).toHaveBeenLastCalledWith(expect.stringContaining('查重已停用'))
+  expect(follow).toHaveBeenCalledTimes(1)
+  follow.mockClear()
+  storedKey = 'readonly'
   expect(request).not.toHaveBeenCalled()
   button.click()
   await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
