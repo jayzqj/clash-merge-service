@@ -141,7 +141,7 @@ async def refresh_loop(cfg):
             await refresh(cfg)
         except Exception:
             logging.getLogger(__name__).error('MCII 自动刷新失败，请检查数据文件')
-        await asyncio.sleep(300)
+        await asyncio.sleep(24 * 60 * 60)
 
 
 def lookup(rows, cache, exclude=None):

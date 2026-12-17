@@ -253,7 +253,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
     <div class="space-y-4">
       <p>1. 在装有 Tampermonkey 的浏览器中，<a class="text-link" href="/api/mcii/follow.user.js" target="_blank" rel="noopener">安装跟随来源查重脚本</a>。</p>
       <p>2. <button class="text-link" @click="copyKey">复制只读查重码</button>，在 MCII 网站打开油猴菜单，选择「配置查重码」并粘贴。查重码可读取来源和订阅名称，请勿分享。</p>
-      <p>3. 在这里编辑每条 MCII 订阅，填写对应账号的登录 Cookie。服务器约每 5 分钟刷新一次，脚本在点击「跟随来源」时按来源 ID 查重。</p>
+      <p>3. 在这里编辑每条 MCII 订阅，填写对应账号的登录 Cookie。服务器每 24 小时自动刷新一次，脚本在点击「跟随来源」时按来源 ID 查重。</p>
       <a class="text-link" href="https://proxy.mcii.cc/subscriptions" target="_blank" rel="noreferrer">前往 MCII 订阅页</a>
     </div>
     <template #footer><button class="btn btn-primary" @click="setup = false; refresh()">刷新列表</button></template>
