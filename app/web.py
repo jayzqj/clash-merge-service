@@ -19,8 +19,6 @@ the authenticated admin UI supplies it to the browser and API examples.
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import copy
 import logging
 import os
@@ -36,7 +34,7 @@ import uvicorn
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -291,7 +289,7 @@ def _csp(nonce: str) -> str:
     return ("default-src 'none'; "
             f"script-src 'nonce-{nonce}'; "
             "style-src 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; "
+            "img-src data:; connect-src 'self'; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
@@ -420,8 +418,6 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
     view = _cfg().public_view()
     if summary:
         for source in view.get('subscriptions', []):
-            if image := source.pop('follow_image', ''):
-                source['follow_version'] = hashlib.sha256(image.encode()).hexdigest()[:16]
             value = source.get('url', '')
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
             source['url'] = value[:160] + ('…' if len(value) > 160 else '')
@@ -574,25 +570,6 @@ class ScoreCacheClear(BaseModel):
 
 
 class SubscriptionPatch(BaseModel):
-    follow_image: str | None = Field(default=None, max_length=700000)
-
-    @field_validator('follow_image')
-    @classmethod
-    def check_image(cls, value):
-        if not value:
-            return value
-        if not value.startswith('data:image/png;base64,'):
-            raise ValueError('跟随来源仅接受 PNG 图片')
-        try:
-            raw = base64.b64decode(value.split(',', 1)[1], validate=True)
-        except ValueError:
-            raise ValueError('跟随来源图片编码无效') from None
-        if (len(raw) > 524288 or not raw.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
-                or not raw.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82')
-                or not all(0 < int.from_bytes(raw[offset:offset+4], 'big') <= 1600 for offset in (16, 20))):
-            raise ValueError('跟随来源图片无效或超过 512 KB、1600 像素限制')
-        return value
-
     enabled: bool | None = None
     url: str | None = Field(default=None, min_length=1, max_length=MAX_SOURCE_LENGTH)
     name: str | None = Field(default=None, max_length=100)
@@ -746,9 +723,6 @@ async def api_add_subscription(body: SubscriptionIn,
         existing.add(identity)
     sources = [{"id": cfg.new_subscription_id(), "url": url,
                 "name": body.name.strip(), "enabled": True} for url in urls]
-    if body.follow_image:
-        for source in sources:
-            source['follow_image'] = body.follow_image
     cfg.data.setdefault("subscriptions", []).extend(sources)
     cfg.save()
     imported["added_subscriptions"] = len(sources)
@@ -775,15 +749,6 @@ async def api_delete_subscription_source(body: SubscriptionDelete,
     cfg.data["subscriptions"] = remaining
     cfg.save()
     return _saved_sources_response(deleted_subscriptions=deleted)
-
-
-@app.get('/api/subscriptions/{sub_id}/follow-image')
-async def api_follow_image(sub_id: str, _user: str = Depends(_check_auth)):
-    source = next((item for item in _cfg().subscriptions if item.get('id') == sub_id), None)
-    if not source or not source.get('follow_image'):
-        raise HTTPException(404, '没有跟随来源图片')
-    raw = base64.b64decode(source['follow_image'].split(',', 1)[1], validate=True)
-    return Response(raw, media_type='image/png', headers={'Cache-Control': 'private, no-cache'})
 
 
 @app.get("/api/subscriptions/{sub_id}")
@@ -832,10 +797,6 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
         target["enabled"] = body.enabled
     if body.name is not None:
         target["name"] = body.name.strip()
-    if body.follow_image:
-        target['follow_image'] = body.follow_image
-    elif body.follow_image == '':
-        target.pop('follow_image', None)
     cfg.save()
     # A display-name edit changes no pipeline inputs or schedule.
     if body.url is None and body.enabled is None:

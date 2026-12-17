@@ -1,6 +1,4 @@
 export interface Source {
-  follow_image?: string
-  follow_version?: string
   id: string
   name?: string
   enabled: boolean
