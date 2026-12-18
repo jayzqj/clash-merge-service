@@ -22,11 +22,13 @@ def collect(country, items, previous):
     for item in items:
         if item['status'] != 'healthy':
             continue
-        sources = [{'id': int(source.get('id') or source.get('source_id')), 'name': source.get('name')}
+        sources = [{'id': int(source.get('id') or source.get('source_id')), 'name': source.get('name'),
+                    'min_level': int(source.get('min_level') or 0)}
                    for source in item['sources']
                    if type(source.get('max_users')) in (int, float) and source['max_users'] == 0]
         if not sources:
             continue
+        sources.sort(key=lambda source: source['min_level'])
         address = (item.get('exit_ip') or '').strip()
         if not address:
             missing += 1
@@ -53,7 +55,7 @@ def select(rows, rules):
     return sorted(eligible, key=lambda node: (rules.get(node['exit_ip']) != 'keep', rank(node)))
 
 
-def allocate(nodes, capacities, owners, target, consolidate):
+def allocate(nodes, capacities, owners, target, consolidate, levels=None):
     gap = target - sum(capacities.values())
     if gap > 0:
         raise ReviewError(f'可用节点 {target} 个，账号可分配 {sum(capacities.values())} 个，还缺 {gap} 个名额。'
@@ -82,4 +84,19 @@ def allocate(nodes, capacities, owners, target, consolidate):
         count = capacities[key] - len(result[key])
         result[key].extend(pending[:count])
         del pending[:count]
+    if levels is not None:
+        def required(node):
+            return node['sources'][0]['min_level']
+
+        if any(required(node) > levels[key] for key, rows in result.items() for node in rows):
+            remaining = capacities.copy()
+            result = {}
+            for level in sorted({required(node) for node in nodes}, reverse=True):
+                batch = [node for node in nodes if required(node) == level]
+                eligible = {key: count for key, count in remaining.items() if levels[key] >= level and count}
+                if sum(eligible.values()) < len(batch):
+                    raise ReviewError(f'等级 {level} 及以上账号名额不足，请增加账号或调整节点选择')
+                for key, rows in allocate(batch, eligible, owners, len(batch), False).items():
+                    result.setdefault(key, []).extend(rows)
+                    remaining[key] -= len(rows)
     return {key: rows for key, rows in result.items() if rows}

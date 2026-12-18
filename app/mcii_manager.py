@@ -31,6 +31,24 @@ def pair(node):
     return {'node_id': node['id'], 'source_id': node['sources'][0]['id']}
 
 
+def matches_nodes(item, choices, rows, level):
+    pairs, extra, followed = selection(item)
+    if extra or followed or len(pairs) != len(choices):
+        return False
+    actual = dict(pairs)
+    if len(actual) != len(pairs) or actual.keys() != {choice['node_id'] for choice in choices.values()}:
+        return False
+    for address, choice in choices.items():
+        source = actual.get(choice['node_id'])
+        if source == choice['source_id']:
+            continue
+        node = rows.get(address)
+        if not node or node['id'] != choice['node_id'] or not any(
+                entry['id'] == source and entry.get('min_level', 0) <= level for entry in node['sources']):
+            return False
+    return True
+
+
 class Manager:
     def __init__(self, cfg, maximum=200):
         self.cfg = cfg
@@ -326,7 +344,17 @@ class Manager:
         selected = select(rows, state['rules'])
         capacities = {key: self.capacity(account) for key, account in self.accounts.items() if self.capacity(account)}
         total = len(selected)
-        groups = allocate(selected, capacities, state['owners'], total, total < state.get('target', 0))
+        levels = {key: self.accounts[key].get('level', 0) for key in capacities}
+        if any('min_level' not in node['sources'][0] for node in selected):
+            raise ReviewError('节点缺少来源等级信息，请先重新同步节点')
+        highest = max(levels.values(), default=0)
+        if capacities:
+            selected = [node for node in selected if node['sources'][0]['min_level'] <= highest]
+        if any(state['rules'].get(node['exit_ip']) == 'keep' and node['sources'][0]['min_level'] > highest
+               for node in rows.values()):
+            raise ReviewError('强制保留节点需要更高等级的账号，已保留原订阅')
+        groups = allocate(selected, capacities, state['owners'], len(selected),
+                          len(selected) < state.get('target', 0), levels)
         if not selected:
             raise ReviewError('没有符合条件的出口，已保留原订阅')
         plan, details = {}, []
@@ -356,7 +384,12 @@ class Manager:
             except LoggedOut:
                 account['valid'] = False
                 job['warnings'].append(f'账号 {key} 登录失效')
-        return self.preview()
+        preview = self.preview()
+        skipped = preview['total'] - preview['count']
+        job['warnings'] = [text for text in job['warnings'] if not text.startswith('账号等级不足，已跳过')]
+        if skipped:
+            job['warnings'].append(f'账号等级不足，已跳过 {skipped} 个没有可用来源的节点')
+        return preview
 
     async def publish(self, key, task):
         account = self.accounts[key]
@@ -376,6 +409,11 @@ class Manager:
             raise ReviewError('账号剩余名额已变化')
         desired = dict(name=current['name'] if current else 'MCII · 自动订阅', nodes=list(choices.values()),
                        source_ids=[], follow_source_ids=[], rule_profile_id=current['rule_profile_id'] if current else 0)
+        rows = self.scoped_nodes()
+
+        def matches(item):
+            return matches_nodes(item, choices, rows, account.get('level', 0))
+
         result = '内容一致'
         if not current:
             existing_ids = set(items)
@@ -386,14 +424,14 @@ class Manager:
             else:
                 fresh = await client.subscriptions()
                 matches = [code for code, item in fresh.items() if code not in existing_ids
-                           and item['name'] == desired['name'] and selection(item) == selection(desired)]
+                           and item['name'] == desired['name'] and matches(item)]
                 if len(matches) != 1:
                     raise ReviewError('原站创建结果不明确，请验证账号后核对组合')
                 remote = matches[0]
             account['remote'] = task['remote'] = remote
             self.save()
             result = '已创建'
-        elif selection(current) != selection(desired):
+        elif not matches(current):
             if digest(selection(current)) != account.get('last'):
                 self.backup(key, current)
             await client.request('subscriptions/' + remote, 'PUT', desired)
@@ -401,7 +439,7 @@ class Manager:
         if result != '内容一致':
             items = await client.subscriptions()
         current = items[remote]
-        if selection(current) != selection(desired):
+        if not matches(current):
             raise ReviewError('原站写入结果与分配方案不符')
         self.local(account, link(current))
         account.update(last=digest(selection(current)), updated=stamp(), items=self.summaries(items))
@@ -426,7 +464,7 @@ class Manager:
                 job['failed'][key] = describe(error)
             self.save()
         if not job['failed']:
-            self.state['target'] = job['preview']['total']
+            self.state['target'] = job['preview']['count']
             job.pop('plan')
 
     def enqueue(self, mode, countries, scheduled=False):

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app import mcii, web
 from app.config import Config
-from app.mcii_manager import Manager
+from app.mcii_manager import Manager, matches_nodes
 from app.mcii_nodes import ReviewError, allocate, collect, select
 from app.mcii_remote import LoggedOut, Remote
 from app.pipeline import ServiceState
@@ -27,6 +27,30 @@ def combo():
 
 
 class AllocationTests(unittest.TestCase):
+    def test_derived_sources_and_known_alternatives(self):
+        node = item(8)
+        node['sources'].append(dict(id=6, max_users=0, min_level=1))
+        rows, _ = collect('US', [node], {})
+        choices = {node['exit_ip']: dict(node_id=8, source_id=3)}
+        actual = dict(combo(), source_ids=[3], follow_source_ids=[])
+        self.assertTrue(matches_nodes(actual, choices, rows, 0))
+        actual.update(nodes=[dict(node_id=8, source_id=6)], source_ids=[6])
+        self.assertTrue(matches_nodes(actual, choices, rows, 1))
+        self.assertFalse(matches_nodes(actual, choices, rows, 0))
+        self.assertFalse(matches_nodes(dict(actual, source_ids=[6, 7]), choices, rows, 1))
+        self.assertFalse(matches_nodes(dict(actual, follow_source_ids=[6]), choices, rows, 1))
+        self.assertFalse(matches_nodes(dict(actual, nodes=[dict(node_id=9, source_id=6)]), choices, rows, 1))
+        self.assertFalse(matches_nodes(dict(actual, nodes=[dict(node_id=8, source_id=4)], source_ids=[4]), choices, rows, 1))
+
+    def test_allocate_restricted_nodes_first(self):
+        nodes = [item(1), item(2)]
+        nodes[0]['sources'].insert(0, dict(id=8, max_users=0, min_level=2))
+        nodes[1]['sources'][1]['min_level'] = 1
+        rows, _ = collect('US', nodes, {})
+        groups = allocate(list(rows.values()), {'high': 1, 'low': 1}, {}, 2, False, {'high': 1, 'low': 0})
+        self.assertEqual(groups['high'][0]['id'], 2)
+        self.assertEqual(groups['low'][0]['sources'][0]['id'], 3)
+
     def test_filter_before_dedup(self):
         invalid = [dict(item(1), sources=[dict(id=1, max_users=value)]) for value in ('0', None, False)]
         rows, missing = collect('US', invalid + [item(2, ' '), item(3), dict(item(4), status='unhealthy')], {})
@@ -92,6 +116,20 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ReviewError):
             await self.manager.refresh_options()
         self.assertEqual(self.manager.view()['countries'], countries)
+
+    async def test_level_preview_and_required_nodes(self):
+        self.items.clear()
+        restricted = item(2)
+        restricted['sources'][1]['min_level'] = 2
+        self.remote.page.return_value = ([item(1), restricted], True)
+        job = self.manager.enqueue('both', ['US'])
+        await self.manager.run(job)
+        self.assertEqual((job['preview']['count'], job['preview']['total']), (1, 2))
+        self.assertIn('跳过 1', job['warnings'][0])
+        self.manager.state['rules'][restricted['exit_ip']] = 'keep'
+        with self.assertRaisesRegex(ReviewError, '强制保留'):
+            self.manager.preview()
+        self.remote.request.assert_not_called()
 
     async def test_scope_and_capacity(self):
         self.manager.state['settings'].update(countries=['JP'], targets={'US': 1})
@@ -241,6 +279,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.items.clear()
         async def create(path, method, body):
             self.items['11'] = dict(combo(), **body)
+            self.items['11']['source_ids'] = [3]
             return {'selected_count': 1}
         self.remote.request.side_effect = create
         job = self.manager.enqueue('both', ['US'], True)

@@ -24,8 +24,9 @@ def combination(item):
 
 
 def selection(item):
-    return (sorted((node['node_id'], node['source_id']) for node in item['nodes']),
-            sorted(item['source_ids'] or []), sorted(item['follow_source_ids'] or []))
+    pairs = sorted((node['node_id'], node['source_id']) for node in item['nodes'] or [])
+    sources = set(item['source_ids'] or []) - {source for _, source in pairs}
+    return pairs, sorted(sources), sorted(item['follow_source_ids'] or [])
 
 
 def link(item):
@@ -58,6 +59,13 @@ class Remote:
                         await asyncio.sleep(max(1, seconds))
                         continue
                     if not response.is_success:
+                        if response.status_code == 400 and path.startswith('subscriptions'):
+                            try:
+                                detail = response.json()
+                            except ValueError:
+                                detail = None
+                            if isinstance(detail, dict) and detail.get('error') == '所选节点不属于该来源或已不可用':
+                                raise ReviewError('节点来源已变化或不可用，请重新同步节点后生成订阅')
                         raise ReviewError(f'原站请求失败（HTTP {response.status_code}）')
                     return response.json() if response.content else {}
                 except (httpx.HTTPError, json.JSONDecodeError):
@@ -71,6 +79,7 @@ class Remote:
         limit = int(limits['nodes'] if 'nodes' in limits else user['node_limit'])
         used = (profile.get('usage') or {}).get('nodes')
         return {'id': str(int(user['id'])), 'name': email or '未绑定邮箱', 'email': email,
+                'level': int(user.get('level') or 0),
                 'limit': max(0, limit), 'used': int(used) if used is not None else None,
                 'slots': int(limits.get('subscriptions', user.get('subscription_limit', 1)))}
 
