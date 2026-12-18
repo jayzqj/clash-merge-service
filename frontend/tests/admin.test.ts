@@ -60,6 +60,23 @@ afterEach(() => {
 })
 
 describe('MCII 节点管理', () => {
+  it('来源列只显示首项和剩余数量，点击查看全部同名来源', async () => {
+    const sources = [{id:1,name:'示例来源'}, {id:2,name:'示例来源'}, {id:3,name:'末尾来源'}]
+    const nodes = [sources, sources.slice(0,1), []].map((items,index) => ({
+      country:'US', exit_ip:`192.0.2.${index + 1}`, sources:items
+    }))
+    request.mockResolvedValueOnce(json({nodes, jobs:[], accounts:[], owners:{}, rules:{}, settings:{times:[]}}))
+    await visit('mcii')
+    expect(wrapper.findAll('.source-preview').map(button => button.text())).toEqual(['示例来源+2','示例来源'])
+    expect(wrapper.get('tbody').text()).not.toContain('末尾来源')
+    await wrapper.get('.source-preview').trigger('click')
+    expect(document.querySelectorAll('.source-list li')).toHaveLength(3)
+    expect(document.querySelector('.source-list')?.textContent).toContain('末尾来源')
+    document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))
+    await nextTick()
+    expect(document.querySelector('.source-list')).toBeNull()
+  })
+
   it('显示国家、检测时间、完整同步统计，置顶失效账号并隔离凭据', async () => {
     const account = {id:'1', email:'user@example.org', items:[{id:'22',name:'组合 A',count:2}],
       slots:1, backups:[], used:12, limit:350, capacity:0, valid:true}
@@ -69,9 +86,10 @@ describe('MCII 节点管理', () => {
       settings:{times:[]}, protocols:['ss'], visible_countries:['US'], countries:[{code:'US',name:'美国'}]}
     request.mockResolvedValueOnce(json(model))
     await visit('mcii')
-    expect(wrapper.get('thead th:first-child').text()).toBe('国家')
-    expect(wrapper.get('tbody td:first-child').text()).toBe('美国(US)')
-    expect(wrapper.get('tbody td:nth-child(2) input').attributes('type')).toBe('checkbox')
+    expect(wrapper.get('thead th:first-child').text()).toBe('节点 / 协议')
+    expect(wrapper.get('thead th:nth-child(2)').text()).toBe('国家')
+    expect(wrapper.get('tbody td:nth-child(2)').text()).toBe('美国(US)')
+    expect(wrapper.get('tbody td:first-child input').attributes('type')).toBe('checkbox')
     expect(wrapper.get('tbody').text()).toContain('2026/12/18 10:57:35')
     expect(wrapper.get('.country-stats').text()).toContain('3 去重前→1 去重后')
     expect(wrapper.text()).toContain('上次同步完成 2026-12-18 12:02:03')
