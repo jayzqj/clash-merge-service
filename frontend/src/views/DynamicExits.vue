@@ -10,7 +10,8 @@ import SearchInput from '@/components/common/SearchInput.vue'
 const props = defineProps<{ running: boolean }>()
 type Row = { id: string; name: string; server: string; protocol: string; ips: string[]; marked: string; seen: string }
 const columns = [{ key: 'name', label: '节点 / 入口' }, { key: 'protocol', label: '协议' },
-  { key: 'ips', label: '已观测出口 IP' }, { key: 'seen', label: '最近出现 / 首次标记（北京）' }, { key: 'actions', label: '操作' }]
+  { key: 'ips', label: '已观测出口 IP' }, { key: 'count', label: '出口 IP 数量' },
+  { key: 'seen', label: '最近出现 / 首次标记（北京）' }, { key: 'actions', label: '操作' }]
 const rows = ref<Row[]>([])
 const query = ref('')
 const page = ref(1)
@@ -31,7 +32,7 @@ async function load(next = page.value) {
     const params = new URLSearchParams({ page: String(next), size: String(size.value), q: query.value.trim() })
     const result = await api<{ items: Row[]; total: number; page: number }>(`dynamic-exits?${params}`)
     if (id !== requestId) return
-    rows.value = result.items
+    rows.value = result.items.map(row => ({ ...row, ips: [...new Set(row.ips)] }))
     total.value = result.total
     page.value = result.page
   } catch (error) {
@@ -72,7 +73,7 @@ async function clear() {
     <button class="btn btn-secondary" :disabled="busy || running || loading || !!query || !total || !!failure" @click="target = 'all'">解除全部动态标记</button>
   </div>
   <p class="hint mb-4">仅显示已因出口变化被排除的节点。旧记录在再次检测到节点时补充名称和入口，未保存的 IP 无法追溯。{{ running ? '检测结束后可解除标记。' : '' }}</p>
-  <section class="panel overflow-hidden scores">
+  <section class="panel overflow-hidden scores dynamic-exits">
     <div class="filter-bar flex-wrap">
       <SearchInput v-model="query" placeholder="搜索节点名、协议、入口、出口 IP 或指纹" />
       <select v-model.number="size" aria-label="每页条数"><option v-for="count in [20, 50, 100]" :key="count" :value="count">每页 {{ count }} 条</option></select>
@@ -83,8 +84,9 @@ async function clear() {
       <template #empty>{{ query ? '没有匹配的动态节点' : '暂无动态出口记录' }}</template>
       <template #cell-name="{ row }"><div class="break-all"><strong>{{ row.name || '旧记录' }}</strong><small class="block">{{ row.server || '入口未知' }} · {{ row.id.slice(0, 12) }}</small></div></template>
       <template #cell-protocol="{ row }">{{ row.protocol || '未知' }}</template>
-      <template #cell-ips="{ row }"><div v-for="ip in row.ips" :key="ip">{{ ip }}</div><span v-if="!row.ips.length">未记录</span></template>
-      <template #cell-seen="{ row }">{{ row.seen || '未知' }}<small class="block">{{ row.marked || '未知' }}</small></template>
+      <template #cell-ips="{ row }"><div><div v-for="ip in row.ips" :key="ip">{{ ip }}</div><span v-if="!row.ips.length">未记录</span></div></template>
+      <template #cell-count="{ row }">{{ row.ips.length || '—' }}</template>
+      <template #cell-seen="{ row }"><div class="whitespace-nowrap">{{ row.seen || '未知' }}<small class="block">{{ row.marked || '未知' }}</small></div></template>
       <template #cell-actions="{ row }"><button class="text-link" :disabled="busy || running" @click="target = row">解除标记</button></template>
     </DataTable>
     <div v-if="!failure" class="pager"><Pagination :page="page" :total="total" :page-size="size" @update:page="load" /></div>

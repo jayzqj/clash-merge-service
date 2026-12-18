@@ -48,6 +48,41 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
     def test_single_conflict_excludes(self):
         self.assertEqual(self.verify([['1.1.1.1'] * 3, ['1.1.1.1', '1.1.1.1', '8.8.8.8']])['exit_rejection'], DYNAMIC)
 
+    @patch('app.fixed_exit.local_ipv4', return_value='23.238.2.198')
+    def test_local_outlier_needs_two_independent_repeated_votes(self, route):
+        local = route.return_value
+        remote = '8.209.236.164'
+        checker = MagicMock()
+        query = checker._score_session.return_value.__enter__.return_value.get
+        query.side_effect = lambda url: SimpleNamespace(status_code=200, text=local if 'amazonaws' in url else remote)
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_ip'], remote)
+        self.assertEqual(query.call_count, 6)
+        self.assertEqual(self.verify([[local, remote, None]] * 2)['exit_rejection'], UNKNOWN)
+        self.assertEqual(self.verify([[local] * 3] * 2)['exit_rejection'], UNKNOWN)
+        self.assertFalse(ExitHistory(self.cfg).known_dynamic(self.node))
+        result = self.verify([[local, remote, '1.1.1.1']])
+        self.assertEqual(result['exit_rejection'], DYNAMIC)
+        self.assertEqual(result['observed_ips'], ['1.1.1.1', remote])
+
+    @patch('app.fixed_exit.local_ipv4', return_value='23.238.2.198')
+    def test_local_front_is_not_a_backend_exit(self, route):
+        local = route.return_value
+        history = ExitHistory(self.cfg)
+        record = dict(exit_samples=[[local] * 3] * 2, front_key='front')
+        self.assertEqual(history.evaluate(self.node, record), (UNKNOWN, []))
+        self.assertEqual(self.verify(record['exit_samples'])['exit_ip'], local)
+        self.assertEqual(self.verify([['1.1.1.1'] * 3] * 2)['exit_rejection'], UNKNOWN)
+
+    @patch('app.purity.local_ipv4', return_value='23.238.2.198')
+    def test_trace_local_falls_back_without_local_country(self, route):
+        checker = MihomoChecker(Config(data=dict(DEFAULTS), path=self.cfg.path))
+        record = dict(exit_samples=[['120.75.187.71'] * 3] * 2)
+        with patch.object(checker, '_select'), patch.object(checker, '_query_exit') as query:
+            query.side_effect = [(route.return_value, 'US', None), ('120.75.187.71', 'JP', None)]
+            self.assertEqual(checker._exit_trace(self.node, record), ('120.75.187.71', 'JP'))
+            query.side_effect = [(route.return_value, 'US', None)] * 2
+            self.assertEqual(checker._exit_trace(self.node, record), (None, None))
+
     def test_dynamic_page_legacy_and_clear(self):
         history = ExitHistory(self.cfg)
         identity = history.identity(self.node)

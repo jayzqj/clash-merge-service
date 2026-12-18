@@ -1,6 +1,7 @@
 import hashlib
 import ipaddress
 import json
+import socket
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -27,6 +28,15 @@ def public_ipv4(value):
     return str(address) if address.is_global and not address.is_multicast else None
 
 
+def local_ipv4():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(('1.1.1.1', 443))
+            return public_ipv4(route.getsockname()[0])
+    except OSError:
+        return None
+
+
 def sample_exit(checker, proxy):
     def query(url):
         try:
@@ -43,13 +53,14 @@ def sample_exit(checker, proxy):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
         first = list(pool.map(query, SITES))
-        if len(set(first) - {None}) > 1 or (not any(first) and getattr(checker, "exit_only", False) is True):
+        if len(set(first) - {None, local_ipv4()}) > 1 or (not any(first) and getattr(checker, "exit_only", False) is True):
             return [first]
         return [first, list(pool.map(query, SITES))]
 
 
 class ExitHistory:
     def __init__(self, cfg):
+        self.local_ip = local_ipv4()
         self.path = cfg.path.parent / 'fixed_exits.json'
         self.entries = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
         if not isinstance(self.entries, dict):
@@ -97,19 +108,26 @@ class ExitHistory:
     def evaluate(self, proxy, record):
         samples = record.get('exit_samples', [])
         addresses = {address for row in samples for address in row if address}
-        for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip'):
-            if address := public_ipv4(record.get(field)):
-                addresses.add(address)
-        observed = sorted(addresses)
+        probes = {address for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip')
+                  if (address := public_ipv4(record.get(field)))}
+        addresses.update(probes)
         previous = self.entries.get(self.identity(proxy))
+        local = self.local_ip
+        if local in addresses and (len(addresses) > 1 or record.get('front_key')):
+            addresses.remove(local)
+            if not addresses or (len(addresses) == 1 and local in probes):
+                return UNKNOWN, sorted(addresses)
+        observed = sorted(addresses)
         if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
                 or record.get('purity_ip_mismatch')):
             return DYNAMIC, observed
         if self.dynamic(previous):
             return CHANGED, observed
         if previous and addresses - {previous}:
+            if previous == local or local in addresses:
+                return UNKNOWN, observed
             return CHANGED, [previous, *observed]
-        if len(samples) != 2 or sum(all(pair) for pair in zip(*samples)) < 2:
+        if len(samples) != 2 or sum(first == second and first in addresses for first, second in zip(*samples)) < 2:
             return UNKNOWN, observed
         return None, observed
 

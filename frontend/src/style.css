@@ -308,6 +308,14 @@
   .data-table th:last-child { width: 150px; text-align: center; }
   .data-table td:last-child > div { justify-content: center; }
   .data-table small { margin-top: 4px; }
+  @media (min-width: 768px) {
+    .dynamic-exits .data-table { overflow-x: auto; }
+    .dynamic-exits table { min-width: 820px; }
+    .dynamic-exits .data-table :is(td, th) { padding-inline: 10px; }
+    .dynamic-exits .data-table th:nth-child(2) { width: 90px; }
+    .dynamic-exits .data-table th:nth-child(5) { width: 210px; }
+    .dynamic-exits .data-table :is(th, td):last-child { width: 105px; text-align: center; }
+  }
   .pager { padding: 16px var(--pad); border-top: 1px solid var(--line); }
   .modal-overlay {
     display: grid;
@@ -378,6 +386,8 @@
     .data-table td { display: flex; align-items: center; justify-content: space-between; gap: 18px; text-align: right; padding: 6px 0; }
     .data-table td::before { content: attr(data-label); color: var(--muted); font-size: 13px; flex: none; }
     .data-table small { margin: 0; }
+    .dynamic-exits .data-table td:nth-child(5) { flex-wrap: wrap; gap: 4px; }
+    .dynamic-exits .data-table td:nth-child(5) > div { margin-left: auto; }
     .data-table .icon-btn, .topbar .icon-btn { width: 38px; height: 38px; }
     .summary-body { gap: 10px 14px; }
     .tab-strip { width: 100%; }

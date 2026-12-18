@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
 from app.config import DEFAULTS
-from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, sample_exit
+from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, local_ipv4, sample_exit
 from app.dialer import is_backend, is_http, is_udp
 from app.ig import IGRiskClient
 from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
@@ -502,10 +502,16 @@ class MihomoChecker:
             return None, None
         ipv4 = self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]
         address, country, error = self._query_exit("trace", ipv4)
+        samples = {ip for row in record.get("exit_samples", []) for ip in row if ip}
+        local = local_ipv4() if samples else None
+        if local and address == local and (samples - {local} or record.get("front_key")):
+            address, country, error = None, None, "返回服务器本机 IP"
         if country:
             record["exit_lookup"] = "trace"
             return address, country
         backup, country, backup_error = self._query_exit("ipsb", ipv4)
+        if local and backup == local and (samples - {local} or record.get("front_key")):
+            backup, country, backup_error = None, None, "返回服务器本机 IP"
         if country:
             record["exit_lookup"] = "ipsb"
             return backup, country

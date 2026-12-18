@@ -359,12 +359,17 @@ describe('运行概览与报告', () => {
 
   it('动态出口仅在确认后解除对应节点标记', async () => {
     const id = 'a'.repeat(64)
-    const result = { page: 1, total: 1, items: [{ id, name: '动态节点甲', protocol: 'http', ips: ['1.1.1.1', '8.8.8.8'] }] }
+    const result = { page: 1, total: 1, items: [{ id, name: '动态节点甲', protocol: 'http',
+      seen: '2026-12-18 22:29:40', marked: '2026-12-18 22:20:00', ips: ['1.1.1.1', '8.8.8.8', '1.1.1.1'] }] }
     request.mockImplementation((path: string, init: RequestInit) => init.method === 'GET'
       ? json(result) : submit(path, init.method, JSON.parse(String(init.body))))
     await visit('dynamic-exits')
     expect(wrapper.text()).toContain('动态节点甲')
     expect(wrapper.text()).toContain('8.8.8.8')
+    expect(wrapper.get('[data-label="出口 IP 数量"]').text()).toBe('2')
+    const times = wrapper.get('.dynamic-exits td .whitespace-nowrap')
+    expect(times.text()).toContain('2026-12-18 22:29:40')
+    expect(times.get('small').text()).toBe('2026-12-18 22:20:00')
     await click('解除标记')
     expect(submit).not.toHaveBeenCalled()
     await click('确认解除')
