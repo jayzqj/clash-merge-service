@@ -287,14 +287,29 @@ class MihomoChecker:
         self.batch_members = {}
         self.progress = lambda **values: None
         self.finish_requested = threading.Event()
+        self.cancel_requested = threading.Event()
+        self._workers_lock = threading.Lock()
+        self._workers = {}
         # Assigned by the backend stage; the entire chain must pass before use.
         self.check_front: dict | None = None
 
     def _controller(self, path: str) -> str:
         return f"http://127.0.0.1:{self.controller_port}{path}"
 
+    def cancel(self):
+        self.cancel_requested.set()
+        self.finish_requested.set()
+        with self._workers_lock:
+            for worker in self._workers.values():
+                proc = worker.proc
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        log.warning("检测内核终止失败，等待清理", exc_info=True)
+
     def _stage_aborted(self) -> bool:
-        return self._stage_barrier is not None and self._stage_barrier.broken
+        return self.cancel_requested.is_set() or (self._stage_barrier is not None and self._stage_barrier.broken)
 
     def _sampling_stopped(self) -> bool:
         return STOPPING.is_set() or self.finish_requested.is_set() or self._stage_aborted()
@@ -391,7 +406,7 @@ class MihomoChecker:
                     return True
             except httpx.HTTPError:
                 pass
-            time.sleep(1)
+            self.cancel_requested.wait(1)
         log.warning("purity: mihomo controller did not come up")
         self.stop()
         return False
@@ -860,10 +875,15 @@ class MihomoChecker:
         checker.check_front = front
         checker.progress = self.progress
         checker.finish_requested = self.finish_requested
+        checker.cancel_requested = self.cancel_requested
         checker._stage_barrier = stage
         results = {}
         prefetch = ThreadPoolExecutor(max_workers=1)
         try:
+            with self._workers_lock:
+                self._workers[worker_id] = checker
+            if self.cancel_requested.is_set():
+                raise RuntimeError("本轮检测已终止")
             if not checker.start(shard):
                 raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
             if stage is not None and synchronize:
@@ -929,7 +949,7 @@ class MihomoChecker:
                     rec['exit_history_skipped'] = True
                 elif connected:
                     if self.exit_history is None or not self._precheck_exit(checker, p, rec):
-                        if stage is None or not stage.broken:
+                        if not self.cancel_requested.is_set() and (stage is None or not stage.broken):
                             self._score_connected(checker, p, rec)
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
@@ -943,6 +963,8 @@ class MihomoChecker:
             return results
         finally:
             prefetch.shutdown(wait=True, cancel_futures=True)
+            with self._workers_lock:
+                self._workers.pop(worker_id, None)
             checker.stop()
             cf_client = getattr(checker, "cf_client", None)
             if cf_client is not None:
@@ -1063,6 +1085,8 @@ class MihomoChecker:
         if direct:
             with self.timings.measure("direct"):
                 results.update(self._run_stage(direct))
+        if self.cancel_requested.is_set():
+            return {}
         if self.exit_history is not None and (direct or excluded):
             self.exit_history.verify(direct + excluded, results)
         direct_samples = [record["connectivity_samples_ms"] for record in results.values()
@@ -1120,6 +1144,8 @@ class MihomoChecker:
                 checked, pending, attempts, fronts_tried = self._check_backends(backends, candidates, units)
             results.update(checked)
         self.summary.update(backend_attempts=attempts, backend_fronts_tried=fronts_tried)
+        if self.cancel_requested.is_set():
+            return {}
         if self.exit_history is not None:
             self.exit_history.verify(backends, results)
         if self.finish_requested.is_set():

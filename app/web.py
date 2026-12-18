@@ -909,6 +909,14 @@ async def api_run_now(_user: str = Depends(_check_auth)):
     return {"ok": True, **result}
 
 
+@app.post("/api/run/cancel")
+async def api_cancel_run(run_id: str, _user: str = Depends(_check_auth)):
+    state = _state()
+    if not state.running or not state.progress or not state.progress.request_cancel(run_id):
+        raise HTTPException(status_code=409, detail="当前任务无法终止，请刷新进度")
+    return {"ok": True}
+
+
 @app.post("/api/run/finish")
 async def api_finish_run(run_id: str, _user: str = Depends(_check_auth)):
     state = _state()

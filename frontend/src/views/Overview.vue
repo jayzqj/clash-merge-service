@@ -11,12 +11,13 @@ import StatCard from '@/components/common/StatCard.vue'
 const props = defineProps<{ config: Config; status: Status }>()
 const live = computed(() => props.status.current_run)
 const confirming = ref<string>()
-async function finishRun() {
-  if (busy.value || !confirming.value || confirming.value !== live.value?.run_id || !live.value.can_finish) return
+async function stopRun(action: 'finish' | 'cancel', runId?: string) {
+  if (busy.value || !runId || runId !== live.value?.run_id) return
+  if (action === 'finish' ? !live.value.can_finish : !live.value.can_cancel) return
   busy.value = true
   try {
-    await api(`run/finish?run_id=${encodeURIComponent(confirming.value)}`, 'POST')
-    notify('已请求提前结束，正在等待当前节点完成。')
+    await api(`run/${action}?run_id=${encodeURIComponent(runId)}`, 'POST')
+    notify(action === 'cancel' ? '正在终止本次任务，保留当前订阅。' : '已请求提前结束，正在等待当前节点完成。')
   } catch (error) {
     notify(errorText(error), 'error')
   } finally {
@@ -82,13 +83,18 @@ function masked(value: string) {
   <section v-if="live" class="panel block-panel" aria-live="polite">
     <div class="split"><h2>{{ live.phase }}</h2><span class="hint">已用 {{ formatDuration(live.elapsed_seconds) }}<template v-if="live.estimated_total_seconds != null"> · 预计总用时 {{ formatDuration(live.estimated_total_seconds) }}</template></span></div>
     <progress v-if="progress != null" aria-label="检测进度" max="100" :value="progress"></progress>
-    <div v-if="live.total_nodes" class="split mt-3">
-      <div>剩余 {{ live.remaining_nodes }} / {{ live.total_nodes }} 个节点
+    <div v-if="live.total_nodes || live.can_cancel || live.cancel_requested" class="split mt-3">
+      <div v-if="live.total_nodes">剩余 {{ live.remaining_nodes }} / {{ live.total_nodes }} 个节点
         <span class="hint"> · 已完成 {{ live.completed_nodes }} 个</span>
       </div>
-      <span v-if="live.finish_requested" class="badge amber">正在提前结束</span>
-      <button v-else-if="live.remaining_nodes" class="btn btn-secondary" :disabled="busy || !live.can_finish"
-        @click="confirming = live.run_id">提前结束并发布</button>
+      <span v-if="live.cancel_requested" class="hint">本轮不发布，保留当前订阅</span>
+      <div v-else class="actions ml-auto flex-wrap items-center">
+        <span v-if="live.finish_requested" class="badge amber">正在提前结束</span>
+        <button v-else-if="live.remaining_nodes" class="btn btn-secondary" :disabled="busy || !live.can_finish"
+          @click="confirming = live.run_id">提前结束并发布</button>
+        <button v-if="live.can_cancel" class="btn danger" :disabled="busy" title="立即停止本轮，不发布新结果，保留当前订阅"
+          @click="stopRun('cancel', live.run_id)">终止本次任务</button>
+      </div>
     </div>
     <p v-if="live.total_nodes" class="hint mt-2">
       <span v-if="live.connectivity_samples != null">已采样 {{ live.connectivity_samples }} 次 · </span>
@@ -102,7 +108,7 @@ function masked(value: string) {
     <p class="hint mt-2">若没有合格节点或校验失败，将保留当前订阅。下轮仍按计划完整检测。</p>
     <template #footer>
       <button class="btn btn-secondary" :disabled="busy" @click="confirming = undefined">继续检测</button>
-      <button class="btn btn-primary" :disabled="busy" @click="finishRun">确认提前结束</button>
+      <button class="btn btn-primary" :disabled="busy" @click="stopRun('finish', confirming)">确认提前结束</button>
     </template>
   </BaseDialog>
   <section class="panel addresses">

@@ -1,4 +1,5 @@
 """Thread-safe live progress. Estimates are advisory, never schedule deadlines."""
+import asyncio
 import secrets
 import threading
 import time
@@ -47,6 +48,8 @@ class RunProgress:
         self.check_started = None
         self.run_id = secrets.token_hex(12)
         self.finish_requested = threading.Event()
+        self.cancel_requested = threading.Event()
+        self.interrupt = None
         self.checking = False
         self.total_nodes = 0
         self.completed_nodes = 0
@@ -54,7 +57,33 @@ class RunProgress:
 
     def _can_finish(self):
         return (self.checking and 0 < self.completed_nodes < self.total_nodes
-                and not self.finish_requested.is_set())
+                and not self.finish_requested.is_set() and not self.cancel_requested.is_set())
+
+    def request_cancel(self, run_id):
+        with self.lock:
+            if run_id != self.run_id or not self.interrupt or self.cancel_requested.is_set():
+                return False
+            self.cancel_requested.set()
+            interrupt = self.interrupt
+        interrupt()
+        return True
+
+    async def run_step(self, work, interrupt=None):
+        task = asyncio.ensure_future(work)
+        with self.lock:
+            self.interrupt = interrupt or task.cancel
+        try:
+            result = await task
+        except (asyncio.CancelledError, Exception):
+            if not self.cancel_requested.is_set():
+                raise
+            raise RunCancelled() from None
+        finally:
+            with self.lock:
+                self.interrupt = None
+        if self.cancel_requested.is_set():
+            raise RunCancelled()
+        return result
 
     def request_finish(self, run_id):
         with self.lock:
@@ -101,14 +130,21 @@ class RunProgress:
                 estimated = self.previous["duration_seconds"] * (self.rounds + 1) / (self.previous.get("connectivity_rounds", 2) + 1)
                 estimated *= self.previous.get("purity_workers", 1) / self.workers
                 basis = "参考上一轮耗时与并发数"
-            finishing = self.finish_requested.is_set()
-            if finishing:
+            cancelled = self.cancel_requested.is_set()
+            finishing = self.finish_requested.is_set() and not cancelled
+            if finishing or cancelled:
                 estimated = None
+            phase = "正在等待当前节点完成" if finishing and self.checking else self.phase
             return {"elapsed_seconds": round(elapsed, 1), "run_id": self.run_id,
+                    "can_cancel": self.interrupt is not None and not cancelled, "cancel_requested": cancelled,
                     "total_nodes": self.total_nodes, "completed_nodes": self.completed_nodes,
                     "connectivity_samples": self.samples if self.rounds else None,
                     "remaining_nodes": self.total_nodes - self.completed_nodes,
                     "can_finish": self._can_finish(), "finish_requested": finishing,
                     "estimated_total_seconds": round(max(elapsed, estimated), 1) if estimated is not None else None,
-                    "estimate_basis": basis, "phase": "正在等待当前节点完成" if finishing and self.checking else self.phase,
+                    "estimate_basis": basis, "phase": "正在终止本次任务" if cancelled else phase,
                     "completed_units": self.done, "total_units": self.total}
+
+
+class RunCancelled(Exception):
+    pass

@@ -64,6 +64,64 @@ class ExitOnlyTests(unittest.TestCase):
         self.fetch.return_value = copy.deepcopy(proxies)
         return asyncio.run(pipeline.run_pipeline(self.cfg, pipeline.ServiceState(), manual=True))
 
+    def test_cancel_interrupts_worker_and_preserves_previous_run(self):
+        previous = {"ok": True, "proxies_out": 42}
+        state = pipeline.ServiceState(last_run=previous)
+        self.fetch.return_value = [node(1)]
+        started = threading.Event()
+        interrupted = threading.Event()
+
+        def sample(channel, proxy):
+            channel.proc.terminate.side_effect = interrupted.set
+            started.set()
+            interrupted.wait(5)
+            return stable("1.1.1.1")
+
+        self.samples.side_effect = sample
+
+        async def exercise():
+            task = asyncio.create_task(pipeline.run_pipeline(self.cfg, state, manual=True))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            run_id = state.progress.run_id
+            with patch.object(web, "STATE", state):
+                with self.assertRaises(web.HTTPException) as stale:
+                    await web.api_cancel_run(run_id + "old")
+                self.assertEqual(stale.exception.status_code, 409)
+                self.assertTrue(state.progress.snapshot()["can_cancel"])
+                await web.api_cancel_run(run_id)
+                self.assertTrue(interrupted.is_set())
+                self.assertFalse(state.progress.snapshot()["can_finish"])
+                with self.assertRaises(web.HTTPException):
+                    await web.api_cancel_run(run_id)
+            self.assertTrue((await task)["cancelled"])
+
+        asyncio.run(exercise())
+        self.score.assert_not_called()
+        self.write.assert_not_called()
+        self.assertIs(state.last_run, previous)
+        self.assertFalse(state.running)
+        self.assertFalse(state.lock.locked())
+        self.assertTrue(state.next_run)
+
+    def test_cancel_during_fetch_leaves_scheduler_task_alive(self):
+        state = pipeline.ServiceState()
+
+        async def fetch(*args):
+            self.assertTrue(state.progress.request_cancel(state.progress.run_id))
+            await asyncio.sleep(5)
+
+        self.fetch.side_effect = fetch
+
+        async def exercise():
+            result = await pipeline.run_pipeline(self.cfg, state, manual=True)
+            self.assertTrue(result["cancelled"])
+            self.assertFalse(state.running)
+            self.assertFalse(state.progress.snapshot()["can_cancel"])
+
+        asyncio.run(asyncio.wait_for(exercise(), 2))
+        self.start.assert_not_called()
+        self.write.assert_not_called()
+
     def test_default_and_strict_saved_switch(self):
         self.assertTrue(Config.load(self.cfg.path).connectivity_enabled)
         self.cfg.data.pop("connectivity_enabled")

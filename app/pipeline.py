@@ -79,7 +79,7 @@ from app.schedule import in_execution_window, next_execution, normalize_next_run
 from app.score_cache import cache_counts
 from app.processes import run_process, STOPPING
 from app.runtime import subscription_url
-from app.progress import RunProgress
+from app.progress import RunCancelled, RunProgress
 from app.output_names import append_ipv4_names
 
 log = logging.getLogger(__name__)
@@ -481,9 +481,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
         async with make_client(timeout=60, cfg=cfg) as client:
             # Sources are fetched concurrently (one slow airport no
             # longer serializes the rest); results keep config order.
-            results = await asyncio.gather(
+            results = await state.progress.run_step(asyncio.gather(
                 *(fetch_subscription(s["url"], client) for s in subs),
-                return_exceptions=True)
+                return_exceptions=True))
             fetched: list[tuple[str, list[dict]]] = []
             failed: list[dict] = []
             for s, res in zip(subs, results):
@@ -539,7 +539,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
 
             step = "fetch-ini"
             step_timer.start(step)
-            ini_text = await fetch_text(cfg.ini_url, client)
+            ini_text = await state.progress.run_step(fetch_text(cfg.ini_url, client))
             step = "prefilter"
             step_timer.start(step)
             ini = parse_ini(ini_text)
@@ -592,7 +592,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             checker.progress = state.progress.update
             checker.finish_requested = state.progress.finish_requested
             try:
-                purity = await asyncio.to_thread(checker.check_all, to_test)
+                purity = await state.progress.run_step(asyncio.to_thread(checker.check_all, to_test),
+                                                       checker.cancel)
             finally:
                 state.progress.end_checks()
                 if isinstance(checker.summary, dict):
@@ -708,7 +709,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             state.progress.update(phase="生成分组与规则")
             # Remote conversion fetches an external URL rather than ordered.
             # Filtering must consume this round's actual eligible nodes.
-            doc, cstats = await converter_mod.convert(ordered, ini_text, client)
+            doc, cstats = await state.progress.run_step(converter_mod.convert(ordered, ini_text, client))
             report["conversion_mode"] = "local_verified"
             report.update(cstats)
 
@@ -743,7 +744,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step = "output-names"
             step_timer.start(step)
             state.progress.update(phase="补充 IPv4 与校验输出")
-            report.update(await append_ipv4_names(doc, purity))
+            report.update(await state.progress.run_step(append_ipv4_names(doc, purity)))
             for proxy in doc['proxies']:
                 record = purity.get(dedup_key(proxy), {})
                 if not record.get('fixed_exit') or not proxy['name'].endswith(' ' + record['exit_ip']):
@@ -770,6 +771,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
         report["ok"] = True
         report["duration_seconds"] = round(time.time() - started, 1)
         report["finished_at"] = _now_cst()
+    except RunCancelled:
+        log.info("pipeline cancelled by administrator at %s", step)
+        return {"ok": False, "cancelled": True}
     except FetchError as e:
         report.update({"ok": False, "failed_step": e.step,
                        "error": e.reason, "finished_at": _now_cst(),
@@ -785,11 +789,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
         report["step_timings"] = step_timer.snapshot()
         state.running = False
         state.lock.release()
-        state.last_run = report
-        if not report["ok"]:
-            state.last_error = f"{report.get('failed_step')}: {report.get('error')}"
-        else:
-            state.last_error = ""
+        if not state.progress.cancel_requested.is_set():
+            state.last_run = report
+            state.last_error = "" if report["ok"] else f"{report.get('failed_step')}: {report.get('error')}"
         state.next_run = next_execution(live_cfg)
         report["interval_seconds"] = live_cfg.interval_seconds
         report["execution_start"] = live_cfg.data.get("execution_start", "08:00")

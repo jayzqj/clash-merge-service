@@ -145,6 +145,17 @@ describe('运行概览与报告', () => {
     expect(wrapper.text()).not.toContain('连通性')
   })
 
+  it('首个节点完成前也能一键终止当前轮次，不请求发布', async () => {
+    status.value = { ...idle(), running: true, current_run: {
+      phase: '检测中', completed_units: 0, total_units: 100, elapsed_seconds: 1, estimate_basis: '',
+      total_nodes: 50, completed_nodes: 0, remaining_nodes: 50, can_cancel: true, run_id: 'round2'
+    } }
+    await nextTick()
+    await click('终止本次任务')
+    expect(submit).toHaveBeenCalledWith('/api/run/cancel?run_id=round2', 'POST', undefined)
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
+
   it('显示节点进度并在确认后只结束指定轮次', async () => {
     status.value = { ...idle(), running: true, current_run: {
       phase: '评分', completed_units: 80, total_units: 100, elapsed_seconds: 20, estimate_basis: '',

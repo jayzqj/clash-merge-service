@@ -180,6 +180,8 @@ export interface Status {
     connectivity_samples?: number | null
     remaining_nodes?: number
     can_finish?: boolean
+    can_cancel?: boolean
+    cancel_requested?: boolean
     finish_requested?: boolean
   }
 }
