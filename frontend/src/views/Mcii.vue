@@ -39,13 +39,42 @@ type Reply = {confirm?: string; rows?: {line: number; name: string; id: string; 
 const tabs = ['节点列表', '账号管理', '同步设置', '任务记录', '国家管理']
 const taskActions = [
   {mode: 'sync', help: '按同步范围拉取源站节点，只刷新列表，不改订阅。'},
-  {mode: 'generate', help: '用已有列表按国家目标分配节点，确认预览后更新订阅。'},
-  {mode: 'both', help: '先同步节点，再预览分配结果，确认后更新订阅。'}
+  {mode: 'generate', help: '用已有列表按国家目标分配节点，确认预览后更新订阅并保存订阅源。不会立即启动检测。'},
+  {mode: 'both', help: '先同步节点，再按国家目标分配。确认预览后更新订阅并保存订阅源。不会立即启动检测。'}
 ]
+const activeHelp = ref('')
+const helpPosition = ref({})
+const helpBelow = ref(false)
+let pinned = false
+function closeHelp() {
+  activeHelp.value = ''
+  pinned = false
+}
+function dismissOutside(event: Event) {
+  if (!(event.target instanceof Element && event.target.closest('.task-help'))) closeHelp()
+}
+function showHelp(mode: string, event: Event, pin = false) {
+  if (activeHelp.value === mode && pinned) {
+    if (pin) closeHelp()
+    return
+  }
+  const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const width = Math.min(264, window.innerWidth - 24)
+  const center = anchor.left + anchor.width / 2
+  const left = Math.max(12, Math.min(center - width / 2, window.innerWidth - width - 12))
+  helpBelow.value = anchor.top < 130
+  helpPosition.value = {width: `${width}px`, left: `${left - anchor.left}px`, '--arrow': `${center - left}px`}
+  activeHelp.value = mode
+  pinned = pin
+}
+function escapeHelp(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeHelp()
+}
 const labels: Record<string,string> = { sync: '同步节点', generate: '生成订阅', both: '一键同步并生成',
   running: '执行中', queued: '排队中', failed: '有异常', finished: '已完成', paused: '已暂停',
   review: '待确认', cancelled: '已取消', skipped: '已跳过', keep: '强制保留', exclude: '排除', normal: '普通' }
 const tab = ref(0)
+watch(tab, closeHelp)
 const data = ref<Model>()
 const busy = ref(false)
 const failure = ref('')
@@ -97,12 +126,22 @@ async function load() {
   } catch (error) { failure.value = errorText(error) }
 }
 onMounted(() => {
+  document.addEventListener('pointerdown', dismissOutside)
+  document.addEventListener('focusin', dismissOutside)
+  document.addEventListener('keydown', escapeHelp)
+  window.addEventListener('resize', closeHelp)
   load()
   timer = window.setInterval(() => {
     if (!busy.value && !document.hidden) load()
   }, 5000)
 })
-onUnmounted(() => window.clearInterval(timer))
+onUnmounted(() => {
+  window.clearInterval(timer)
+  document.removeEventListener('pointerdown', dismissOutside)
+  document.removeEventListener('focusin', dismissOutside)
+  document.removeEventListener('keydown', escapeHelp)
+  window.removeEventListener('resize', closeHelp)
+})
 async function run(action: string, body: object = {}) {
   if (busy.value) return
   busy.value = true
@@ -196,13 +235,21 @@ async function copy() {
           <strong>{{ nodes.length }} 个出口</strong>
           <span class="hint">同步范围 {{ data.settings.countries.map(countryLabel).join('、') || '尚未设置' }}</span>
           <button class="text-link mr-auto" @click="tab = 2">修改范围</button>
-          <span class="hint">生成订阅后只保存订阅源，不会立即启动检测。</span>
-        </div>
-        <div class="task-actions">
           <div v-for="{mode,help} in taskActions" :key="mode" class="task-action">
-            <button class="btn" :aria-describedby="`mcii-help-${mode}`"
+            <button class="btn"
               :class="mode === 'both' ? 'btn-primary' : 'btn-secondary'" @click="run('start',{mode})">{{ labels[mode] }}</button>
-            <span :id="`mcii-help-${mode}`">{{ help }}</span>
+            <span class="task-help" @pointerenter="$event.pointerType === 'mouse' && showHelp(mode, $event)"
+              @pointerleave="!pinned && activeHelp === mode && closeHelp()">
+              <button type="button" :aria-label="`${labels[mode]}说明`" :aria-expanded="activeHelp === mode"
+                :aria-controls="`mcii-help-${mode}`" :aria-describedby="`mcii-help-${mode}`"
+                @focus="showHelp(mode, $event)" @click="showHelp(mode, $event, true)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9.5"/><path d="M9.3 9a2.8 2.8 0 1 1 4.3 2.4c-1.1.7-1.6 1.1-1.6 2.1M12 17h.01"/>
+                </svg>
+              </button>
+              <span v-show="activeHelp === mode" role="tooltip" :id="`mcii-help-${mode}`"
+                :class="{below:helpBelow}" :style="helpPosition">{{ help }}</span>
+            </span>
           </div>
         </div>
         <div class="filters">
@@ -363,15 +410,15 @@ async function copy() {
 </template>
 <style scoped>
 .actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px; font-size:14px }
-.task-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; padding:12px 0; border-block:1px solid #e5ebf2 }
-.task-action { display:flex; align-items:center; gap:12px; color:#52647b; font-size:13px; line-height:1.55 }
-.task-action button { flex:none }
-@media (max-width:1220px) { .task-action { flex-direction:column; align-items:flex-start; gap:6px } }
-@media (max-width:720px) {
-  .task-actions { grid-template-columns:1fr; gap:12px }
-  .task-action { display:grid; grid-template-columns:136px 1fr; align-items:center; gap:10px }
-  .task-action button { padding-inline:6px; font-size:13px }
-}
+.task-action { display:inline-flex; align-items:center; gap:2px }
+.task-help { position:relative; display:inline-flex }
+.task-help button { display:grid; place-items:center; width:28px; height:32px; color:#74869a; border-radius:8px }
+.task-help button:hover,.task-help button[aria-expanded=true] { color:var(--green); background:#edf7f3 }
+.task-help [role=tooltip] { position:absolute; z-index:40; background:#223349; border-radius:9px; color:white; font-size:13px; line-height:1.65; padding:10px 13px; box-shadow:0 5px 18px #0c213026 }
+.task-help [role=tooltip]::after { content:''; position:absolute; left:var(--arrow); top:100%; transform:translate(-50%,-50%) rotate(45deg); width:9px; height:9px; background:inherit }
+.task-help [role=tooltip]:not(.below) { bottom:100% }
+.task-help .below { top:100% }
+.task-help [role=tooltip].below::after { top:0 }
 .filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(140px,44%),1fr)); gap:10px }
 .filters > * { min-width:0 }
 label:not(.field) { display:inline-flex; align-items:center; gap:6px }
