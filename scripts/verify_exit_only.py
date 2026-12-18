@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import secrets
 import socket
 import sys
 import tempfile
@@ -52,13 +53,9 @@ class LocalProxy(BaseHTTPRequestHandler):
 def local_ports():
     for attempt in range(32):
         with ExitStack() as sockets:
-            first = sockets.enter_context(socket.socket())
-            first.bind(("127.0.0.1", 0))
-            base = first.getsockname()[1]
-            if base > 65532:
-                continue
+            base = 16000 + secrets.randbelow(14000)
             try:
-                for port in range(base + 1, base + 4):
+                for port in range(base, base + 4):
                     sockets.enter_context(socket.socket()).bind(("127.0.0.1", port))
             except OSError:
                 continue
@@ -116,6 +113,12 @@ def verify(binary):
                       "exit requests", sum(server.counts["exit"] for server in servers),
                       "elapsed seconds", round(elapsed, 3), flush=True)
                 if not enabled:
+                    servers[-1].counts.clear()
+                    single = checker._run_stage(proxies[-1:], {"name": "fixture-front", "type": "direct"})
+                    checker.exit_history.verify(proxies[-1:], single)
+                    assert single[dedup_key(proxies[-1])]["exit_ip"] == servers[-1].answer.decode()
+                    assert servers[-1].counts == {"exit": 6}
+                    print("PASS", "single node, main listener only", flush=True)
                     verify_fallback(checker, proxies[4:], servers[4:])
 
 

@@ -386,8 +386,8 @@ class MihomoChecker:
                               headers={"Authorization": f"Bearer {self.controller_secret}"},
                               trust_env=False)
                 if r.status_code == 200:
-                    for lane in self.exit_lanes:
-                        lane.check_listener()
+                    if self.exit_only:
+                        self._wait_for_exit_listeners()
                     return True
             except httpx.HTTPError:
                 pass
@@ -395,6 +395,23 @@ class MihomoChecker:
         log.warning("purity: mihomo controller did not come up")
         self.stop()
         return False
+
+    def _wait_for_exit_listeners(self):
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", self.mixed_port), timeout=2) as probe:
+                    probe.sendall(b"\x05\x01\x00")
+                    with probe.makefile("rb") as stream:
+                        if stream.read(2) != b"\x05\x00":
+                            raise RuntimeError("检测内核主入口响应异常")
+                for lane in self.exit_lanes:
+                    lane.check_listener()
+                return
+            except ConnectionRefusedError as error:
+                if (self._stage_aborted() or self.proc.poll() is not None
+                        or time.monotonic() >= deadline or STOPPING.wait(0.05)):
+                    raise RuntimeError("出口复核入口未就绪，已停止本轮检测") from error
 
     def stop(self) -> None:
         try:

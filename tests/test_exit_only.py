@@ -5,7 +5,7 @@ import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -138,6 +138,34 @@ class ExitOnlyTests(unittest.TestCase):
             stream.read.side_effect = [b"\x05\x00"]
             with self.assertRaisesRegex(RuntimeError, "未启用身份验证"):
                 lane.check_listener()
+
+    def test_controller_can_be_ready_before_main_port_and_exit_lanes(self):
+        self.checker.proc = Mock()
+        self.checker.proc.poll.return_value = None
+        listener = MagicMock()
+        listener.__enter__.return_value.makefile.return_value.__enter__.return_value.read.return_value = b"\x05\x00"
+        lane = Mock()
+        lane.check_listener.side_effect = [ConnectionRefusedError(), None]
+        self.checker.exit_lanes = [lane]
+        with patch("app.purity.socket.create_connection", side_effect=[ConnectionRefusedError(), listener, listener]), \
+             patch("app.purity.STOPPING.wait", return_value=False) as pause:
+            self.checker._wait_for_exit_listeners()
+            self.assertEqual(pause.call_count, 2)
+            self.assertEqual(lane.check_listener.call_count, 2)
+            lane.check_listener.side_effect = RuntimeError("身份验证失败")
+            with patch("app.purity.socket.create_connection", return_value=listener), \
+                 self.assertRaisesRegex(RuntimeError, "身份验证失败"):
+                self.checker._wait_for_exit_listeners()
+            self.assertEqual(pause.call_count, 2)
+
+    def test_unavailable_single_node_listener_stops_at_deadline(self):
+        self.checker.proc = Mock()
+        self.checker.proc.poll.return_value = None
+        with patch("app.purity.socket.create_connection", side_effect=ConnectionRefusedError()), \
+             patch("app.purity.time.monotonic", side_effect=[0.0, 4.0]), \
+             self.assertRaisesRegex(RuntimeError, "出口复核入口未就绪"):
+            self.checker._wait_for_exit_listeners()
+        self.samples.assert_not_called()
 
     def test_both_modes_stop_on_trace_conflict_and_share_a_retried_score(self):
         self.cfg.data.update(purity_enabled=True, purity_filter_enabled=True, purity_threshold=15)
