@@ -274,14 +274,14 @@ async function copy() {
           <button class="text-link" :disabled="!selected.size" @click="copy">复制出口 IP</button>
         </div>
         <div class="overflow-x-auto"><table class="w-full">
-          <thead><tr><th>节点 / 协议</th><th>出口 IP / 地区</th><th>国家</th><th>延迟</th><th>来源</th><th>最近检测</th><th>所属账号</th><th>规则</th></tr></thead>
+          <thead><tr><th>国家</th><th>节点 / 协议</th><th>出口 IP / 地区</th><th>延迟</th><th>来源</th><th>最近检测</th><th>所属账号</th><th>规则</th></tr></thead>
           <tbody><tr v-for="node in visible" :key="node.exit_ip">
-            <td><label><input v-model="selected" type="checkbox" :value="node.exit_ip"> {{ node.name }}</label><small>{{ node.type }}</small></td>
-            <td><span class="whitespace-nowrap">{{ node.exit_ip }}</span><small>{{ node.region }}</small></td>
             <td><span class="inline-flex items-center gap-2 whitespace-nowrap">
               <img v-if="flag(node.country)" :src="flag(node.country)" width="20" height="15" alt="" class="rounded-sm">
               {{ countryLabel(node.country) || '—' }}
             </span></td>
+            <td class="node-name"><label><input v-model="selected" type="checkbox" :value="node.exit_ip"> {{ node.name }}</label><small>{{ node.type }}</small></td>
+            <td><span class="whitespace-nowrap">{{ node.exit_ip }}</span><small>{{ node.region }}</small></td>
             <td>{{ node.latency_ms ?? '—' }} ms</td><td>{{ node.sources.map(source => source.name).join('、') }}</td>
             <td class="whitespace-nowrap">{{ checkedTime(node.last_checked_at) }}</td><td>{{ owner(node) }}</td><td>{{ labels[rule(node)] }}</td>
           </tr></tbody>
@@ -379,7 +379,7 @@ async function copy() {
 .filters > * { min-width:0 }
 label:not(.field) { display:inline-flex; align-items:center; gap:6px }
 td, th { padding:12px 16px; text-align:left; font-size:13px; border-bottom:1px solid #e9eef4; min-width:110px }
-td:first-child { min-width:200px }
+td.node-name { min-width:200px }
 td { overflow-wrap:anywhere }
 small { display:block; color:var(--muted) }
 summary { cursor:pointer }

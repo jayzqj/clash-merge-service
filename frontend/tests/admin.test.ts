@@ -69,7 +69,9 @@ describe('MCII 节点管理', () => {
       settings:{times:[]}, protocols:['ss'], visible_countries:['US'], countries:[{code:'US',name:'美国'}]}
     request.mockResolvedValueOnce(json(model))
     await visit('mcii')
-    expect(wrapper.get('tbody td:nth-child(3)').text()).toBe('美国(US)')
+    expect(wrapper.get('thead th:first-child').text()).toBe('国家')
+    expect(wrapper.get('tbody td:first-child').text()).toBe('美国(US)')
+    expect(wrapper.get('tbody td:nth-child(2) input').attributes('type')).toBe('checkbox')
     expect(wrapper.get('tbody').text()).toContain('2026/12/18 10:57:35')
     expect(wrapper.get('.country-stats').text()).toContain('3 去重前→1 去重后')
     expect(wrapper.text()).toContain('上次同步完成 2026-12-18 12:02:03')
