@@ -14,7 +14,8 @@ import SourceApi from './SourceApi.vue'
 const props = defineProps<{ config: Config }>()
 const columns = [
   { key: 'name', label: '订阅名称' }, { key: 'type', label: '来源类型' },
-  { key: 'preview', label: '来源摘要' }, { key: 'updated', label: '更新时间' }, { key: 'enabled', label: '启用状态' },
+  { key: 'preview', label: '来源摘要' }, { key: 'node_count', label: '节点数量' },
+  { key: 'updated', label: '更新时间' }, { key: 'enabled', label: '启用状态' },
   { key: 'actions', label: '操作' }
 ]
 const query = ref('')
@@ -59,6 +60,18 @@ const preview = computed(() => {
 })
 const loading = ref(false)
 const pending = ref(false)
+const counting = ref(false)
+async function refreshCounts() {
+  if (counting.value) return
+  counting.value = true
+  try {
+    const result = await api<{updated: number; failed: number}>('subscriptions/refresh-counts', 'POST', {})
+    await refresh()
+    notify(`已更新 ${result.updated} 个订阅源的节点数量` +
+      (result.failed ? `，${result.failed} 个读取失败，保留上次结果` : ''), result.failed ? 'info' : 'success')
+  } catch (error) { notify(errorText(error), 'error') }
+  finally { counting.value = false }
+}
 const failure = ref('')
 let requestId = 0
 const sourcePath = (id: string) => `subscriptions/${encodeURIComponent(id)}`
@@ -91,8 +104,8 @@ async function open(action: Mode, item?: Source) {
   try {
     const full = await api<Source>(sourcePath(item.id))
     if (request !== requestId) return
-    target.value = full
-    name.value = full.name || ''
+    target.value = { ...full, managed_name: item.managed_name }
+    name.value = (item.managed_name ? item.name : full.name) || ''
     url.value = full.url
   } catch (error) {
     if (request !== requestId) return
@@ -127,7 +140,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
       message = resultText(await api(path, 'PATCH', { enabled: !source?.enabled }), source?.enabled ? '已停用' : '已启用')
     } else {
       const patch: {name?: string; url?: string} = {}
-      if (name.value.trim() !== (source?.name || '')) patch.name = name.value.trim()
+      if (!source?.managed_name && name.value.trim() !== (source?.name || '')) patch.name = name.value.trim()
       if (content !== source?.url.trim()) patch.url = content
       if (!Object.keys(patch).length) return reset()
       const result = await api(path, 'PATCH', patch)
@@ -152,6 +165,7 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
   <div class="page-title">
     <div class="flex items-center gap-3"><h1>订阅源</h1><span class="hint">{{ enabled }} / {{ sources.length }} 已启用</span></div>
     <div class="actions">
+      <button class="btn btn-secondary" :disabled="counting || !enabled" @click="refreshCounts">{{ counting ? '正在读取节点…' : '刷新节点数量' }}</button>
       <button class="btn btn-secondary" :disabled="pending" @click="open('api')"><Icon name="book" size="sm" />API 文档</button>
       <button class="btn btn-primary" :disabled="pending" @click="open('add')"><Icon name="plus" size="sm" />新增订阅</button>
     </div>
@@ -170,6 +184,9 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
         <span class="badge" :class="row.source_kind === 'nodes' ? 'violet' : 'blue'">{{ row.source_kind === 'nodes' ? '本地节点' : '远程订阅' }}</span>
       </template>
       <template #cell-preview="{ row }"><span class="hint">{{ summary(row) }}</span></template>
+      <template #cell-node_count="{ row }">
+        <strong class="tabular-nums" :title="row.node_count == null ? '暂无统计，刷新后查看' : '最近一次成功读取的节点总数，未去重或筛选'">{{ row.node_count ?? '—' }}</strong>
+      </template>
       <template #cell-updated="{ row }"><span class="hint tabular-nums">{{ row.updated_at || '—' }}</span></template>
       <template #cell-enabled="{ row }">
         <Toggle :model-value="row.enabled" :disabled="pending" :aria-label="`${row.enabled ? '停用' : '启用'} ${row.name || row.id}`"
@@ -193,7 +210,8 @@ async function mutate(action: 'add' | 'edit' | 'delete' | 'toggle', source?: Sou
       <pre class="code mt-3" tabindex="0">{{ preview }}</pre>
     </div>
     <div v-else class="space-y-4">
-      <label class="field">订阅名称<input v-model="name" placeholder="选填，最多 100 个字符" maxlength="100" :disabled="pending" autocomplete="off" /></label>
+      <label class="field">订阅名称<input v-model="name" placeholder="选填，最多 100 个字符" maxlength="100" :disabled="pending || target?.managed_name" autocomplete="off" /></label>
+      <p v-if="target?.managed_name" class="hint">订阅名称随 MCII 账号邮箱自动更新。</p>
       <label class="field">订阅链接或节点配置
         <textarea v-model="url" :disabled="pending" rows="7" maxlength="1048576" spellcheck="false" autocomplete="off"
           :placeholder="mode === 'edit' ? '填写单个来源的完整内容' : '粘贴订阅链接、节点分享链接、YAML、JSON 或 Base64'"></textarea>

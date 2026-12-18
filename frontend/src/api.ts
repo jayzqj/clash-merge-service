@@ -1,4 +1,6 @@
 export interface Source {
+  node_count?: number
+  managed_name?: boolean
   updated_at?: string
   id: string
   name?: string

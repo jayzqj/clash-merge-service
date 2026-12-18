@@ -516,6 +516,16 @@ describe('运行概览与报告', () => {
 describe('订阅源管理', () => {
   beforeEach(() => visit('sources'))
 
+  it('节点数量区分零和未知，刷新只请求计数', async () => {
+    Object.assign(config.subscriptions[0], {node_count: 0})
+    Object.assign(config.subscriptions[1], {node_count: 200})
+    submit.mockReturnValueOnce(json({updated:2, failed:0}))
+    await click('刷新节点数量')
+    expect(submit).toHaveBeenCalledWith('/api/subscriptions/refresh-counts', 'POST', {})
+    const counts = wrapper.findAll('td[data-label="节点数量"]').map(cell => cell.text())
+    expect(counts.slice(0, 3)).toEqual(['0', '200', '—'])
+  })
+
   it('显示更新时间，新增 MCII 订阅直接保存', async () => {
     expect(wrapper.text()).toContain('更新时间')
     expect(wrapper.text()).not.toMatch(/跟随来源|MCII 查重/)

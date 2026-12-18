@@ -42,7 +42,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.config import Config, MAX_SKIP_KEYWORDS
 from app.fixed_exit import ExitHistory
 from app.names import CC_TO_CN
-from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
+from app.pipeline import ServiceState, load_state, persist_state, reschedule, run_pipeline, scheduler_loop
+from app.fetcher import FetchError, fetch_subscription, make_client
 from app.purity_diagnostics import issue_reasons, issue_summary
 from app.purity_history import change_score_cache, score_page
 from app.schedule import in_execution_window, now_cst
@@ -423,12 +424,23 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
     view = _cfg().public_view()
     if summary:
         manager = getattr(app.state, 'mcii', None)
-        updates = {account['local']: account['updated'] for account in manager.accounts.values()
-                   if account.get('local') and account.get('updated')} if manager and manager.cfg is _cfg() else {}
+        accounts = {account['local']: account for account in manager.accounts.values()
+                    if account.get('local')} if manager and manager.cfg is _cfg() else {}
         for source in view.get('subscriptions', []):
-            if source.get('id') in updates:
-                source.setdefault('updated_at', updates[source['id']])
             value = source.get('url', '')
+            account = accounts.get(source['id']) if mcii.fingerprint(value) else None
+            updated = account.get('updated') if account else None
+            count = _state().source_count(source, updated or '')
+            if account:
+                manager.name_source(account, source)
+                source['managed_name'] = bool(account.get('email'))
+                if updated:
+                    source.setdefault('updated_at', updated)
+                    if count is None and not account.get('paused'):
+                        count = next((item['count'] for item in account['items']
+                                      if item['id'] == account.get('remote')), None)
+            if count is not None:
+                source['node_count'] = count
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
             source['url'] = value[:160] + ('…' if len(value) > 160 else '')
     view["available_countries"] = CC_TO_CN
@@ -800,6 +812,30 @@ async def mcii_preview(body: MciiPreview, _user: str = Depends(_check_auth)):
     return result
 
 
+@app.post('/api/subscriptions/refresh-counts')
+async def refresh_source_counts(_user: str = Depends(_check_auth)):
+    cfg, state = _cfg(), _state()
+    sources = [dict(row) for row in cfg.enabled_subscriptions]
+    limit = asyncio.Semaphore(5)
+    async with make_client(timeout=15, cfg=cfg) as client:
+        client.merge_min_nodes = 0
+
+        async def count_nodes(source):
+            async with limit:
+                try:
+                    nodes = await fetch_subscription(source['url'], client, timeout=15)
+                except FetchError:
+                    return False
+                if not any(row['id'] == source['id'] and row['url'] == source['url'] for row in cfg.subscriptions):
+                    return False
+                state.record_count(source, len(nodes))
+                return True
+
+        results = await asyncio.gather(*(count_nodes(source) for source in sources))
+    persist_state(cfg, state)
+    return {'updated': sum(results), 'failed': results.count(False)}
+
+
 @app.post("/api/subscriptions")
 async def api_add_subscription(body: SubscriptionIn,
                                _user: str = Depends(_check_subscription_api_auth)):
@@ -828,6 +864,9 @@ async def api_add_subscription(body: SubscriptionIn,
     sources = [{"id": cfg.new_subscription_id(), "url": url, "updated_at": updated,
                 "name": body.name.strip(), "enabled": True} for url in urls]
     cfg.data.setdefault("subscriptions", []).extend(sources)
+    if 'imported_nodes' in imported:
+        _state().record_count(sources[0], imported['imported_nodes'])
+        persist_state(cfg, _state())
     if updates:
         mcii.save(cfg, updates)
     cfg.save()
@@ -912,6 +951,9 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
                for s in cfg.subscriptions):
             raise HTTPException(status_code=400, detail="subscription already exists")
         target["url"] = url
+        if 'imported_nodes' in imported:
+            _state().record_count(target, imported['imported_nodes'])
+            persist_state(cfg, _state())
     managed = False
     if body.enabled is not None:
         target["enabled"] = body.enabled

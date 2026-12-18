@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -75,7 +76,7 @@ from app.purity import MihomoChecker
 from app.fixed_exit import CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, removed
 from app.purity_diagnostics import PurityCooldown, score_issues
 from app.purity_history import apply_history, filter_by_purity, published_scores
-from app.schedule import in_execution_window, next_execution, normalize_next_run
+from app.schedule import in_execution_window, next_execution, normalize_next_run, now_cst
 from app.score_cache import cache_counts
 from app.processes import run_process, STOPPING
 from app.runtime import subscription_url
@@ -146,6 +147,18 @@ class ServiceState:
     purity_cooldown: PurityCooldown = field(default_factory=PurityCooldown)
     cf_cooldown: PurityCooldown = field(default_factory=PurityCooldown)
     ig_cooldown: PurityCooldown = field(default_factory=PurityCooldown)
+    source_counts: dict = field(default_factory=dict)
+
+    def record_count(self, source, count):
+        self.source_counts[source['id']] = {
+            'url_hash': hashlib.sha256(source['url'].encode()).hexdigest(),
+            'count': count, 'time': now_cst().strftime('%Y-%m-%d %H:%M:%S')}
+
+    def source_count(self, source, since=''):
+        entry = self.source_counts.get(source['id'])
+        if entry and entry['time'] >= since and entry['url_hash'] == hashlib.sha256(source['url'].encode()).hexdigest():
+            return entry['count']
+        return None
 
     def status(self) -> dict:
         return {
@@ -170,6 +183,7 @@ def load_state(cfg: Config) -> ServiceState:
         state.last_run = raw.get("last_run")
         state.next_run = raw.get("next_run")
         state.runs_started = raw.get("runs_started", 0)
+        state.source_counts = raw.get('source_counts', {})
     except Exception:
         pass
     state.next_run = normalize_next_run(cfg, state.next_run)
@@ -183,6 +197,8 @@ def persist_state(cfg: Config, state: ServiceState) -> None:
         tmp.write_text(json.dumps({
             "last_run": state.last_run, "next_run": state.next_run,
             "runs_started": state.runs_started,
+            "source_counts": {row['id']: state.source_counts[row['id']] for row in cfg.subscriptions
+                              if row['id'] in state.source_counts},
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
     except Exception as e:  # noqa: BLE001 - state persistence is best-effort
@@ -500,6 +516,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     log.warning("fetch: source %s failed, skipping: %s", s.get("id"), reason)
                     continue
                 fetched.append((s.get("id", "?"), res))
+                state.record_count(s, len(res))
                 log.info("fetch: %s -> %d nodes", s.get("id"), len(res))
             report["sources_ok"] = len(fetched)
             report["sources_failed"] = failed

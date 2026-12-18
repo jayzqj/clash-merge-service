@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from app import web
 from app.config import Config, DEFAULTS
 from app.node_links import import_source, import_sources, MAX_SOURCE_LENGTH
-from app.pipeline import ServiceState
+from app.pipeline import ServiceState, load_state
 
 
 URLS = [f'https://sub.example.invalid/sub/{index}?token=fixture-{index}&flag=1'
@@ -89,6 +89,24 @@ class SubscriptionSourceApiTests(unittest.TestCase):
         self.client.headers['X-Requested-With'] = 'XMLHttpRequest'
         self.assertEqual(self.client.get('/api/config').status_code, 200)
         self.source_cookie = self.client.cookies.get(web.SUBSCRIPTION_API_COOKIE)
+
+    def test_refresh_counts_preserves_raw_total_and_schedule(self):
+        self.cfg.subscriptions.append(dict(id='disabled', url=URLS[0], enabled=False))
+        with patch.object(web, 'fetch_subscription', return_value=[NODE, NODE]) as fetch:
+            result = self.client.post('/api/subscriptions/refresh-counts')
+        self.assertEqual(result.json(), {'updated': 1, 'failed': 0})
+        fetch.assert_awaited_once()
+        rows = self.client.get('/api/config?summary=true').json()['subscriptions']
+        self.assertEqual(rows[0]['node_count'], 2)
+        self.assertNotIn('node_count', rows[1])
+        self.assertEqual(load_state(self.cfg).source_count(self.cfg.subscriptions[0]), 2)
+        with patch.object(web, 'fetch_subscription', side_effect=web.FetchError('fetch', 'offline')):
+            self.assertEqual(self.client.post('/api/subscriptions/refresh-counts').json()['failed'], 1)
+        self.assertEqual(self.state.source_count(self.cfg.subscriptions[0]), 2)
+        self.cfg.subscriptions[0]['url'] = URLS[1]
+        self.assertIsNone(self.state.source_count(self.cfg.subscriptions[0]))
+        self.start.assert_not_called()
+        self.schedule.assert_not_called()
 
     def test_save_batch_persists_all_and_preserves_schedule(self):
         for running in (False, True):

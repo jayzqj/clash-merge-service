@@ -63,9 +63,15 @@ class Manager:
                 'pending': [row['session'] for row in mcii.read(cfg).values() if row.get('session')]}}
         self.accounts = self.state['accounts']
         self.jobs = self.state['jobs']
+        renamed = False
         for account in self.accounts.values():
             if 'email' not in account:
                 account['name'] = '邮箱待刷新'
+            row = self.source(account)
+            if row and self.name_source(account, row):
+                renamed = True
+        if renamed:
+            self.cfg.save()
         for job in self.jobs:
             for detail in job.get('preview', {}).get('details', []):
                 detail['name'] = self.accounts.get(detail['id'], {}).get('name', '已移除账号')
@@ -90,6 +96,14 @@ class Manager:
     def source(self, account):
         return next((row for row in self.cfg.subscriptions if row['id'] == account.get('local')), None)
 
+    @staticmethod
+    def name_source(account, row):
+        email = (account.get('email') or '').strip()
+        if not email or not mcii.fingerprint(row['url']) or row.get('name') == 'mcii-' + email:
+            return False
+        row['name'] = 'mcii-' + email
+        return True
+
     def manual(self, account):
         row = self.source(account)
         return bool(row and not row.get('enabled', True) and not account.get('auto'))
@@ -109,6 +123,7 @@ class Manager:
                 row = {'id': self.cfg.new_subscription_id(), 'name': 'MCII · #' + account['id']}
                 self.cfg.data.setdefault('subscriptions', []).append(row)
             row.update(url=url, enabled=True)
+            self.name_source(account, row)
         elif row:
             row['enabled'] = False
         if row:
@@ -197,6 +212,8 @@ class Manager:
             raise ReviewError('该订阅源已关联其他账号')
         self.backup(key, item, True)
         self.accounts[key].update(remote=remote, local=row and row['id'], last=digest(selection(item)))
+        if row and self.name_source(self.accounts[key], row):
+            self.cfg.save()
 
     async def account_action(self, action, body):
         key = body['id']
@@ -281,6 +298,9 @@ class Manager:
             if identity['id'] != key:
                 raise ReviewError('账号身份发生变化')
             account.update(identity)
+            row = self.source(account)
+            if row and self.name_source(account, row):
+                self.cfg.save()
         except LoggedOut:
             account['valid'] = False
         except Exception:

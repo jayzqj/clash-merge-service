@@ -384,6 +384,18 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.manager.state['backups']['1']), 11)
         self.assertTrue(self.manager.state['backups']['1'][-1]['first'])
 
+    async def test_source_email_name_on_create_and_restart(self):
+        account = self.manager.accounts['1']
+        account.update(email='example@example.org', remote='11')
+        self.manager.local(account, mcii.ORIGIN + 'sub/sample')
+        self.assertEqual(self.cfg.subscriptions[0]['name'], 'mcii-example@example.org')
+        self.cfg.subscriptions[0]['name'] = 'legacy'
+        self.cfg.subscriptions.append(dict(id='other', name='other', url='https://example.org/sub'))
+        self.manager.save()
+        Manager(self.cfg)
+        sources = Config.load(self.cfg.path).subscriptions
+        self.assertEqual([source['name'] for source in sources], ['mcii-example@example.org', 'other'])
+
     async def test_manual_disable_and_rebind(self):
         self.cfg.data['subscriptions'] = [dict(id='source', name='old', enabled=True, url=mcii.ORIGIN + 'sub/sample')]
         await self.manager.action('takeover', dict(id='1', remote='11'))
