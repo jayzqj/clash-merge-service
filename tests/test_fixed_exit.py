@@ -4,9 +4,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import unquote
 
 from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
 from app.merge import dedup_key
+from app.converter import exclude_match_name
+from app.output_names import append_ipv4_names
+from app.v2rayn import share_link
 from app.notify import failure_text, send_wechat, success_text
 from app.config import Config, DEFAULTS
 from app.purity import MihomoChecker
@@ -65,6 +69,22 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         for samples in ([], [first], [first, [None] * 3], [first, [None, '1.1.1.1', '8.8.8.8']],
                         [first, ['10.0.0.1', '1.1.1.1', None]]):
             self.assertEqual(self.verify(samples)['exit_rejection'], UNKNOWN)
+
+    async def test_rotation_names_follow_history_and_group_references(self):
+        self.node.update(name='5% 🇺🇸 美国 sample', type='socks5')
+        self.cfg.data = {'exit_policy': 'any'}
+        stable = [['8.8.8.8'] * 3] * 2
+        for samples, marker in [(stable, ''), ([stable[0], ['8.8.8.9'] * 3], '🔄 '),
+                                (stable, '🔄 '), ([['1.1.1.1'] * 3] * 2, '⚠️ '), (stable, '⚠️ ')]:
+            record = self.verify(samples)
+            group = {'name': 'group', 'proxies': [self.node['name']]}
+            doc = {'proxies': [self.node], 'proxy-groups': [group]}
+            await append_ipv4_names(doc, {dedup_key(self.node): record})
+            expected = f"5% 🇺🇸 美国 {marker}sample {record['exit_ip']}"
+            self.assertEqual(self.node['name'], expected)
+            self.assertEqual(group['proxies'], [expected])
+            self.assertEqual(unquote(share_link(self.node).split('#')[-1]), expected)
+            self.assertEqual(exclude_match_name(expected), f"🇺🇸 美国 sample {record['exit_ip']}")
 
     def test_single_conflict_excludes(self):
         self.assertEqual(self.verify([['1.1.1.1'] * 3, ['1.1.1.1', '1.1.1.1', '8.8.8.8']])['exit_rejection'], DYNAMIC)

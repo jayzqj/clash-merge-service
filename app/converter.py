@@ -48,7 +48,7 @@ import httpx
 import yaml
 
 from app.fetcher import FetchError
-from app.names import strip_front_marker, strip_score_prefix
+from app.names import EXIT_MARKER_RX, strip_front_marker, strip_score_prefix
 
 log = logging.getLogger(__name__)
 
@@ -240,7 +240,7 @@ def exclude_match_name(name: str) -> str:
     converter / reapply match final names through this function, so
     all three paths see the same string — an exclude word like
     "美国" or a ``^`` anchor gives the same result everywhere."""
-    return _DUP_SUFFIX.sub("", strip_score_prefix(strip_front_marker(name)))
+    return _DUP_SUFFIX.sub("", strip_score_prefix(strip_front_marker(EXIT_MARKER_RX.sub('', name))))
 
 
 def apply_exclude(proxies: list[dict], ini: IniData,
@@ -273,7 +273,7 @@ def _matching_nodes(proxies: list[dict], regexes: list[str]) -> list[str]:
             continue
         for p in proxies:
             name = str(p.get("name", ""))
-            match_name = strip_front_marker(name)
+            match_name = strip_front_marker(EXIT_MARKER_RX.sub('', name))
             if name not in out and (rx.search(match_name) or rx.search(_IPV4_SUFFIX.sub('', match_name))):
                 out.append(name)
     return out

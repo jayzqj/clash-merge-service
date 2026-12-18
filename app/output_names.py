@@ -8,7 +8,7 @@ from collections import Counter
 from app.fetcher import FetchError
 from app.merge import dedup_key, expected_ip
 from app.dialer import is_backend, is_udp
-from app.names import SCORE_PREFIX, strip_front_marker
+from app.names import EXIT_MARKER_RX, SCORE_PREFIX, mark_rotation, strip_front_marker
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,9 @@ async def append_ipv4_names(doc, records):
         # Strip only an existing trailing IPv4, preserving grouping keywords.
         base = strip_front_marker(old)
         base = re.sub(r"\s+\d+\.\d+\.\d+\.\d+$", "", base) if ip else base
+        record = records.get(dedup_key(p), {})
+        if record.get('dynamic_exit_passed'):
+            base = mark_rotation(EXIT_MARKER_RX.sub('', base).strip(), record['exit_rotation'])
         if front_counts[old]:
             score = SCORE_PREFIX.match(base)
             offset = score.end() if score else 0

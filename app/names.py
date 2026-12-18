@@ -66,6 +66,20 @@ _IP_RX = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _CITY_RX = re.compile(r"「[^」]*」")
 FRONT_MARKER = "【本轮前置】"
 FRONT_MARKER_RX = re.compile(r"【本轮前置(?:-\d+)?】")
+EXIT_MARKER_RX = re.compile(r'(?<!\S)(?:🔄|⚠️)(?:\s+|$)')
+
+
+def mark_rotation(name, rotation):
+    marker = '🔄' if rotation == 'subnet' else '⚠️'
+    flag = _FLAG_RX.search(name)
+    score = SCORE_PREFIX.match(name)
+    offset = score.end() if score else 0
+    if flag:
+        offset = flag.end()
+        label = CC_TO_CN.get(country_from_name(name))
+        if label and name[offset:].lstrip().startswith(label):
+            offset = name.index(label, offset) + len(label)
+    return ' '.join(filter(None, (name[:offset].rstrip(), marker, name[offset:].lstrip())))
 
 
 def strip_front_marker(name: str) -> str:

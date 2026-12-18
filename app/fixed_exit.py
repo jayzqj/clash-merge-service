@@ -174,6 +174,8 @@ class ExitHistory:
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)
                 if previous == 'changed' or len(combined) > 1:
                     record['dynamic_exit_passed'] = True
+                    record['exit_rotation'] = ('subnet' if allows_rotation('subnet', combined)
+                                               else 'cross' if len(combined) > 1 else 'unknown')
                     self.remember(identity, proxy, combined, stamp, legacy=previous == 'changed')
                 else:
                     self.entries[identity] = observed[0]
