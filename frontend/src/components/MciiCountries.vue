@@ -1,9 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref } from 'vue'
 
-const flags = import.meta.glob<string>('../../node_modules/flag-icons/flags/4x3/*.svg', {
-  eager: true, query: '?url', import: 'default'
-})
+import { flag } from './mciiFlags'
 const props = defineProps<{ options: {code: string; name: string}[]; inline?: boolean }>()
 const selected = defineModel<string[]>({ required: true })
 const open = ref(false)
@@ -25,9 +23,6 @@ const allSelected = computed(() => props.inline
 function selectAll() {
   selected.value = props.inline
     ? [...new Set([...selected.value, ...props.options.map(row => row.code)])] : []
-}
-function flag(code: string) {
-  return flags[`../../node_modules/flag-icons/flags/4x3/${code.toLowerCase()}.svg`]
 }
 function place() {
   if (!trigger.value) return

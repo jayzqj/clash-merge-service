@@ -310,6 +310,8 @@ class Manager:
                     migration=dict(state['migration'], pending=len(state['migration']['pending'])),
                     nodes=list(self.scoped_nodes().values()),
                     snapshots={key: value['time'] for key, value in state['snapshots'].items()},
+                    fetched={key: value['fetched'] for key, value in state['snapshots'].items() if 'fetched' in value},
+                    last_sync=state.get('last_sync'),
                     jobs=[{key: value for key, value in job.items() if key not in ('pages', 'plan')}
                           for job in self.jobs])
 
@@ -437,7 +439,7 @@ class Manager:
         if mode != 'generate':
             for country in countries:
                 job['pages'][country] = {}
-                job['progress'][country] = dict(page=1, missing=0, count=0)
+                job['progress'][country] = dict(page=1, missing=0, count=0, fetched=0)
         self.jobs.insert(0, job)
         self.save()
         return job
@@ -455,9 +457,13 @@ class Manager:
                     while job['status'] == 'running':
                         items, done = await client.page(progress['page'], countries=country, status='healthy')
                         rows, missing = collect(country, items, job['pages'][country])
+                        if 'fetched' in progress:
+                            progress['fetched'] += len(items)
                         progress.update(page=progress['page'] + 1, missing=progress['missing'] + missing, count=len(rows))
                         if done:
-                            self.state['snapshots'][country] = dict(rows=rows, time=stamp())
+                            progress['completed_at'] = stamp()
+                            self.state['snapshots'][country] = dict(rows=rows, time=progress['completed_at'],
+                                                                    fetched=progress.get('fetched'))
                             del job['pages'][country]
                             progress['complete'] = True
                         else:
@@ -488,6 +494,8 @@ class Manager:
             await self.alert(job)
             return
         rows = unique(self.state['snapshots'])
+        if job['progress'] and not job['errors']:
+            self.state['last_sync'] = stamp()
         self.state['rules'] = {key: rule for key, rule in self.state['rules'].items() if key in rows}
         job['history'] = {key: self.state['snapshots'][key]['time'] for key in job['errors']
                           if key in self.state['snapshots']}

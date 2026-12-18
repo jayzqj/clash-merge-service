@@ -96,11 +96,14 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_scope_and_capacity(self):
         self.manager.state['settings'].update(countries=['JP'], targets={'US': 1})
         self.manager.state['snapshots']['JP'] = dict(time='old', rows=collect('JP', [item(6)], {})[0])
-        self.remote.page.side_effect = [([item(1)], False), ([item(2)], True)]
+        self.remote.page.side_effect = [([item(1)], False), ([item(1), item(2)], True)]
         await self.manager.action('start', {'mode': 'sync'})
         job = self.manager.jobs[0]
         self.assertEqual(list(job['pages']), ['US'])
         await self.manager.run(job)
+        self.assertEqual(self.manager.view()['fetched'], {'US': 3})
+        self.assertTrue(self.manager.view()['last_sync'])
+        self.assertEqual(self.manager.view()['snapshots']['US'], job['progress']['US']['completed_at'])
         self.assertEqual(len(self.manager.view()['nodes']), 2)
         self.assertEqual(self.manager.preview()['count'], 2)
         self.manager.accounts['1']['limit'] = 1
@@ -140,6 +143,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             await restored.run(restored.jobs[0])
         self.remote.page.assert_awaited_with(2, countries='US', status='healthy')
         self.assertEqual(len(restored.view()['nodes']), 2)
+        self.assertEqual(restored.view()['fetched']['US'], 2)
 
     async def test_failure_uses_last_snapshot(self):
         self.items.clear()

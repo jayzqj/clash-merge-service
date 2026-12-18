@@ -60,6 +60,42 @@ afterEach(() => {
 })
 
 describe('MCII 节点管理', () => {
+  it('显示国家、检测时间、完整同步统计，置顶失效账号并隔离凭据', async () => {
+    const account = {id:'1', email:'user@example.org', items:[{id:'22',name:'组合 A',count:2}],
+      slots:1, backups:[], used:12, limit:350, capacity:0, valid:true}
+    const model = {nodes:[{country:'US', exit_ip:'192.0.2.1', sources:[], last_checked_at:'2026-12-18T10:57:35.123'}],
+      jobs:[], accounts:[account,{...account,id:'2',valid:false,email:'old@example.org'}],
+      snapshots:{US:'2026-12-18 12:02:01'}, last_sync:'2026-12-18 12:02:03', fetched:{US:3}, owners:{}, rules:{}, migration:{invalid:1},
+      settings:{times:[]}, protocols:['ss'], visible_countries:['US'], countries:[{code:'US',name:'美国'}]}
+    request.mockResolvedValueOnce(json(model))
+    await visit('mcii')
+    expect(wrapper.get('tbody td:nth-child(3)').text()).toBe('美国(US)')
+    expect(wrapper.get('tbody').text()).toContain('2026/12/18 10:57:35')
+    expect(wrapper.get('.country-stats').text()).toContain('3 去重前→1 去重后')
+    expect(wrapper.text()).toContain('上次同步完成 2026-12-18 12:02:03')
+    await wrapper.get('[aria-label="同步统计说明"]').trigger('click')
+    expect(wrapper.get('#stats-help').isVisible()).toBe(true)
+    expect(wrapper.get('#stats-help').text()).toContain('出口 IP')
+    await click('账号管理')
+    expect(wrapper.get('.account').text()).toContain('登录失效')
+    await click('更新 Cookie')
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('old@example.org')
+    input('[role=dialog] textarea','private')
+    await click('取消')
+    await click('新增账号')
+    expect(document.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')?.value).toBe('')
+    await click('取消')
+    await wrapper.get('.search input').setValue('#1')
+    expect(wrapper.findAll('.account')).toHaveLength(1)
+    await wrapper.get('.account-actions button').trigger('click')
+    expect(wrapper.get('.dropdown').text()).toContain('移除账号')
+    await wrapper.get('h1').trigger('pointerdown')
+    expect(wrapper.find('.dropdown').exists()).toBe(false)
+    await click('管理组合')
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('组合 A')
+    expect(submit).not.toHaveBeenCalled()
+  })
+
   it('国家管理统一同步范围，账号展示邮箱和源站实际额度', async () => {
     const model = {nodes: [], jobs: [], accounts: [{id:'1', email:'user@example.org', name:'昵称', items:[],
       backups:[], used:12, limit:350, capacity:338, valid:true}], snapshots: {}, owners: {}, rules: {}, migration: {},
@@ -69,7 +105,7 @@ describe('MCII 节点管理', () => {
     await visit('mcii')
     expect(wrapper.get('select[aria-label="协议"]').text()).toContain('vless')
     expect(wrapper.findAll('.task-action .btn')).toHaveLength(3)
-    for (const button of wrapper.findAll('.task-help button')) {
+    for (const button of wrapper.findAll('.task-action .task-help button')) {
       const tooltip = wrapper.get(`#${button.attributes('aria-describedby')}`)
       expect(tooltip.text()).toContain('订阅')
       expect(tooltip.isVisible()).toBe(false)
@@ -78,7 +114,7 @@ describe('MCII 节点管理', () => {
       await button.trigger('click')
       expect(tooltip.isVisible()).toBe(false)
     }
-    const icon = wrapper.get('.task-help')
+    const icon = wrapper.get('.task-action .task-help')
     await icon.trigger('pointerenter', {pointerType:'mouse'})
     expect(icon.get('[role=tooltip]').isVisible()).toBe(true)
     await icon.trigger('pointerleave')
