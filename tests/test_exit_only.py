@@ -177,17 +177,23 @@ class ExitOnlyTests(unittest.TestCase):
         self.assertTrue(ExitHistory(self.cfg).known_dynamic(nodes[2]))
         self.assertFalse(ExitHistory(self.cfg).known_dynamic(nodes[3]))
 
-    def test_all_misses_stop_after_first_round_only_in_exit_mode(self):
+    def test_all_misses_try_backups_without_repeating_failed_sites(self):
         worker = Mock()
         session = worker._score_session.return_value
         session.__enter__ = Mock(return_value=session)
         session.__exit__ = Mock(return_value=False)
         session.get.return_value.status_code = 503
-        for mode, expected in ((True, 3), (False, 6)):
+        for mode in (True, False):
             worker.exit_only = mode
             session.get.reset_mock()
-            self.assertEqual(sample_exit(worker, node(1)), [[None] * 3] * (expected // 3))
-            self.assertEqual(session.get.call_count, expected)
+            self.assertFalse(any(ip for row in sample_exit(worker, node(1)) for ip in row))
+            self.assertEqual(session.get.call_count, 8)
+
+    def test_ipv6_only_exit_can_be_published(self):
+        self.samples.return_value = stable('2606:4700:4700::1111')
+        report = self.run_pipeline([node(1)])
+        self.assertTrue(report['ok'], report.get('error'))
+        self.assertEqual(report['ipv6_named'], 1)
 
     def test_listener_must_accept_the_lane_credentials_before_sampling(self):
         lane = ExitLane(self.checker, 12345)

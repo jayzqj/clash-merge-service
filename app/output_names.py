@@ -1,4 +1,4 @@
-"""Mark active fronts and append IPv4 after grouping; update all node references."""
+"""Mark active fronts and append verified IPs after grouping; update all node references."""
 import asyncio
 import ipaddress
 import logging
@@ -6,6 +6,7 @@ import re
 import socket
 from collections import Counter
 from app.fetcher import FetchError
+from app.fixed_exit import public_ip
 from app.merge import dedup_key, expected_ip
 from app.dialer import is_backend, is_udp
 from app.names import EXIT_MARKER_RX, SCORE_PREFIX, mark_rotation, strip_front_marker
@@ -40,7 +41,7 @@ async def append_ipv4_names(doc, records):
     async def address(p):
         rec = records.get(dedup_key(p), {})
         # A current measured exit is more informative than a CDN entry address.
-        value = ipv4(rec.get("exit_ip"))
+        value = public_ip(rec.get('exit_ip')) or ipv4(rec.get('exit_ip'))
         value = value or ipv4(expected_ip(p)) or ipv4(p.get("server"))
         if value: return value
         host = str(p.get("server", ""))
@@ -72,9 +73,11 @@ async def append_ipv4_names(doc, records):
     mapping, used, conflicts = {}, set(reserved), 0
     for p, ip in zip(nodes, addresses):
         old = p["name"]
-        # Strip only an existing trailing IPv4, preserving grouping keywords.
         base = strip_front_marker(old)
         base = re.sub(r"\s+\d+\.\d+\.\d+\.\d+$", "", base) if ip else base
+        head, _, tail = base.rpartition(' ')
+        if ip and head and ':' in tail and public_ip(tail):
+            base = head
         record = records.get(dedup_key(p), {})
         if record.get('dynamic_exit_passed'):
             base = mark_rotation(EXIT_MARKER_RX.sub('', base).strip(), record['exit_rotation'])
@@ -100,6 +103,7 @@ async def append_ipv4_names(doc, records):
     for group in doc.get("proxy-groups", []):
         if "proxies" in group:
             group["proxies"] = [mapping.get(name, name) for name in group["proxies"]]
-    return {"ipv4_named": sum(ip is not None for ip in addresses),
+    return {"ipv4_named": sum(bool(ip and ':' not in ip) for ip in addresses),
+            "ipv6_named": sum(bool(ip and ':' in ip) for ip in addresses),
             "ipv4_unavailable": sum(ip is None for ip in addresses),
             "name_conflicts_renamed": conflicts}

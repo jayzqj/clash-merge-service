@@ -40,6 +40,25 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         for invalid in ('127.0.0.1', '::1', '10.1.1.1', 'bad', '224.0.0.1'):
             self.assertIsNone(public_ipv4(invalid))
 
+    def test_ipv6_and_backup_providers_need_independent_votes(self):
+        checker = MagicMock()
+        checker.exit_policy = 'subnet'
+        query = checker._score_session.return_value.__enter__.return_value.get
+        replies = {'https://api.ipify.org': '1.1.1.1', 'https://api6.ipify.org': '2606:4700::1'}
+        query.side_effect = lambda url: SimpleNamespace(status_code=200, text=replies.get(url, 'bad'))
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_rejection'], UNKNOWN)
+        replies['https://ipv6.ip.sb/ip'] = '2606:4700:0:0:0:0:0:1'
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_ip'], '2606:4700::1')
+        replies['https://v4.ident.me'] = '1.1.1.1'
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_ip'], '1.1.1.1')
+        self.assertEqual(self.verify([['2606:4700::2'] * 2] * 2)['exit_rotation'], 'subnet')
+        self.assertEqual(self.verify([['2606:4700:1::1'] * 2] * 2)['exit_rejection'], CHANGED)
+
+    def test_invalid_or_mixed_ipv6_never_passes(self):
+        self.cfg.data = {'exit_policy': 'any'}
+        for value in ['::1', 'fe80::2', 'fc00::1', 'ff02::1', '2001:db8::1', '::ffff:8.8.8.8', '1.1.1.1']:
+            self.assertEqual(self.verify([['2606:4700::1', value]] * 2)['exit_rejection'], UNKNOWN)
+
     def test_history_survives_restart_and_rejects_missing_samples(self):
         stable = [['1.1.1.1', None, '1.1.1.1']] * 2
         self.assertTrue(self.verify(stable)['fixed_exit'])

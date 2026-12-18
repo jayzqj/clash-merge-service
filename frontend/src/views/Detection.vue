@@ -32,12 +32,23 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
       <label class="field wide">出口策略
         <select v-model="draft.exit_policy" name="exit_policy">
           <option value="fixed">严格固定 IP</option>
-          <option value="subnet">允许同 /24 网段动态出口（默认）</option>
+          <option value="subnet">允许同网段动态出口（IPv4 /24、IPv6 /64，默认）</option>
           <option value="any">不限制动态出口</option>
         </select>
-        <small>每轮访问 3 个出口站，至少有 2 个相同的站点连续两轮返回有效公网 IPv4。所有策略都必须通过此验证。</small>
-        <small v-if="draft.exit_policy !== 'any'">同时检查本轮和历史出口。{{ draft.exit_policy === 'fixed' ? '所有 IP 必须一致。' : '所有 IP 的前三段必须一致。' }}</small>
+        <small>优先查询 3 个 IPv4 站点，采样不足时补查备用站和 IPv6。至少 2 个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
+        <small v-if="draft.exit_policy !== 'any'">同一地址族内同时检查本轮和历史出口。{{ draft.exit_policy === 'fixed' ? '所有 IP 必须一致。' : 'IPv4 须在同一 /24 内，IPv6 须在同一 /64 内。' }}</small>
       </label>
+      <div v-if="config.exit_sites" class="info my-4">
+        <strong>出口 IP 查询站点</strong>
+        <div class="grid gap-3 mt-2 lg:grid-cols-3">
+          <div v-for="(sites, label) in config.exit_sites" :key="label" class="min-w-0">
+            <div class="font-medium mb-1">{{ label }}</div>
+            <a v-for="site in sites" :key="site" :href="site" target="_blank" rel="noopener noreferrer"
+               class="block break-all underline underline-offset-2 py-0.5">{{ site.replace('https://', '') }}</a>
+          </div>
+        </div>
+        <p class="mt-2">点击链接将使用当前浏览器的网络访问站点。节点检测由服务器通过所选代理执行。</p>
+      </div>
       <OptionRow v-model="draft.connectivity_enabled" name="connectivity_enabled" label="独立检测连通性">
         开启后先访问指定测试地址。无论是否开启，普通节点和后置链路都须通过出口验证。
       </OptionRow>

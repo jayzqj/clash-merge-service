@@ -308,7 +308,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.object(MihomoChecker, "start", start))
         self.samples = self.stack.enter_context(patch('app.purity.sample_exit', side_effect=lambda worker, proxy:
                                        [[f"8.8.4.{proxy['port'] % 250}"] * 3] * 2))
-        self.stack.enter_context(patch('app.fixed_exit.public_ipv4', side_effect=lambda value:
+        self.stack.enter_context(patch('app.fixed_exit.public_ip', side_effect=lambda value:
                                        value if value and ':' not in value else None))
         self.stack.enter_context(patch.object(MihomoChecker, "stop"))
         self.stack.enter_context(patch.object(MihomoChecker, "_select"))

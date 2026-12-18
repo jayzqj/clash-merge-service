@@ -651,6 +651,7 @@ describe('配置视图', () => {
   it('仅出口模式隐藏独立采样设置，切回时恢复保存过的值', async () => {
     await visit('detection')
     const toggle = wrapper.get('[name=connectivity_enabled]')
+    expect(wrapper.get('a[href="https://api6.ipify.org"]').text()).toBe('api6.ipify.org')
     expect(toggle.attributes('aria-checked')).toBe('true')
     await wrapper.get('[name=connectivity_timeout_ms]').setValue('100')
     await toggle.trigger('click')

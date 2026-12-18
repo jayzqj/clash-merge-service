@@ -40,7 +40,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
-from app.fixed_exit import ExitHistory
+from app.fixed_exit import BACKUP_SITES, IPV6_SITES, SITES, ExitHistory
 from app.names import CC_TO_CN
 from app.pipeline import ServiceState, load_state, persist_state, reschedule, run_pipeline, scheduler_loop
 from app.fetcher import FetchError, fetch_subscription, make_client
@@ -444,6 +444,7 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
             source['url'] = value[:160] + ('…' if len(value) > 160 else '')
     view["available_countries"] = CC_TO_CN
+    view['exit_sites'] = {'IPv4 主站': SITES, 'IPv4 备用站': BACKUP_SITES, 'IPv6 站点': IPV6_SITES}
     view["available_protocols"] = sorted(set(((_state().last_run or {}).get("protocols_seen", [])))
         | set(view.get("excluded_protocols", []))
         | PROTOCOLS)

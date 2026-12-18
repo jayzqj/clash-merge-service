@@ -249,7 +249,8 @@ class ExitLane:
         self.checker._select(name, self.group)
 
     def _score_session(self, timeout, headers, ipv4):
-        proxy = f"socks5://{self.username}:{self.password}@127.0.0.1:{self.port}"
+        scheme = 'socks5' if ipv4 else 'socks5h'
+        proxy = f"{scheme}://{self.username}:{self.password}@127.0.0.1:{self.port}"
         return self.checker._score_session(timeout, headers, ipv4, proxy=proxy)
 
 
@@ -502,9 +503,12 @@ class MihomoChecker:
         except (httpx.HTTPError, ValueError, OSError) as exc:
             record["exit_error"] = f"切换节点失败 ({type(exc).__name__})"
             return None, None
-        ipv4 = self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]
-        address, country, error = self._query_exit("trace", ipv4)
         samples = {ip for row in record.get("exit_samples", []) for ip in row if ip}
+        ipv6 = any(':' in ip for ip in samples)
+        ipv4 = not ipv6 and self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]
+        address, country, error = self._query_exit("trace", ipv4)
+        if ipv6 and address and ':' not in address:
+            address, country, error = None, None, '返回了 IPv4'
         local = local_ipv4() if samples else None
         if local and address == local and (samples - {local} or record.get("front_key")):
             address, country, error = None, None, "返回服务器本机 IP"
@@ -512,6 +516,8 @@ class MihomoChecker:
             record["exit_lookup"] = "trace"
             return address, country
         backup, country, backup_error = self._query_exit("ipsb", ipv4)
+        if ipv6 and backup and ':' not in backup:
+            backup, country, backup_error = None, None, '返回了 IPv4'
         if local and backup == local and (samples - {local} or record.get("front_key")):
             backup, country, backup_error = None, None, "返回服务器本机 IP"
         if country:
@@ -617,14 +623,14 @@ class MihomoChecker:
         return {p["name"]: data[p["name"]] for p in proxies
                 if p["name"] in http_ok and type(data.get(p["name"])) is int and data[p["name"]] > 0}
 
-    def check_one(self, proxy, attempts=2, timeout=10, exit_ip=None):
+    def check_one(self, proxy, attempts=2, timeout=10, exit_ip=None, *, verified_ipv6=False):
         """Read exit location and score independently. Neither changes connectivity."""
         empty = {"measured": False, "score": None, "attempts": 0}
         if not self.cfg.data.get("purity_enabled", True):
             return {**empty, "score_error": "纯净度检测已关闭"}
         failures = []
         address = exit_ip
-        prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"]
+        prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"] and not verified_ipv6
         for attempt in range(1, attempts + 1):
             if STOPPING.is_set() or self._stage_aborted():
                 break
@@ -655,6 +661,8 @@ class MihomoChecker:
                     raise InvalidScore("评分响应不是 JSON 对象")
                 country = valid_country_code(data.get("countryCode"))
                 observed = normalized_ip(data.get("ip"))
+                if verified_ipv6 and (not observed or ':' not in observed):
+                    raise InvalidScore('评分接口未返回 IPv6')
                 address = observed or exit_ip
                 if not country and observed and observed == empty.get("exit_ip"):
                     country = empty.get("country")
@@ -680,7 +688,7 @@ class MihomoChecker:
                     break
                 if response is None and stage == "请求评分":
                     prefer_ipv4 = False
-                elif isinstance(exc, InvalidScore) and address and ":" in address:
+                elif isinstance(exc, InvalidScore) and address and ":" in address and not verified_ipv6:
                     prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"]
         return {**empty, "score_failures": failures,
                 "score_error": failures[-1]["reason"] if failures else
@@ -763,6 +771,9 @@ class MihomoChecker:
 
     def _score_connected(self, checker, proxy, record):
         enabled = self.cfg.data.get("purity_enabled", True)
+        sampled_v6 = next((ip for row in record.get('exit_samples', []) for ip in row if ip and ':' in ip), None)
+        if sampled_v6:
+            record['exit_ip'] = sampled_v6
         needs_location = not country_from_name(proxy["name"])
         if needs_location and not self._score_units():
             self.progress(add_total=1, phase="查询出口地区")
@@ -775,16 +786,21 @@ class MihomoChecker:
             with self.timings.measure("exit"):
                 address, location = checker._exit_trace(proxy, record)
             record['trace_ip'] = address
+            address = address or sampled_v6
             if address and self.exit_history is not None and self._reject_before_scoring(proxy, record):
                 return
-            record.update(self.score_cache.check(address, "score",
-                          lambda: checker.check_one(proxy, exit_ip=address), enabled=enabled))
+            def query_score():
+                if sampled_v6:
+                    return checker.check_one(proxy, exit_ip=address, verified_ipv6=True)
+                return checker.check_one(proxy, exit_ip=address)
+
+            record.update(self.score_cache.check(address, "score", query_score, enabled=enabled))
             if address and not record.get("exit_ip"):
                 record["exit_ip"] = address
             if (enabled or needs_location) and address and address == record.get("exit_ip") and not record.get("country"):
                 record["country"] = location
         else:
-            record.update(checker.check_one(proxy))
+            record.update(checker.check_one(proxy, exit_ip=sampled_v6, verified_ipv6=True) if sampled_v6 else checker.check_one(proxy))
         if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
             record["country_rejected"] = True
             return
@@ -801,7 +817,7 @@ class MihomoChecker:
                     record.update(self.score_cache.check(address, "cf_score"))
 
     def _precheck_exit(self, channel, proxy, record):
-        self.progress(phase="跨站复核出口 IPv4")
+        self.progress(phase="跨站复核出口 IP")
         with self.timings.measure("exit"):
             started = time.monotonic()
             samples = sample_exit(channel, proxy)

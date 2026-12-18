@@ -42,6 +42,7 @@ export interface Config {
   available_countries: Record<string, string>
   included_countries: string[]
   available_protocols: string[]
+  exit_sites?: Record<string, string[]>
   excluded_protocols: string[]
   purity_enabled: boolean
   purity_threshold: number

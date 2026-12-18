@@ -14,18 +14,38 @@ from app.schedule import now_cst
 
 
 SITES = ('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipv4.icanhazip.com')
+BACKUP_SITES = ('https://v4.ident.me', 'https://ipv4.ip.sb/ip')
+IPV6_SITES = ('https://api6.ipify.org', 'https://ipv6.icanhazip.com', 'https://ipv6.ip.sb/ip')
 DYNAMIC = '本轮出口变化'
 CHANGED = '历史出口变化'
 UNKNOWN = '出口验证不足'
 DUPLICATE = '同出口同协议重复'
 
 
-def public_ipv4(value):
+def public_ip(value):
+    if not isinstance(value, str) or '%' in value:
+        return None
     try:
-        address = ipaddress.IPv4Address(str(value).strip())
+        address = ipaddress.ip_address(value.strip())
     except ValueError:
         return None
+    if address.version == 6 and (address.ipv4_mapped or address.is_site_local or address.is_reserved):
+        return None
     return str(address) if address.is_global and not address.is_multicast else None
+
+
+def public_ipv4(value):
+    address = public_ip(value)
+    return address if address and ':' not in address else None
+
+
+def local_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as route:
+            route.connect(('2606:4700:4700::1111', 443))
+            return public_ip(route.getsockname()[0])
+    except OSError:
+        return None
 
 
 def local_ipv4():
@@ -38,17 +58,28 @@ def local_ipv4():
 
 
 def allows_rotation(policy, addresses):
-    return policy == 'any' or (policy == 'subnet' and len(addresses) >= 2
-                               and len({ip.rsplit('.', 1)[0] for ip in addresses}) == 1)
+    if policy != 'subnet':
+        return policy == 'any'
+    if len(addresses) < 2 or not all(public_ip(ip) for ip in addresses):
+        return False
+    return all(len({ipaddress.ip_network((ip, prefix), strict=False) for ip in addresses
+                    if (':' in ip) == ipv6}) <= 1 for ipv6, prefix in ((False, 24), (True, 64)))
+
+
+def repeated_sources(samples):
+    return len(samples) == 2 and sum(bool(first and second) for first, second in zip(*samples)) >= 2
 
 
 def sample_exit(checker, proxy):
     def query(url):
         try:
-            with checker._score_session(5, CHROME_HEADERS, True) as client:
+            ipv6 = url in IPV6_SITES
+            with checker._score_session(5, CHROME_HEADERS, not ipv6) as client:
                 response = client.get(url)
                 if response.status_code == 200:
-                    return public_ipv4(response.text)
+                    address = public_ip(response.text)
+                    if address and (':' in address) == ipv6:
+                        return address
         except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError, ValueError):
             return None
 
@@ -58,17 +89,35 @@ def sample_exit(checker, proxy):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
         first = list(pool.map(query, SITES))
-        addresses = set(first) - {None, local_ipv4()}
-        if len(addresses) > 1 and not allows_rotation(getattr(checker, 'exit_policy', 'subnet'), addresses):
+        local = local_ipv4()
+        policy = getattr(checker, 'exit_policy', 'subnet')
+        addresses = set(first) - {None, local}
+        if len(addresses) > 1 and not allows_rotation(policy, addresses):
             return [first]
-        if not any(first) and getattr(checker, "exit_only", False) is True:
-            return [first]
-        return [first, list(pool.map(query, SITES))]
+        second = list(pool.map(query, SITES)) if any(first) else [None] * len(SITES)
+        samples = [first, second]
+        addresses.update(set(second) - {None, local})
+        if repeated_sources(samples) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
+            return samples
+        backup = list(pool.map(query, BACKUP_SITES + IPV6_SITES))
+        first.extend(backup[:len(BACKUP_SITES)])
+        if any(backup[:len(BACKUP_SITES)]):
+            second.extend(pool.map(query, BACKUP_SITES))
+        addresses.update(set(first + second) - {None, local})
+        if repeated_sources(samples) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
+            return samples
+        first6 = backup[len(BACKUP_SITES):]
+        if any(first6):
+            samples6 = [first6, list(pool.map(query, IPV6_SITES))]
+            if repeated_sources(samples6) or not any(first + second):
+                return samples6
+        return samples
 
 
 class ExitHistory:
     def __init__(self, cfg):
         self.local_ip = local_ipv4()
+        self.local_v6 = local_ipv6()
         self.policy = getattr(cfg, 'data', {}).get('exit_policy', 'subnet')
         self.path = cfg.path.parent / 'fixed_exits.json'
         self.entries = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
@@ -88,7 +137,7 @@ class ExitHistory:
     def history_ips(entry):
         if isinstance(entry, dict):
             return set(entry.get('ips', []))
-        return {entry} if public_ipv4(entry) else set()
+        return {entry} if public_ip(entry) else set()
 
     @staticmethod
     def dynamic(entry):
@@ -122,10 +171,13 @@ class ExitHistory:
         return len(keys)
 
     def evaluate(self, proxy, record):
-        samples = record.get('exit_samples', [])
-        addresses = {address for row in samples for address in row if public_ipv4(address)}
+        samples = [[public_ip(ip) for ip in row] for row in record.get('exit_samples', [])]
+        addresses = {address for row in samples for address in row if address}
+        is_v6 = any(':' in ip for ip in addresses)
+        if is_v6 and (self.local_v6 in addresses or any(':' not in ip for ip in addresses)):
+            return UNKNOWN, sorted(addresses)
         probes = {address for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip')
-                  if (address := public_ipv4(record.get(field)))}
+                  if (address := public_ip(record.get(field))) and (':' in address) == is_v6}
         addresses.update(probes)
         previous = self.entries.get(self.identity(proxy))
         local = self.local_ip
@@ -137,8 +189,9 @@ class ExitHistory:
         if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
                 or record.get('purity_ip_mismatch')) and not allows_rotation(self.policy, addresses):
             return DYNAMIC, observed
-        history = self.history_ips(previous)
-        if self.dynamic(previous) and not allows_rotation(self.policy, history):
+        known = self.history_ips(previous)
+        history = {ip for ip in known if (':' in ip) == is_v6}
+        if self.dynamic(previous) and not allows_rotation(self.policy, known):
             return CHANGED, observed
         if history and addresses - history and (local in history or local in addresses):
             return UNKNOWN, observed
@@ -172,13 +225,13 @@ class ExitHistory:
                 if record.get('exit_ip') not in observed:
                     record['exit_ip'] = observed[0]
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)
-                if previous == 'changed' or len(combined) > 1:
+                if previous == 'changed' or len(combined) > len({':' in ip for ip in combined}):
                     record['dynamic_exit_passed'] = True
                     record['exit_rotation'] = ('subnet' if allows_rotation('subnet', combined)
                                                else 'cross' if len(combined) > 1 else 'unknown')
                     self.remember(identity, proxy, combined, stamp, legacy=previous == 'changed')
                 else:
-                    self.entries[identity] = observed[0]
+                    self.entries[identity] = observed[0] if len(combined) == 1 else {'status': 'fixed', 'ips': sorted(combined)}
                     record['fixed_exit'] = True
             if reason in (CHANGED, DYNAMIC):
                 self.remember(identity, proxy, record['observed_ips'], stamp, legacy=previous == 'changed')

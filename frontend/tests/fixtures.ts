@@ -17,6 +17,7 @@ export function fixture(): Config {
     check_front_enabled: false,
     connectivity_enabled: true,
     exit_policy: 'subnet',
+    exit_sites: { 'IPv6 站点': ['https://api6.ipify.org'] },
     connectivity_url: 'https://example.org/test',
     connectivity_timeout_ms: 10000,
     connectivity_rounds: 3,
