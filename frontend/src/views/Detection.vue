@@ -8,7 +8,7 @@ import OptionRow from '@/components/OptionRow.vue'
 const props = defineProps<{ config: Config }>()
 const tab = defineModel<Tab>('tab', { required: true })
 const resources = computed(() => props.config.desktop.resources)
-const commonCountries = ['US', 'KR', 'JP', 'SG', 'HK', 'TW']
+const commonCountries = ['US', 'KR', 'JP', 'SG', 'HK', 'TW', 'CN']
 const expanded = ref(false)
 const countries = computed(() => {
   const codes = Object.keys(props.config.available_countries)
@@ -100,7 +100,7 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
           <div class="flex flex-wrap items-center gap-x-4 gap-y-2 mt-2">
             <span class="hint">{{ draft.included_countries.length ? `已选 ${draft.included_countries.length} 项` : '不限国家或地区' }}</span>
             <button type="button" class="text-link" :aria-expanded="expanded" @click="expanded = !expanded">{{ expanded ? '收起' : '更多国家或地区' }}</button>
-            <button type="button" class="text-link" @click="selectCommon">选中常用六项</button>
+            <button type="button" class="text-link" @click="selectCommon">选中常用地区</button>
             <button v-if="draft.included_countries.length" type="button" class="text-link" @click="draft.included_countries = []">清空选择</button>
           </div>
         </fieldset>

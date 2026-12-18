@@ -23,7 +23,7 @@ export function fixture(): Config {
     connectivity_rounds: 3,
     connectivity_batch_size: 50,
     connectivity_skip_keywords: ['test'],
-    available_countries: { US: '美国', KR: '韩国', JP: '日本', SG: '新加坡', HK: '香港', TW: '台湾', GB: '英国' },
+    available_countries: { US: '美国', KR: '韩国', JP: '日本', SG: '新加坡', HK: '香港', TW: '台湾', CN: '中国大陆', GB: '英国' },
     included_countries: [],
     available_protocols: ['ss', 'http'],
     excluded_protocols: [],

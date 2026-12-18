@@ -29,6 +29,7 @@ import re
 
 # Country code -> Chinese name (short form, as used in node names).
 CC_TO_CN = {
+    "CN": "中国大陆",
     "US": "美国", "TW": "台湾", "JP": "日本", "SG": "新加坡", "HK": "香港",
     "KR": "韩国", "IN": "印度", "AU": "澳大利亚", "CA": "加拿大",
     "GB": "英国", "DE": "德国", "FR": "法国", "NL": "荷兰", "ES": "西班牙",
@@ -104,6 +105,7 @@ def flag_for_cc(cc: str) -> str:
 _FLAG_TO_CC = {flag_for_cc(code): code for code in _COUNTRY_CODES}
 _LOCATION_CN = {
     **CN_TO_CC,
+    "中國大陸": "CN", "大陆": "CN", "大陸": "CN", "澳门": "MO", "澳門": "MO",
     "美國": "US", "洛杉矶": "US", "洛杉磯": "US", "圣何塞": "US", "硅谷": "US",
     "纽约": "US", "西雅图": "US", "旧金山": "US", "芝加哥": "US", "达拉斯": "US",
     "韓國": "KR", "首尔": "KR", "首爾": "KR", "釜山": "KR",
@@ -113,6 +115,7 @@ _LOCATION_CN = {
 }
 _LOCATION_CN_RX = re.compile("|".join(sorted(_LOCATION_CN, key=len, reverse=True)))
 _LOCATION_EN = {
+    "MAINLAND CHINA": "CN", "MACAU": "MO", "MACAO": "MO",
     "USA": "US", "UNITED STATES": "US", "AMERICA": "US", "LOS ANGELES": "US",
     "SAN JOSE": "US", "NEW YORK": "US", "SEATTLE": "US", "SAN FRANCISCO": "US",
     "CHICAGO": "US", "DALLAS": "US", "KOREA": "KR", "KOR": "KR", "SEOUL": "KR",
@@ -131,7 +134,8 @@ _LOCATION_EN = {
 }
 _LOCATION_EN_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(_LOCATION_EN).replace(" ", "[ _-]")
                              + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
-_CODE_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(CC_TO_CN) + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
+_CODE_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(code for code in CC_TO_CN if code != 'CN') + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
+_MAINLAND_RX = re.compile(r"中国|中國|(?<![A-Z.])(?:CHINA|CN)(?![A-Z])", re.ASCII | re.IGNORECASE)
 
 
 def has_country_flag(name: str) -> bool:
@@ -154,7 +158,9 @@ def country_from_name(name: str) -> str | None:
     if english:
         return _LOCATION_EN[english.group().upper().replace("-", " ").replace("_", " ")]
     code = _CODE_RX.search(name)
-    return code.group().upper() if code else None
+    if code:
+        return code.group().upper()
+    return 'CN' if _MAINLAND_RX.search(name) else None
 
 
 def resolved_country(name: str, record: dict) -> str | None:
@@ -221,8 +227,12 @@ def normalize_name(name: str, country_code: str | None = None) -> str:
     if advertised and (advertised != code or country_from_name(base) not in (None, code)):
         base = _LOCATION_CN_RX.sub("", base)
         base = _LOCATION_EN_RX.sub("", base)
+        if advertised == 'CN':
+            base = _MAINLAND_RX.sub('', base)
         base = _CODE_RX.sub("", base).strip(" -_|/·")
     label = CC_TO_CN.get(code, code)
+    if code == 'CN' and label not in base:
+        base = re.sub(r'^(?:中國大陸|大陆|大陸|中国|中國|Mainland China|China|CN)(?=$|[\s_-])', '', base, flags=re.IGNORECASE).lstrip(' -_')
     if label in base:
         return base.replace(label, f"{flag} {label}", 1)
     return f"{flag} {label} {base}".strip()

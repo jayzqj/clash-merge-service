@@ -770,9 +770,9 @@ describe('配置视图', () => {
   it('保留地区可多选、展开和清空，保存时与排除协议相互独立', async () => {
     await visit('detection')
     const options = () => wrapper.findAll<HTMLInputElement>('[name=included_countries]')
-    expect(options().map(item => item.element.value)).toEqual(['US', 'KR', 'JP', 'SG', 'HK', 'TW'])
+    expect(options().map(item => item.element.value)).toEqual(['US', 'KR', 'JP', 'SG', 'HK', 'TW', 'CN'])
     expect(options().every(item => !item.element.checked)).toBe(true)
-    await click('选中常用六项')
+    await click('选中常用地区')
     expect(options().every(item => item.element.checked)).toBe(true)
     await click('清空选择')
     expect(dirty('detection')).toBe(false)

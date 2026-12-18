@@ -23,6 +23,11 @@ def node(name, port, protocol="vless"):
 
 
 class CountryNames(unittest.TestCase):
+    def test_mainland_display_and_exit_correction(self):
+        for name in ('中国 - 深圳', 'China-深圳', '中国大陆 深圳'):
+            self.assertEqual(normalize_name(name), '🇨🇳 中国大陆 深圳')
+        self.assertEqual(normalize_name('China-01', 'JP'), '🇯🇵 日本 01')
+
     def test_country_labels_codes_and_flags(self):
         for code, label in CC_TO_CN.items():
             for name in (label, f"[{code.lower()}01]", f"5% {flag_for_cc(code)} 专线"):
@@ -31,6 +36,9 @@ class CountryNames(unittest.TestCase):
 
     def test_aliases_boundaries_and_flag_priority(self):
         for name, expected in (
+            ('中国 - 深圳', 'CN'), ('China-Guangdong', 'CN'), ('CN01', 'CN'), ('中國大陸', 'CN'),
+            ('中国香港', 'HK'), ('中国 - 台湾', 'TW'), ('中国澳门', 'MO'), ('China-Hong Kong', 'HK'),
+            ('中国移动 日本', 'JP'), ('example.cn', None), ('🇭🇰 中国', 'HK'),
             ("🇯🇵 美国中转", "JP"), ("US-静态31「梅萨」", "US"), ("USA 2", "US"),
             ("Los Angeles", "US"), ("韓國", "KR"), ("首尔02", "KR"), ("Seoul", "KR"),
             ("Tokyo", "JP"), ("大阪 1", "JP"), ("狮城", "SG"), ("Singapore01", "SG"),
