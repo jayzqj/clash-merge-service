@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import time
 from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin
@@ -51,6 +52,15 @@ class Remote:
                     if response.status_code == 401:
                         raise LoggedOut('登录失效，请更新 Cookie')
                     if response.status_code == 429:
+                        try:
+                            detail = response.json()
+                        except ValueError:
+                            detail = None
+                        message = detail.get('error') if isinstance(detail, dict) else None
+                        if isinstance(message, str) and re.fullmatch(
+                                r'节点更换过于频繁：今日已新增 \d+ 个节点，本次新增 \d+ 个，每日上限 \d+ 个，请明天再试或保留更多原有节点',
+                                message):
+                            raise ReviewError(message)
                         delay = response.headers.get('Retry-After', '')
                         try:
                             seconds = int(delay) if delay.isdigit() else parsedate_to_datetime(delay).timestamp() - time.time()

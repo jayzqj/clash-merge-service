@@ -282,11 +282,28 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.remote.request.assert_not_awaited()
 
     async def test_write_throttle_does_not_block_queue(self):
+        message = '节点更换过于频繁：今日已新增 200 个节点，本次新增 28 个，每日上限 200 个，请明天再试或保留更多原有节点'
+        with patch.object(httpx.AsyncClient, 'request', return_value=httpx.Response(429, json={'error': message})):
+            with self.assertRaisesRegex(ReviewError, '今日已新增 200.*本次新增 28'):
+                await Remote('sample').request('subscriptions/11', 'PUT', {})
         response = httpx.Response(429, headers={'Retry-After': '3600'})
         with patch.object(httpx.AsyncClient, 'request', return_value=response) as request:
             with self.assertRaisesRegex(ReviewError, '429.*3600'):
                 await Remote('sample').request('subscriptions/11', 'PUT', {})
             request.assert_awaited_once()
+
+    async def test_recover_verified_project_link_without_rewriting_nodes(self):
+        self.items['11'].update(name='MCII · 自动订阅', follow_source_ids=[])
+        self.manager.accounts['1'].update(remote='11', items=self.manager.summaries(self.items))
+        self.remote.identity.return_value['level'] = 0
+        previous = self.manager.enqueue('generate', [])
+        previous.update(status='failed', plan={'1': dict(remote='11', choices={
+            '192.0.2.8': dict(node_id=8, source_id=3)})})
+        job = self.manager.enqueue('manage-all', [])
+        await self.manager.run(job)
+        self.assertEqual(job['status'], 'finished', job)
+        self.assertEqual(self.cfg.subscriptions[0]['url'], mcii.ORIGIN + 'sub/sample')
+        self.remote.request.assert_not_awaited()
 
     async def test_migration_is_independent(self):
         encrypted = mcii.cipher(self.cfg).encrypt(b'example-session').decode()

@@ -473,6 +473,16 @@ class Manager:
             if code != remote:
                 pending[code] = dict(url=mcii.fingerprint(link(item), remote=True), body=digest(combination(item)))
         self.save()
+        if remote and not account.get('updated') and items[remote]['name'] == 'MCII · 自动订阅':
+            rows = self.scoped_nodes()
+            for job in self.jobs:
+                previous = job.get('plan', {}).get(key)
+                if (job['mode'] in ('generate', 'both') and previous and previous['remote'] == remote
+                        and previous['choices'] and matches_nodes(items[remote], previous['choices'], rows, account['level'])):
+                    self.local(account, link(items[remote]))
+                    account.update(last=digest(selection(items[remote])), updated=stamp())
+                    self.save()
+                    break
         if not account.get('updated') or not remote:
             return '已托管，等待生成订阅'
         deleted = await self.cleanup(account, client, items)
