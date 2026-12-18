@@ -15,7 +15,7 @@ import socket
 import statistics
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
@@ -30,9 +30,9 @@ from app.names import country_allowed, country_from_name, resolved_country, vali
 from app.score_cache import ScoreCache, normalized_ip
 
 import httpx
-import yaml
 
 from app.merge import dedup_key, expected_ip
+from app.mihomo_yaml import dump_mihomo
 from app.processes import start_process, stop_process, STOPPING
 from app.progress import CheckTimings
 
@@ -230,6 +230,8 @@ class MihomoChecker:
         self.controller_port = int(config.data.get("mihomo_controller_port", 9090)) + worker_id
         self.info_url = config.data.get("purity_info_url", DEFAULTS["purity_info_url"])
         self.controller_secret = secrets.token_urlsafe(24)
+        self._selector_client: httpx.Client | None = None
+        self._stage_barrier: threading.Barrier | None = None
         self.front_internal_name = "__merge_front_" + secrets.token_hex(8)
         self.purity_cooldown = PurityCooldown()
         self.cf_cooldown = PurityCooldown()
@@ -249,6 +251,12 @@ class MihomoChecker:
 
     def _controller(self, path: str) -> str:
         return f"http://127.0.0.1:{self.controller_port}{path}"
+
+    def _stage_aborted(self) -> bool:
+        return self._stage_barrier is not None and self._stage_barrier.broken
+
+    def _sampling_stopped(self) -> bool:
+        return STOPPING.is_set() or self.finish_requested.is_set() or self._stage_aborted()
 
     def _batches(self, proxies, start=0):
         size = self.cfg.connectivity_batch_size
@@ -301,8 +309,9 @@ class MihomoChecker:
         cfg["secret"] = self.controller_secret
         self.workdir.mkdir(parents=True, exist_ok=True)
         cfg_path = self.workdir / "config.yaml"
-        cfg_path.write_text(yaml.safe_dump(cfg, allow_unicode=True,
-                                           sort_keys=False), encoding="utf-8")
+        cfg_path.write_text(dump_mihomo(cfg), encoding="utf-8")
+        if self._stage_aborted():
+            return False
         # The child keeps its own copy of the fd; close ours right
         # away so every round does not leak one file handle.
         log_path = self.workdir / "mihomo.log"
@@ -311,6 +320,9 @@ class MihomoChecker:
                 [binary, "-f", str(cfg_path), "-d", str(self.workdir)],
                 stdout=logfile, stderr=subprocess.STDOUT)
         for _ in range(30):
+            if self._stage_aborted():
+                self.stop()
+                return False
             if self.proc.poll() is not None:
                 log.warning("purity worker %d: mihomo exited early (code %s), "
                             "see %s", self.worker_id, self.proc.returncode,
@@ -331,15 +343,22 @@ class MihomoChecker:
         return False
 
     def stop(self) -> None:
-        if self.proc is not None:
-            stop_process(self.proc)
-            self.proc = None
+        try:
+            if self._selector_client is not None:
+                self._selector_client.close()
+                self._selector_client = None
+        finally:
+            if self.proc is not None:
+                stop_process(self.proc)
+                self.proc = None
 
     def _select(self, name: str) -> None:
-        r = httpx.put(self._controller(f"/proxies/{SELECTOR_GROUP}"),
-                      headers={"Authorization": f"Bearer {self.controller_secret}"},
-                      json={"name": name}, timeout=10, trust_env=False)
-        r.raise_for_status()
+        if self._selector_client is None:
+            self._selector_client = httpx.Client(
+                headers={"Authorization": f"Bearer {self.controller_secret}"}, trust_env=False)
+        response = self._selector_client.put(self._controller(f"/proxies/{SELECTOR_GROUP}"),
+                                             json={"name": name}, timeout=10)
+        response.raise_for_status()
 
     def _score_session(self, timeout, headers, ipv4):
         scheme = "socks5" if ipv4 else "http"
@@ -411,7 +430,7 @@ class MihomoChecker:
         """One sample only; retries must never turn one sample into multiple votes."""
         url = str(self.cfg.data.get("connectivity_url") or DELAY_URL)
         timeout = int(self.cfg.data.get("connectivity_timeout_ms", 10000))
-        if not STOPPING.is_set() and not self.finish_requested.is_set():
+        if not self._sampling_stopped():
             try:
                 r = httpx.get(self._controller("/proxies/" + quote(str(proxy["name"]), safe="") + "/delay"),
                               headers={"Authorization": f"Bearer {self.controller_secret}"},
@@ -444,7 +463,7 @@ class MihomoChecker:
             return self._sample(proxies, None)
         passed = {}
         for group, batch in self._batches(proxies, start):
-            if STOPPING.is_set() or self.finish_requested.is_set():
+            if self._sampling_stopped():
                 break
             if self.batch_members and self.batch_members.get(group) != [proxy["name"] for proxy in batch]:
                 raise RuntimeError("连通性检测分组与待测节点不一致，已停止本轮检测")
@@ -460,9 +479,9 @@ class MihomoChecker:
         samples = {p["name"]: [] for p in proxies}
         individual = group is None
         for index in range(rounds):
-            if STOPPING.is_set() or self.finish_requested.is_set():
+            if self._sampling_stopped():
                 break
-            if index and STOPPING.wait(0.5):
+            if index and (STOPPING.wait(0.5) or self._sampling_stopped()):
                 break
             passed = {}
             try:
@@ -512,7 +531,7 @@ class MihomoChecker:
         address = exit_ip
         prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"]
         for attempt in range(1, attempts + 1):
-            if STOPPING.is_set():
+            if STOPPING.is_set() or self._stage_aborted():
                 break
             cooldown = self.purity_cooldown.remaining(address)
             if cooldown:
@@ -593,7 +612,7 @@ class MihomoChecker:
                 selected = True
 
         def probe(metric, address, cooldown, check):
-            if STOPPING.is_set():
+            if STOPPING.is_set() or self._stage_aborted():
                 return {}
             remaining = cooldown.remaining(address)
             if remaining:
@@ -684,7 +703,7 @@ class MihomoChecker:
                 if record.get("cf_score") is None:
                     record.update(self.score_cache.check(address, "cf_score"))
 
-    def _check_shard(self, shard, worker_id, front=None):
+    def _check_shard(self, shard, worker_id, front=None, stage=None):
         checker = MihomoChecker(self.cfg, worker_id=worker_id)
         checker.purity_cooldown = self.purity_cooldown
         checker.cf_cooldown = self.cf_cooldown
@@ -695,11 +714,21 @@ class MihomoChecker:
         checker.check_front = front
         checker.progress = self.progress
         checker.finish_requested = self.finish_requested
-        if not checker.start(shard):
-            raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
+        checker._stage_barrier = stage
         results = {}
         prefetch = ThreadPoolExecutor(max_workers=1)
         try:
+            if not checker.start(shard):
+                raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
+            if stage is not None:
+                stage.wait()
+                if checker.proc.poll() is not None:
+                    raise RuntimeError(f"检测内核 worker {worker_id} 在等待其他分片时退出")
+                stage.wait()
+            if STOPPING.is_set():
+                raise RuntimeError("application is shutting down")
+            if self.finish_requested.is_set():
+                return {}
             # The keyword exemption applies only to independent node checks.
             # A backend must verify the whole chain, even if its name matches.
             tested = self._tested(shard, front)
@@ -722,7 +751,7 @@ class MihomoChecker:
             for p in shard:
                 if STOPPING.is_set():
                     raise RuntimeError("application is shutting down")
-                if self.finish_requested.is_set():
+                if self.finish_requested.is_set() or (stage is not None and stage.broken):
                     break
                 if checker.proc.poll() is not None:
                     raise RuntimeError("检测内核在本轮中途退出")
@@ -732,7 +761,7 @@ class MihomoChecker:
                         delays, samples, size = upcoming.result()
                         passed.update(delays)
                         sampled += size
-                        if self.finish_requested.is_set():
+                        if self.finish_requested.is_set() or (stage is not None and stage.broken):
                             break
                         if STOPPING.is_set():
                             raise RuntimeError("application is shutting down")
@@ -752,7 +781,7 @@ class MihomoChecker:
                     rec['exit_history_skipped'] = True
                 elif connected:
                     self._score_connected(checker, p, rec)
-                    if self.exit_history is not None:
+                    if self.exit_history is not None and (stage is None or not stage.broken):
                         self.progress(phase="跨站复核出口 IPv4")
                         with self.timings.measure("exit"):
                             rec["exit_samples"] = sample_exit(checker, p)
@@ -781,13 +810,17 @@ class MihomoChecker:
         workers = max(1, min(self.cfg.purity_workers, len(proxies)))
         if workers == 1:
             return self._check_shard(proxies, 0, front)
-        import concurrent.futures
+        stage = threading.Barrier(workers)
         results = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(self._check_shard, shard, i, front)
-                       for i, shard in enumerate(_shard(proxies, workers))]
-            for future in concurrent.futures.as_completed(futures):
-                results.update(future.result())  # a broken checker fails the round, never fabricates passes
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                futures = [pool.submit(self._check_shard, shard, worker_id, front, stage)
+                           for worker_id, shard in enumerate(_shard(proxies, workers))]
+                for future in as_completed(futures):
+                    results.update(future.result())
+            except BaseException:
+                stage.abort()
+                raise
         return results
 
     def check_all(self, proxies):

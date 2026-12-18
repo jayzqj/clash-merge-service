@@ -310,6 +310,23 @@ def _normalize_node_text(value):
     return textwrap.dedent('\n'.join(lines)).strip()
 
 
+def _document_nodes(text):
+    try:
+        data = _load_document(text)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return None
+    entries = data.get('proxies', [data]) if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return None
+    nodes, skipped = [], 0
+    for index, entry in enumerate(entries, 1):
+        try:
+            nodes.append(parse_link(entry) if isinstance(entry, str) else _clash_node(entry, index))
+        except Exception:
+            skipped += 1
+    return (nodes, skipped) if nodes else None
+
+
 def extract_node_source(value, *, _depth=0):
     """Return (valid nodes, skipped entries), without echoing credentials.
 
@@ -318,26 +335,13 @@ def extract_node_source(value, *, _depth=0):
     """
     if _depth > 3:
         raise ValueError('节点内容嵌套过深')
-    text = value.lstrip('\ufeff').strip()
-    candidates = [text, _normalize_node_text(value)]
-    for candidate in dict.fromkeys(candidates):
-        try:
-            data = _load_document(candidate)
-        except (yaml.YAMLError, ValueError, RecursionError):
-            continue
-        entries = data.get('proxies', [data]) if isinstance(data, dict) else data
-        if not isinstance(entries, list):
-            continue
-        nodes, skipped = [], 0
-        for index, entry in enumerate(entries, 1):
-            try:
-                nodes.append(parse_link(entry) if isinstance(entry, str) else _clash_node(entry, index))
-            except Exception:
-                skipped += 1
-        if nodes:
-            return nodes, skipped
+    original = value.lstrip('\ufeff').strip()
+    if result := _document_nodes(original):
+        return result
+    text = _normalize_node_text(value)
+    if text != original and (result := _document_nodes(text)):
+        return result
 
-    text = candidates[-1]
     # Fences may be surrounded by explanatory text, and there may be several.
     blocks = re.findall(r'^\s*(`{3,}|~{3,})[^\n]*\n(.*?)^\s*\1\s*$', text, re.M | re.S)
     if blocks:

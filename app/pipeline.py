@@ -69,6 +69,7 @@ from app.groups import (add_low_purity_group, fill_current_front_groups,
                         fill_linuxdo_group, tested_fronts)
 from app.merge import (dedup_key, filter_by_country, merge_proxies, prefix_purity_names,
                        sort_by_purity, unique_name)
+from app.mihomo_yaml import dump_mihomo
 from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc,
                        has_country_flag, normalize_name, strip_score_prefix)
 from app.notify import failure_text, send_wechat, success_text
@@ -297,9 +298,7 @@ async def _write_output(cfg: Config, doc: dict) -> None:
             timeout=120, env={**os.environ, "GOMEMLIMIT": "128MiB", "GOGC": "50"})
 
     try:
-        tmp.write_text(yaml.safe_dump(doc, allow_unicode=True,
-                                      sort_keys=False, width=100000),
-                       encoding="utf-8")
+        tmp.write_text(dump_mihomo(doc, width=100000), encoding="utf-8")
         try:
             res = await asyncio.to_thread(_validate)
         except FileNotFoundError:
