@@ -290,6 +290,7 @@ async function copy() {
                 :title="node.sources[0].name || '未命名来源'" :aria-label="`查看 ${node.exit_ip} 的 ${node.sources.length} 个来源`"
                 @click="sourceNode = node">
                 <span>{{ node.sources[0].name || '未命名来源' }}</span>
+                <em>当前</em>
                 <b v-if="node.sources.length > 1">+{{ node.sources.length - 1 }}</b>
               </button>
               <span v-else>—</span>
@@ -369,8 +370,8 @@ async function copy() {
     <template v-if="sourceNode">
       <p class="hint break-all">{{ sourceNode.exit_ip }} · {{ sourceNode.name }}</p>
       <ul class="source-list">
-        <li v-for="source in sourceNode.sources" :key="source.id">
-          <span>{{ source.name || '未命名来源' }}</span><small>#{{ source.id }}</small>
+        <li v-for="(source,index) in sourceNode.sources" :key="source.id" :class="{primary: index === 0}">
+          <span>{{ source.name || '未命名来源' }}<em v-if="index === 0">实际归属</em></span><small>#{{ source.id }}</small>
         </li>
       </ul>
     </template>
@@ -402,12 +403,15 @@ async function copy() {
 label:not(.field) { display:inline-flex; align-items:center; gap:6px }
 td, th { padding:12px 16px; text-align:left; font-size:13px; border-bottom:1px solid #e9eef4; min-width:110px }
 td.node-name { min-width:200px }
-.source-preview { display:inline-flex; align-items:center; gap:5px; max-width:168px; vertical-align:middle; color:#50647d; white-space:nowrap }
+.source-preview { display:inline-flex; align-items:center; gap:5px; max-width:190px; vertical-align:middle; color:#50647d; white-space:nowrap }
 .source-preview span { overflow:hidden; text-overflow:ellipsis }
+.source-preview em,.source-list em { flex:none; color:var(--green); background:#e3f5ec; border-radius:5px; padding:2px 5px; font-size:11px; font-style:normal; font-weight:650 }
 .source-preview b { flex:none; background:#edf2f7; padding:2px 6px; border-radius:6px; font-size:12px; font-weight:600 }
 .source-preview:hover,.source-preview:focus-visible { color:var(--green) }
 .source-list { margin-top:12px; max-height:55vh; overflow-y:auto }
 .source-list li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 4px; border-top:1px solid var(--line); overflow-wrap:anywhere }
+.source-list li.primary { color:var(--green); background:#f2faf6; padding-inline:10px; border-radius:7px }
+.source-list li span { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
 .source-list small { flex:none }
 td { overflow-wrap:anywhere }
 small { display:block; color:var(--muted) }
