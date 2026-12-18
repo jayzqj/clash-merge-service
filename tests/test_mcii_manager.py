@@ -70,6 +70,28 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.state['settings'].update(countries=['US'], targets={'US': 1})
         self.remote.page.return_value = ([item(1)], True)
 
+    async def test_options_and_visibility_are_independent_of_nodes_and_targets(self):
+        countries = [dict(code=code, name=name) for code, name in [('US', '美国'), ('DE', '德国')]]
+        self.remote.request.return_value = {'countries': countries, 'types': ['ss', 'vless', 'ss']}
+        await self.manager.action('countries', {})
+        view = self.manager.view()
+        self.assertEqual(view['visible_countries'], ['CN','US','JP','KR','SG','HK','TW'])
+        self.assertEqual(view['protocols'], ['ss', 'vless'])
+        self.assertEqual(view['countries'], countries)
+        self.assertEqual(view['nodes'], [])
+        await self.manager.action('visibility', {'countries': ['DE']})
+        restored = Manager(self.cfg).view()
+        self.assertEqual(restored['visible_countries'], ['DE'])
+        self.assertEqual(restored['settings']['countries'], ['US'])
+        self.assertEqual(restored['settings']['targets'], {'US': 1})
+        self.assertEqual(restored['jobs'], [])
+        with self.assertRaises(ReviewError):
+            await self.manager.action('visibility', {'countries': ['ZZ']})
+        self.remote.request.return_value = {'countries': [], 'types': []}
+        with self.assertRaises(ReviewError):
+            await self.manager.refresh_options()
+        self.assertEqual(self.manager.view()['countries'], countries)
+
     async def test_pause_restart_and_retry(self):
         self.remote.page.side_effect = [([item(1)], False), LoggedOut()]
         job = self.manager.enqueue('sync', ['US'])

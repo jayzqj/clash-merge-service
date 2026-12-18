@@ -16,6 +16,9 @@ from app.purity_history import _replace_history
 from app.schedule import now_cst
 
 
+DEFAULT_COUNTRIES = ['CN', 'US', 'JP', 'KR', 'SG', 'HK', 'TW']
+
+
 def stamp():
     return now_cst().strftime('%Y-%m-%d %H:%M:%S')
 
@@ -234,6 +237,30 @@ class Manager:
         return max(0, account['limit'] - sum(item['count'] for item in account['items']
                                               if item['id'] != account.get('remote')))
 
+    async def refresh_options(self):
+        for account in self.accounts.values():
+            if not account['valid']:
+                continue
+            try:
+                options = await asyncio.wait_for(self.client(account).request('options'), timeout=25)
+            except LoggedOut:
+                account['valid'] = False
+                self.save()
+                continue
+            except asyncio.TimeoutError:
+                raise ReviewError('源站目录读取超时，请稍后重试') from None
+            countries = {row['code']: row['name'] for row in options['countries']}
+            protocols = list(dict.fromkeys(options['types']))
+            if (not countries or not protocols or any(not re.fullmatch('[A-Z]{2}', code)
+                    or not isinstance(name, str) or not name.strip() for code, name in countries.items())
+                    or any(not isinstance(value, str) or not value.strip() for value in protocols)):
+                raise ReviewError('源站目录不完整，保留上次同步结果')
+            self.state.update(countries=[dict(code=code, name=name) for code, name in countries.items()],
+                              protocols=protocols, options_time=stamp(), options_epoch=time.time())
+            self.save()
+            return
+        raise ReviewError('请先添加有效账号')
+
     def view(self):
         state = self.state
         accounts = []
@@ -248,6 +275,8 @@ class Manager:
                                  previousName=local and (local.get('name') or local['id'])))
         return dict(settings=state['settings'], accounts=accounts, rules=state['rules'], owners=state['owners'],
                     countries=state.get('countries', []),
+                    protocols=state.get('protocols', []), options_time=state.get('options_time'),
+                    visible_countries=state.get('visible_countries', DEFAULT_COUNTRIES),
                     migration=dict(state['migration'], pending=len(state['migration']['pending'])),
                     nodes=list(unique(state['snapshots']).values()),
                     snapshots={key: value['time'] for key, value in state['snapshots'].items()},
@@ -504,6 +533,7 @@ class Manager:
 
     async def loop(self):
         retry = 0
+        retry_options = 0
         task = None
         try:
             while True:
@@ -519,6 +549,15 @@ class Manager:
                             await self.migrate()
                         retry = time.time() + 300
                     job = next((job for job in reversed(self.jobs) if job['status'] in ('queued', 'running')), None)
+                    if (not job and not self.lock.locked() and time.time() >= retry_options
+                            and time.time() - self.state.get('options_epoch', 0) >= 6 * 3600
+                            and any(account['valid'] for account in self.accounts.values())):
+                        async with self.lock:
+                            try:
+                                await self.refresh_options()
+                            except Exception:
+                                logging.warning('MCII 源站目录同步失败，5 分钟后重试')
+                                retry_options = time.time() + 300
                     task = asyncio.create_task(self.run(job)) if job and not self.lock.locked() else None
                 await asyncio.sleep(1)
         finally:
@@ -533,14 +572,16 @@ class Manager:
                 if job['status'] not in ('queued', 'running') or 'plan' in job:
                     raise ReviewError('仅可暂停同步任务')
                 job.update(status='paused', reason='手动暂停')
+            elif action == 'visibility':
+                codes = body['countries']
+                if not isinstance(codes, list) or not set(codes) <= {row['code'] for row in self.state.get('countries', [])}:
+                    raise ReviewError('请从源站目录选择国家或地区')
+                self.state['visible_countries'] = list(dict.fromkeys(codes))
             elif self.running:
                 raise ReviewError('任务执行中，请稍后再试')
             elif action == 'countries':
-                account = next((account for account in self.accounts.values() if account['valid']), None)
-                if not account:
-                    raise ReviewError('请先添加有效账号')
-                options = await self.client(account).request('options')
-                self.state['countries'] = [dict(code=row['code'], name=row['name']) for row in options['countries']]
+                await self.refresh_options()
+                return {}
             elif action == 'settings':
                 countries = list(dict.fromkeys(body['countries']))
                 targets = body['targets']

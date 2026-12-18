@@ -60,6 +60,36 @@ afterEach(() => {
 })
 
 describe('MCII 节点管理', () => {
+  it('无节点时从源站目录读取协议，两个下拉框共用国家显示范围', async () => {
+    const model = {nodes: [], jobs: [], accounts: [], snapshots: {}, owners: {}, rules: {}, migration: {},
+      settings: {countries: [], times: [], targets: {}}, protocols: ['ss', 'vless'], visible_countries: ['US'],
+      countries: [{code: 'US', name: '美国'}, {code: 'DE', name: '德国'}]}
+    request.mockResolvedValueOnce(json(model))
+    await visit('mcii')
+    expect(wrapper.get('select[aria-label="协议"]').text()).toContain('vless')
+    await wrapper.get('.country-trigger').trigger('click')
+    expect(wrapper.get('.country-grid').text()).not.toContain('德国')
+    await wrapper.get('.country-grid button').trigger('click')
+    expect(wrapper.get('.country-trigger').text()).toBe('美国(US)')
+    await click('同步设置')
+    await wrapper.get('.country-trigger').trigger('click')
+    expect(wrapper.get('.country-grid').text()).not.toContain('德国')
+    await wrapper.get('.country-grid button').trigger('click')
+    expect(wrapper.get('.country-trigger').text()).toBe('美国(US)')
+    await click('国家管理')
+    await wrapper.get('.country-panel input').setValue('de')
+    expect(wrapper.get('.country-grid').text()).toContain('德国(DE)')
+    await wrapper.get('.country-grid button').trigger('click')
+    request.mockResolvedValueOnce(json({})).mockResolvedValueOnce(json({...model, visible_countries:['US','DE']}))
+    await click('保存显示范围')
+    expect(request).toHaveBeenCalledWith('/api/mcii/manager/visibility', expect.objectContaining({
+      method:'POST', body:JSON.stringify({countries:['US','DE']})
+    }))
+    await click('节点列表')
+    await wrapper.get('.country-trigger').trigger('click')
+    expect(wrapper.get('.country-grid').text()).toContain('德国(DE)')
+  })
+
   it('跨页选择后按出口批量设置规则，筛选保留选择', async () => {
     const nodes = Array.from({length: 41}, (_, index) => ({
       name: `服务器${index}`, exit_ip: `192.0.2.${index}`, country: 'US', sources: [], latency_ms: index

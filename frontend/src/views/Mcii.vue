@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '@/api'
 import { notify, errorText, refresh } from '@/state'
 import Pagination from '@/components/common/Pagination.vue'
+import MciiCountries from '@/components/MciiCountries.vue'
 
 type NodeRow = {
   id: number; exit_ip: string; type: string; name: string; country: string; region: string
@@ -27,6 +28,7 @@ type Job = {
 type Settings = {targets: Counts; countries: string[]; times: string[]; enabled: boolean; notify: boolean}
 type Model = {
   countries: {code: string; name: string}[]
+  protocols: string[]; visible_countries: string[]; options_time?: string
   accounts: Account[]; nodes: NodeRow[]; rules: Record<string,string>; owners: Record<string,string>
   settings: Settings; jobs: Job[]; migration: Counts; snapshots: Record<string,string>
 }
@@ -34,7 +36,7 @@ type Backup = {name: string; nodes: {node_id: number; source_id: number}[]; rule
   source_ids: number[]; follow_source_ids: number[]}
 type Reply = {confirm?: string; rows?: {line: number; name: string; id: string; action: string}[]
   saved?: number; original?: Backup; plan?: Backup}
-const tabs = ['节点列表', '账号管理', '同步设置', '任务记录']
+const tabs = ['节点列表', '账号管理', '同步设置', '任务记录', '国家管理']
 const labels: Record<string,string> = { sync: '同步节点', generate: '生成订阅', both: '一键同步并生成',
   running: '执行中', queued: '排队中', failed: '有异常', finished: '已完成', paused: '已暂停',
   review: '待确认', cancelled: '已取消', skipped: '已跳过', keep: '强制保留', exclude: '排除', normal: '普通' }
@@ -43,7 +45,21 @@ const data = ref<Model>()
 const busy = ref(false)
 const failure = ref('')
 const settings = ref<Settings>()
-const code = ref('')
+const visibility = ref<string[]>()
+const defaults = ['CN','US','JP','KR','SG','HK','TW']
+const countryNames = computed(() => new Map(data.value?.countries?.map(row => [row.code, row.name])))
+const options = computed(() => (data.value?.visible_countries ?? []).flatMap(code => {
+  const name = countryNames.value.get(code)
+  return name ? [{code, name}] : []
+}))
+function countryLabel(code: string) {
+  const name = countryNames.value.get(code)
+  return name ? `${name}(${code})` : code
+}
+watch(options, rows => {
+  const kept = filters.countries.filter(code => rows.some(row => row.code === code))
+  if (kept.length !== filters.countries.length) filters.countries = kept
+})
 const time = ref('08:00')
 const selected = ref(new Set<string>())
 const page = ref(1)
@@ -64,6 +80,9 @@ async function load() {
     if (current !== requestId) return
     failure.value = ''
     data.value = result
+    if (result.countries?.length && !visibility.value) {
+      visibility.value = result.visible_countries.filter(code => countryNames.value.has(code))
+    }
     settings.value ??= structuredClone(result.settings)
     const ips = new Set(result.nodes.map(node => node.exit_ip))
     const before = selected.value.size
@@ -86,6 +105,8 @@ async function run(action: string, body: object = {}) {
     const reply = await api<Reply>('mcii/manager/' + action, 'POST', body)
     if (action === 'start') tab.value = 3
     if (action === 'settings') notify('同步设置已保存')
+    if (action === 'visibility') notify('国家显示范围已保存')
+    if (action === 'countries') notify('国家和协议已同步')
     if (action === 'verify') notify('登录有效，已刷新组合')
     if (['remove','restore','rebind'].includes(action)) refresh()
     return reply
@@ -111,12 +132,10 @@ async function restoreBackup(id: string, backup: string, confirm?: string) {
 function approve(message: string, action: string, id: string, remote?: string) {
   if (window.confirm(message)) run(action, {id, remote})
 }
-function addCountry() {
-  const country = code.value.trim().toUpperCase()
-  if (!/^[A-Z]{2}$/.test(country)) return notify('请填写两位国家或地区代码', 'error')
-  settings.value!.targets[country] ??= 0
-  if (!settings.value!.countries.includes(country)) settings.value!.countries.push(country)
-  code.value = ''
+function setCountries(codes: string[]) {
+  const draft = settings.value!
+  draft.countries = codes
+  for (const country of codes) draft.targets[country] ??= 0
 }
 function removeCountry(country: string) {
   delete settings.value!.targets[country]
@@ -132,7 +151,7 @@ const filtered = computed(() => {
   return nodes.value.filter(node => {
     const address = node.exit_ip
     const assigned = accounts.value.has(data.value!.owners[address])
-    return (!query || [node.name, address, node.country, node.region, ...node.sources.map(source => source.name)]
+    return (!query || [node.name, address, countryLabel(node.country), node.region, ...node.sources.map(source => source.name)]
       .join(' ').toLowerCase().includes(query)) &&
       (!filters.countries.length || filters.countries.includes(node.country)) &&
       (!filters.protocol || filters.protocol === node.type) &&
@@ -157,7 +176,7 @@ const counts = computed(() => {
   for (const node of nodes.value) if (selected.value.has(node.exit_ip)) result[node.country] = (result[node.country] || 0) + 1
   return result
 })
-function summary(values: Counts) { return Object.entries(values).map(([key, value]) => `${key} ${value}`).join(' · ') }
+function summary(values: Counts) { return Object.entries(values).map(([key, value]) => `${countryLabel(key)} ${value}`).join(' · ') }
 function choose(rows: NodeRow[]) { for (const row of rows) selected.value.add(row.exit_ip) }
 async function copy() {
   try { await navigator.clipboard.writeText([...selected.value].join('\n')); notify('出口 IP 已复制') }
@@ -175,7 +194,7 @@ async function copy() {
       <section class="panel block-panel space-y-3">
         <div class="actions">
           <strong>{{ nodes.length }} 个出口</strong>
-          <span class="hint">同步范围 {{ data.settings.countries.join('、') || '尚未设置' }}</span>
+          <span class="hint">同步范围 {{ data.settings.countries.map(countryLabel).join('、') || '尚未设置' }}</span>
           <button class="text-link mr-auto" @click="tab = 2">修改范围</button>
           <button v-for="mode in ['sync','generate','both']" :key="mode" class="btn"
             :class="mode === 'both' ? 'btn-primary' : 'btn-secondary'" @click="run('start',{mode})">{{ labels[mode] }}</button>
@@ -183,7 +202,8 @@ async function copy() {
         <div class="filters">
           <label class="field col-span-2"><input v-model="filters.q" type="search" placeholder="搜索节点、出口 IP、地区或来源"></label>
           <select v-model="filters.protocol" aria-label="协议"><option value="">全部协议</option>
-            <option v-for="protocol in new Set(nodes.map(node => node.type))" :key="protocol">{{ protocol }}</option></select>
+            <option v-for="protocol in data.protocols?.length ? data.protocols : new Set(nodes.map(node => node.type))" :key="protocol">{{ protocol }}</option></select>
+          <MciiCountries v-model="filters.countries" :options="options" />
           <select v-model="filters.source" aria-label="来源"><option value="">全部来源</option>
             <option v-for="[id,name] in sources" :key="id" :value="String(id)">{{ name }}</option></select>
           <select v-model="filters.owner" aria-label="账号"><option value="">全部账号</option>
@@ -195,8 +215,10 @@ async function copy() {
           <label class="field"><input v-model="filters.max" type="number" min="0" placeholder="最高延迟 ms"></label>
           <select v-model="filters.sort" aria-label="排序"><option value="latency">延迟升序</option><option value="checked">最近检测</option><option value="country">国家</option><option value="owner">所属账号</option></select>
         </div>
-        <div class="actions"><label v-for="country in Object.keys(data.snapshots)" :key="country">
-          <input v-model="filters.countries" type="checkbox" :value="country"> {{ country }}</label></div>
+        <div v-if="filters.countries.length" class="actions">
+          <button v-for="country in filters.countries" :key="country" class="text-link"
+            @click="filters.countries = filters.countries.filter(value => value !== country)">{{ countryLabel(country) }} ×</button>
+        </div>
       </section>
       <section class="panel overflow-hidden">
         <div class="filter-bar actions">
@@ -213,7 +235,7 @@ async function copy() {
           <thead><tr><th>节点 / 协议</th><th>出口 IP / 地区</th><th>延迟</th><th>来源</th><th>最近检测</th><th>所属账号</th><th>规则</th></tr></thead>
           <tbody><tr v-for="node in visible" :key="node.exit_ip">
             <td><label><input v-model="selected" type="checkbox" :value="node.exit_ip"> {{ node.name }}</label><small>{{ node.type }}</small></td>
-            <td>{{ node.exit_ip }}<small>{{ node.country }} {{ node.region }}</small></td>
+            <td>{{ node.exit_ip }}<small>{{ countryLabel(node.country) }} {{ node.region }}</small></td>
             <td>{{ node.latency_ms ?? '—' }} ms</td><td>{{ node.sources.map(source => source.name).join('、') }}</td>
             <td>{{ node.last_checked_at }}</td><td>{{ owner(node) }}</td><td>{{ labels[rule(node)] }}</td>
           </tr></tbody>
@@ -270,13 +292,15 @@ async function copy() {
     <template v-if="tab === 2">
       <section class="panel block-panel space-y-4">
         <h2>同步范围与国家目标</h2>
-        <p class="hint">勾选国家用于手动同步。定时任务仅同步目标大于零的国家。目标全为零时暂停定时任务和生成。</p>
-        <div class="actions"><label class="field"><input v-model="code" list="mcii-countries" placeholder="国家代码，例如 US" @keyup.enter="addCountry"></label>
-          <datalist id="mcii-countries"><option v-for="entry in data.countries" :key="entry.code" :value="entry.code">{{ entry.name }}</option></datalist>
-          <button class="text-link" @click="run('countries')">读取原站国家列表</button>
-          <button class="btn btn-secondary" @click="addCountry">添加国家</button></div>
+        <p class="hint">下拉框选择手动同步范围。取消选择会保留目标数。定时任务仅同步目标大于零的国家，目标全为零时暂停定时任务和生成。</p>
+        <div class="actions">
+          <div class="w-full max-w-sm"><MciiCountries :model-value="settings.countries" :options="options" @update:model-value="setCountries" /></div>
+          <button class="text-link" @click="tab = 4">国家管理</button>
+        </div>
         <div v-for="country in Object.keys(settings.targets)" :key="country" class="actions">
-          <label><input v-model="settings.countries" type="checkbox" :value="country"> {{ country }}</label>
+          <strong>{{ countryLabel(country) }}</strong>
+          <button v-if="settings.countries.includes(country)" class="text-link" @click="setCountries(settings.countries.filter(value => value !== country))">手动同步 ×</button>
+          <span v-else class="hint">未选手动同步</span>
           <label class="field">目标节点数<input v-model.number="settings.targets[country]" type="number" min="0"></label>
           <span class="hint">{{ data.snapshots[country] || '尚未同步' }}</span>
           <button class="text-link" @click="removeCountry(country)">移除</button>
@@ -303,7 +327,7 @@ async function copy() {
         </div>
         <p v-if="job.reason" class="alert">{{ job.reason }}</p>
         <p v-for="warning in job.warnings" :key="warning">{{ warning }}</p>
-        <p v-for="(progress,country) in job.progress" :key="country">{{ country }} · {{ progress.complete ? '完成' : '已处理' }} {{ progress.page - 1 }} 页 · {{ progress.count }} 个出口 · 缺少 IP {{ progress.missing }}
+        <p v-for="(progress,country) in job.progress" :key="country">{{ countryLabel(country) }} · {{ progress.complete ? '完成' : '已处理' }} {{ progress.page - 1 }} 页 · {{ progress.count }} 个出口 · 缺少 IP {{ progress.missing }}
           <span v-if="job.errors[country]" class="text-red-700">{{ job.errors[country] }}
             <button class="text-link" @click="run('country',{id:job.id,country})">重试该国</button></span>
           <span v-if="job.history[country]">沿用 {{ job.history[country] }} 的结果</span></p>
@@ -316,6 +340,22 @@ async function copy() {
         </div>
       </section>
     </template>
+    <section v-if="tab === 4" class="panel block-panel space-y-4">
+      <div class="actions">
+        <h2 class="mr-auto">国家管理</h2>
+        <button class="btn btn-secondary" @click="run('countries')">同步国家和协议</button>
+      </div>
+      <p class="hint">已同步 {{ data.countries.length }} 个国家和地区、{{ data.protocols.length }} 种协议。{{ data.options_time ? `上次同步 ${data.options_time}` : '请确认有可用账号，或手动同步目录。' }}</p>
+      <p>选中的国家会出现在节点筛选和同步设置的下拉框中。隐藏国家会保留已有同步范围、目标数和节点。</p>
+      <template v-if="visibility">
+        <MciiCountries v-model="visibility" :options="data.countries" inline />
+        <div class="actions">
+          <button class="btn btn-primary" @click="run('visibility',{countries:visibility})">保存显示范围</button>
+          <button class="btn btn-secondary" @click="visibility = defaults.filter(code => countryNames.has(code))">恢复默认七个</button>
+          <button class="text-link" @click="visibility = [...data.visible_countries]">撤销更改</button>
+        </div>
+      </template>
+    </section>
   </fieldset>
 </template>
 <style scoped>
