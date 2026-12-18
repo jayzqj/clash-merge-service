@@ -648,19 +648,21 @@ describe('配置视图', () => {
     expect(input.element.validity.rangeOverflow).toBe(true)
   })
 
-  it('仅固定出口模式隐藏独立采样设置，切回时恢复保存过的值', async () => {
+  it('仅出口模式隐藏独立采样设置，切回时恢复保存过的值', async () => {
     await visit('detection')
     const toggle = wrapper.get('[name=connectivity_enabled]')
     expect(toggle.attributes('aria-checked')).toBe('true')
     await wrapper.get('[name=connectivity_timeout_ms]').setValue('100')
     await toggle.trigger('click')
-    expect(wrapper.text()).toContain('仅验证固定出口')
+    expect(wrapper.text()).toContain('仅验证出口可用性')
     expect(wrapper.find('[name=connectivity_timeout_ms]').exists()).toBe(false)
     expect(wrapper.find('[name=purity_delay_screen]').exists()).toBe(false)
     expect(wrapper.find('[name=connectivity_skip_keywords]').exists()).toBe(true)
+    await wrapper.get('[name=exit_policy]').setValue('any')
+    config.exit_policy = 'any'
     config.connectivity_enabled = false
     await click('仅保存')
-    expect(submit).toHaveBeenCalledWith('/api/config', 'PUT', { run_now: false, connectivity_enabled: false })
+    expect(submit).toHaveBeenCalledWith('/api/config', 'PUT', { run_now: false, connectivity_enabled: false, exit_policy: 'any' })
     expect(dirty('detection')).toBe(false)
     await wrapper.get('[name=connectivity_enabled]').trigger('click')
     expect(wrapper.get<HTMLInputElement>('[name=connectivity_timeout_ms]').element.value).toBe('10000')
@@ -677,9 +679,9 @@ describe('配置视图', () => {
     await visit('report')
     const counts = wrapper.get('.node-counts').text()
     expect(counts).toContain('历史动态出口预排除后12移除 3')
-    expect(counts).toContain('固定出口验证后9移除 3')
+    expect(counts).toContain('出口验证后9移除 3')
     expect(counts).not.toContain('连通性筛选后')
-    expect(wrapper.text()).toContain('仅验证固定出口，未单独测速')
+    expect(wrapper.text()).toContain('仅验证出口可用性，未单独测速')
     expect(wrapper.text()).toContain('5 次 · 使用 2 个前置')
     expect(wrapper.text()).not.toContain('逐个检测')
     expect(wrapper.text()).not.toContain('此记录没有独立连通性结果')

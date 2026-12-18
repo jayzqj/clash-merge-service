@@ -16,6 +16,7 @@ export function fixture(): Config {
     check_front: { configured: false },
     check_front_enabled: false,
     connectivity_enabled: true,
+    exit_policy: 'subnet',
     connectivity_url: 'https://example.org/test',
     connectivity_timeout_ms: 10000,
     connectivity_rounds: 3,

@@ -17,7 +17,7 @@ const stages = computed(() => {
     ['排除协议后', run.protocol_kept],
     ['历史动态出口预排除后', run.exit_history_kept],
     ['连通性筛选后', run.connectivity_enabled === false ? undefined : run.connectivity_passed],
-    ['固定出口验证后', run.fixed_exit_kept],
+    ['出口验证后', run.fixed_exit_kept],
     ['地区复核后', run.country_review_kept],
     ['纯净度过滤后', run.purity_filter_kept],
     ['改名后再次排除关键词', run.renamed_keyword_excluded ? run.renamed_keyword_kept : undefined],
@@ -43,7 +43,7 @@ const stages = computed(() => {
     <p class="hint mt-2">
       {{ selected ? `本轮只保留 ${selected}` : '本轮不限国家或地区' }}<template v-if="report.country_unknown">，初筛时有 {{ report.country_unknown }} 个未识别地区的节点</template>。
       <template v-if="report.custom_front_country_excluded">自定义前置未通过地区筛选。</template>
-      <template v-if="report.connectivity_enabled === false">本轮仅用固定出口验证可用性，未单独测速。</template>
+      <template v-if="report.connectivity_enabled === false">本轮仅用出口验证可用性，未单独测速。</template>
       <template v-else-if="report.connectivity_skipped_count">连通性筛选结果包含 {{ report.connectivity_skipped_count }} 个豁免节点。</template>
     </p>
     <p v-if="report.country_review_kept != null" class="hint mt-1">

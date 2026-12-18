@@ -221,6 +221,7 @@ class ExitLane:
 
     def __init__(self, checker, port):
         self.checker = checker
+        self.exit_policy = checker.exit_policy
         self.port = port
         self.group = "MERGE-EXIT-" + secrets.token_hex(8)
         self.password = secrets.token_hex(16)
@@ -256,6 +257,7 @@ class MihomoChecker:
     def __init__(self, config, worker_id: int = 0):
         self.cfg = config
         self.exit_only = not config.connectivity_enabled
+        self.exit_policy = config.data.get('exit_policy', 'subnet')
         self.exit_history = None
         self.included_countries = frozenset(config.data.get("included_countries", []))
         self.worker_id = worker_id
@@ -1105,7 +1107,7 @@ class MihomoChecker:
             record = results.get(dedup_key(proxy), {})
             if is_backend(proxy) or not record.get("connected"):
                 continue
-            if self.exit_history is not None and not record.get('fixed_exit'):
+            if self.exit_history is not None and not (record.get('fixed_exit') or record.get('dynamic_exit_passed')):
                 continue
             if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
                 continue

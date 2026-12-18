@@ -60,6 +60,7 @@ DEFAULTS: dict = {
     "purity_info_url": "https://my.ippure.com/v1/info",
     "purity_workers": 1,
     "connectivity_enabled": True,
+    "exit_policy": "subnet",
     "purity_delay_screen": True,
     "purity_delay_url": "https://cp.cloudflare.com/generate_204",  # legacy field
     # Optional extra front candidate. It must pass the same tests as subscription nodes.
@@ -349,6 +350,8 @@ class Config:
             errors.append("ini_url must be an https URL")
         errors.extend(self.output_path_errors())
         proxy = self.data.get("fetch_proxy_url", "")
+        if self.data.get('exit_policy', 'subnet') not in ('fixed', 'subnet', 'any'):
+            errors.append('出口策略必须是 fixed、subnet 或 any')
         if type(self.data.get("connectivity_enabled", True)) is not bool:
             errors.append("connectivity_enabled 必须是布尔值")
         if not re.fullmatch(r"https?://\S+", str(self.data.get("connectivity_url", ""))):

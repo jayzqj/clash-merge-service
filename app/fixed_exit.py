@@ -37,6 +37,11 @@ def local_ipv4():
         return None
 
 
+def allows_rotation(policy, addresses):
+    return policy == 'any' or (policy == 'subnet' and len(addresses) >= 2
+                               and len({ip.rsplit('.', 1)[0] for ip in addresses}) == 1)
+
+
 def sample_exit(checker, proxy):
     def query(url):
         try:
@@ -53,7 +58,10 @@ def sample_exit(checker, proxy):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
         first = list(pool.map(query, SITES))
-        if len(set(first) - {None, local_ipv4()}) > 1 or (not any(first) and getattr(checker, "exit_only", False) is True):
+        addresses = set(first) - {None, local_ipv4()}
+        if len(addresses) > 1 and not allows_rotation(getattr(checker, 'exit_policy', 'subnet'), addresses):
+            return [first]
+        if not any(first) and getattr(checker, "exit_only", False) is True:
             return [first]
         return [first, list(pool.map(query, SITES))]
 
@@ -61,6 +69,7 @@ def sample_exit(checker, proxy):
 class ExitHistory:
     def __init__(self, cfg):
         self.local_ip = local_ipv4()
+        self.policy = getattr(cfg, 'data', {}).get('exit_policy', 'subnet')
         self.path = cfg.path.parent / 'fixed_exits.json'
         self.entries = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
         if not isinstance(self.entries, dict):
@@ -72,7 +81,14 @@ class ExitHistory:
         return hashlib.sha256(dedup_key(config).encode()).hexdigest()
 
     def known_dynamic(self, proxy):
-        return self.dynamic(self.entries.get(self.identity(proxy)))
+        entry = self.entries.get(self.identity(proxy))
+        return self.dynamic(entry) and not allows_rotation(self.policy, self.history_ips(entry))
+
+    @staticmethod
+    def history_ips(entry):
+        if isinstance(entry, dict):
+            return set(entry.get('ips', []))
+        return {entry} if public_ipv4(entry) else set()
 
     @staticmethod
     def dynamic(entry):
@@ -107,7 +123,7 @@ class ExitHistory:
 
     def evaluate(self, proxy, record):
         samples = record.get('exit_samples', [])
-        addresses = {address for row in samples for address in row if address}
+        addresses = {address for row in samples for address in row if public_ipv4(address)}
         probes = {address for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip')
                   if (address := public_ipv4(record.get(field)))}
         addresses.update(probes)
@@ -115,20 +131,21 @@ class ExitHistory:
         local = self.local_ip
         if local in addresses and (len(addresses) > 1 or record.get('front_key')):
             addresses.remove(local)
-            if not addresses or (len(addresses) == 1 and local in probes):
+            if not addresses or local in probes:
                 return UNKNOWN, sorted(addresses)
         observed = sorted(addresses)
         if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
-                or record.get('purity_ip_mismatch')):
+                or record.get('purity_ip_mismatch')) and not allows_rotation(self.policy, addresses):
             return DYNAMIC, observed
-        if self.dynamic(previous):
+        history = self.history_ips(previous)
+        if self.dynamic(previous) and not allows_rotation(self.policy, history):
             return CHANGED, observed
-        if previous and addresses - {previous}:
-            if previous == local or local in addresses:
-                return UNKNOWN, observed
-            return CHANGED, [previous, *observed]
-        if len(samples) != 2 or sum(first == second and first in addresses for first, second in zip(*samples)) < 2:
+        if history and addresses - history and (local in history or local in addresses):
             return UNKNOWN, observed
+        if len(samples) != 2 or sum(first in addresses and second in addresses for first, second in zip(*samples)) < 2:
+            return UNKNOWN, observed
+        if history and addresses - history and not allows_rotation(self.policy, history | addresses):
+            return CHANGED, sorted(history | addresses)
         return None, observed
 
     def verify(self, proxies, records):
@@ -152,8 +169,15 @@ class ExitHistory:
             if reason:
                 record['exit_rejection'] = reason
             else:
-                record['exit_ip'] = self.entries[identity] = observed[0]
-                record['fixed_exit'] = True
+                if record.get('exit_ip') not in observed:
+                    record['exit_ip'] = observed[0]
+                combined = self.history_ips(self.entries.get(identity)) | set(observed)
+                if previous == 'changed' or len(combined) > 1:
+                    record['dynamic_exit_passed'] = True
+                    self.remember(identity, proxy, combined, stamp, legacy=previous == 'changed')
+                else:
+                    self.entries[identity] = observed[0]
+                    record['fixed_exit'] = True
             if reason in (CHANGED, DYNAMIC):
                 self.remember(identity, proxy, record['observed_ips'], stamp, legacy=previous == 'changed')
         self.save()
@@ -165,7 +189,7 @@ class ExitHistory:
             'status': 'changed', 'name': str(proxy.get('name', ''))[:256],
             'server': str(proxy.get('server', ''))[:256], 'protocol': str(proxy.get('type', '')),
             'marked': detail.get('marked', '' if legacy else stamp), 'seen': stamp,
-            'ips': sorted(set(detail.get('ips', [])) | set(addresses)),
+            'ips': sorted(self.history_ips(old) | set(addresses)),
         }
 
 

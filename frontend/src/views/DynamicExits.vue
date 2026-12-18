@@ -72,7 +72,7 @@ async function clear() {
     <h1>动态出口</h1>
     <button class="btn btn-secondary" :disabled="busy || running || loading || !!query || !total || !!failure" @click="target = 'all'">解除全部动态标记</button>
   </div>
-  <p class="hint mb-4">仅显示已因出口变化被排除的节点。旧记录在再次检测到节点时补充名称和入口，未保存的 IP 无法追溯。{{ running ? '检测结束后可解除标记。' : '' }}</p>
+  <p class="hint mb-4">这里记录观察到出口变化的节点，是否排除取决于出口策略。旧记录在再次检测到节点时补充名称和入口，未保存的 IP 无法追溯。{{ running ? '检测结束后可解除标记。' : '' }}</p>
   <section class="panel overflow-hidden scores dynamic-exits">
     <div class="filter-bar flex-wrap">
       <SearchInput v-model="query" placeholder="搜索节点名、协议、入口、出口 IP 或指纹" />

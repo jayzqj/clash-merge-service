@@ -45,6 +45,27 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.verify([['8.8.8.8'] * 3] * 2)['exit_rejection'], CHANGED)
         self.assertEqual(self.verify(stable)['exit_rejection'], CHANGED)
 
+    def test_subnet_rotation_and_history_policy_changes(self):
+        first, second = '8.8.8.8', '8.8.8.9'
+        samples = [[first, second, None], [second, first, None]]
+        self.assertTrue(self.verify(samples)['dynamic_exit_passed'])
+        self.assertFalse(ExitHistory(self.cfg).known_dynamic(self.node))
+        self.cfg.data = {'exit_policy': 'fixed'}
+        self.assertTrue(ExitHistory(self.cfg).known_dynamic(self.node))
+        self.cfg.data['exit_policy'] = 'subnet'
+        self.assertEqual(self.verify([['1.1.1.1'] * 3] * 2)['exit_rejection'], CHANGED)
+        self.assertTrue(ExitHistory(self.cfg).known_dynamic(self.node))
+        self.cfg.data['exit_policy'] = 'any'
+        self.assertFalse(ExitHistory(self.cfg).known_dynamic(self.node))
+        self.assertTrue(self.verify([[first] * 3, ['1.1.1.1'] * 3])['dynamic_exit_passed'])
+
+    def test_any_requires_two_matching_sources_across_rounds(self):
+        self.cfg.data = {'exit_policy': 'any'}
+        first = ['8.8.8.8', '1.1.1.1', None]
+        for samples in ([], [first], [first, [None] * 3], [first, [None, '1.1.1.1', '8.8.8.8']],
+                        [first, ['10.0.0.1', '1.1.1.1', None]]):
+            self.assertEqual(self.verify(samples)['exit_rejection'], UNKNOWN)
+
     def test_single_conflict_excludes(self):
         self.assertEqual(self.verify([['1.1.1.1'] * 3, ['1.1.1.1', '1.1.1.1', '8.8.8.8']])['exit_rejection'], DYNAMIC)
 

@@ -228,7 +228,7 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
         "purity_filter_excluded", "renamed_keyword_excluded", "chain_dependency_excluded",
         "exit_history_skipped", "fixed_exit_excluded", "exit_dedup_removed"))
     if not new and (report.get('fixed_exit_excluded') or report.get('exit_history_skipped')):
-        raise FetchError('guard', '固定出口筛选后无可发布节点，已保留原订阅')
+        raise FetchError('guard', '出口筛选后无可发布节点，已保留原订阅')
     if report.get("early_finish") and not new:
         raise FetchError("guard", "提前结束后没有可发布的节点，已保留原订阅")
     intentional += report.get("skipped_nodes", 0)
@@ -669,7 +669,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             verified = []
             for proxy in kept:
                 record = purity[dedup_key(proxy)]
-                if record.get('fixed_exit'):
+                if record.get('fixed_exit') or record.get('dynamic_exit_passed'):
                     verified.append(proxy)
                 else:
                     observed = '、'.join(record.get('observed_ips', [])) or record.get('connectivity_error') or '未获取 IPv4'
@@ -764,7 +764,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report.update(await state.progress.run_step(append_ipv4_names(doc, purity)))
             for proxy in doc['proxies']:
                 record = purity.get(dedup_key(proxy), {})
-                if not record.get('fixed_exit') or not proxy['name'].endswith(' ' + record['exit_ip']):
+                if not (record.get('fixed_exit') or record.get('dynamic_exit_passed')) or not proxy['name'].endswith(' ' + record['exit_ip']):
                     raise FetchError('output-names', '节点名称缺少本轮验证的出口 IPv4，已保留原订阅')
             report["tested_chains"] = pin_tested_chains(doc["proxies"], purity)
             fronts = tested_fronts(doc["proxies"])

@@ -64,7 +64,7 @@ def _node_counts_text(report: dict) -> str:
     add("排除协议后", "protocol_kept")
     add("历史动态出口预排除后", "exit_history_kept")
     add("连通性筛选后", "connectivity_passed")
-    add('固定出口验证后', 'fixed_exit_kept')
+    add('出口验证后', 'fixed_exit_kept')
     add("地区复核后", "country_review_kept")
     add("纯净度过滤后", "purity_filter_kept")
     if report.get("chain_dependency_excluded"):
@@ -105,7 +105,7 @@ def success_text(report: dict) -> str:
     if report.get("early_finish"):
         partial += f"提前结束，已完成 {report['completed_nodes']}/{report['total_nodes']} 个节点，跳过 {report['skipped_nodes']} 个\n"
     connectivity = (f"本轮连通性：通过 {report.get('connectivity_passed', 0)} 个，排除 {report.get('connectivity_excluded', 0)} 个\n"
-                    if report.get("connectivity_enabled", True) else "本轮仅用固定出口验证可用性，已关闭独立测速\n")
+                    if report.get("connectivity_enabled", True) else "本轮仅用出口验证判断可用性，已关闭独立测速\n")
     return (
         "Clash 合并订阅：本次执行成功\n"
         f"订阅源：{ok}/{total} 个成功\n"

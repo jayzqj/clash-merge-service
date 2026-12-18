@@ -135,6 +135,11 @@ class ExitOnlyTests(unittest.TestCase):
         client.auth = (web.ADMIN_USER, "test")
         with patch.object(web, "CFG", self.cfg), patch.object(web, "STATE", pipeline.ServiceState()), \
              patch.object(web, "_admin_password", "test"), patch.object(web, "_start_run") as trigger:
+            for policy in ('fixed', 'any', 'subnet', 'off'):
+                response = client.put('/api/config', json={'exit_policy': policy, 'run_now': False})
+                self.assertEqual(response.status_code, 400 if policy == 'off' else 200)
+                if policy != 'off':
+                    self.assertEqual(client.get('/api/config?summary=true').json()['exit_policy'], policy)
             for value in (0, "false"):
                 response = client.put("/api/config", json={"connectivity_enabled": value, "run_now": False})
                 self.assertEqual(response.status_code, 400)
@@ -387,6 +392,16 @@ class ExitOnlyTests(unittest.TestCase):
         self.assertIn("前置", report["rejections"][UNKNOWN][0])
         self.write.assert_not_called()
 
+    def test_rotation_without_connectivity_still_requires_both_rounds(self):
+        first = ['8.8.8.8', '8.8.8.9', None]
+        for policy, address in [('subnet', '8.8.8.10'), ('any', '1.1.1.1')]:
+            self.cfg.data['exit_policy'] = policy
+            self.samples.side_effect = [[first, [address] * 3], [first]]
+            report = self.run_pipeline([node(1), node(2)])
+            self.assertTrue(report['ok'], report.get('error'))
+            self.assertEqual(report['proxies_out'], 1)
+            self.assertEqual(len(report['rejections'][UNKNOWN]), 1)
+
     def test_real_pipeline_counts_do_not_duplicate_or_reset_availability(self):
         availability = self.root / "availability.json"
         availability.write_text('{"before": {}}', encoding="utf-8")
@@ -404,7 +419,7 @@ class ExitOnlyTests(unittest.TestCase):
         self.assertNotIn("连通性失败", report["rejections"])
         self.assertEqual(report["connectivity_samples"], [])
         self.assertEqual(availability.read_text(encoding="utf-8"), '{"before": {}}')
-        self.assertIn("仅用固定出口", success_text(report))
+        self.assertIn("仅用出口验证", success_text(report))
         self.assertEqual(sum(map(len, report["rejections"].values())), 2)
 
     def test_enabled_mode_skips_known_dynamic_and_checks_eligible_nodes(self):

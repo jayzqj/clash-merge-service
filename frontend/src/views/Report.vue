@@ -95,7 +95,7 @@ const groups = computed(() => {
       ['取得 IP 但缺少地区', result.exit_missing_country]
     ], note: '仅在主接口未返回完整 IP 和地区时使用 ip.sb。统计包含评分时的出口查询，地区筛选结果另计。' },
     { title: '检测与评分', icon: 'pulse', rows: [
-      ['连通性规则', exitOnly ? '仅验证固定出口，未单独测速' : result.connectivity_rounds ? `每条链路检测 ${result.connectivity_rounds} 次，至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
+      ['连通性规则', exitOnly ? '仅验证出口可用性，未单独测速' : result.connectivity_rounds ? `每条链路检测 ${result.connectivity_rounds} 次，至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
       ['检测方式', exitOnly ? '3 站 2 轮，至少 2 站连续返回一致的公网 IPv4' : result.purity_delay_screen == null ? null : result.purity_delay_screen ? `每进程每批最多 ${field('connectivity_batch_size')} 个 · ${field('purity_workers')} 个并行进程` : '逐个检测'],
       ['实际批次', !exitOnly && result.purity_delay_screen ? `共 ${field('connectivity_batches')} 批（含链路重试） · 最大一批 ${field('connectivity_batch_max')} 个` : null],
       ['批量请求异常', !exitOnly && result.purity_delay_screen ? `${field('connectivity_batch_errors')} 次` : null],
@@ -150,7 +150,7 @@ const groups = computed(() => {
     <NodeCounts v-if="last.included_countries && last.total_in != null" :report="last" :countries="countries" />
     <section v-if="last.rejection_counts" class="panel block-panel">
       <h2>筛选排除明细 · {{ Object.values(last.rejection_counts).reduce((total, count) => total + count, 0) }} 个</h2>
-      <p class="hint mt-2">每个节点只计入首次排除原因。出口 IPv4 由三个站点各测两轮，至少两个站点两轮成功，所有有效结果须一致。同出口同协议优先保留连通成功率高、延迟低的节点。</p>
+      <p class="hint mt-2">每个节点只计入首次排除原因。至少两个相同站点两轮均须返回有效公网 IPv4，出口变化按本轮策略判断。同出口同协议优先保留检测表现更好的节点。</p>
       <details v-for="(count, reason) in last.rejection_counts" :key="`${last.started_at}-${reason}`" class="mt-3" @toggle="count && loadRejected()">
         <summary>{{ reason }} · {{ count }} 个</summary>
         <p v-if="!count" class="hint">无排除节点</p>

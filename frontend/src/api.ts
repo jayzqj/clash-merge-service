@@ -33,6 +33,7 @@ export interface Config {
   check_front: { configured: boolean; name?: string; type?: string; server?: string; port?: number }
   check_front_enabled: boolean
   connectivity_enabled: boolean
+  exit_policy: 'fixed' | 'subnet' | 'any'
   connectivity_url: string
   connectivity_timeout_ms: number
   connectivity_rounds: number

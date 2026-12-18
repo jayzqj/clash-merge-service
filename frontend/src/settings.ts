@@ -12,7 +12,7 @@ export type SettingsPage = 'detection' | 'rules' | 'system'
 
 const samplingFields = ['connectivity_url', 'connectivity_timeout_ms', 'connectivity_rounds', 'purity_delay_screen', 'connectivity_batch_size'] as const
 const groups = {
-  connectivity: ['connectivity_enabled', ...samplingFields,
+  connectivity: ['connectivity_enabled', 'exit_policy', ...samplingFields,
     'included_countries', 'excluded_protocols', 'connectivity_skip_keywords'],
   purity: ['purity_enabled', 'purity_filter_enabled', 'purity_threshold', 'purity_workers'],
   risk: ['cloudflare_enabled', 'cloudflare_ig_enabled'],
@@ -44,6 +44,7 @@ export function updateSettings(config: Config, discard?: SettingsPage) {
   const values = {
     ...config,
     connectivity_enabled: config.connectivity_enabled ?? true,
+    exit_policy: config.exit_policy ?? 'subnet',
     connectivity_skip_keywords: (config.connectivity_skip_keywords ?? []).join('，'),
     included_countries: [...(config.included_countries ?? [])],
     excluded_protocols: [...(config.excluded_protocols ?? [])],
