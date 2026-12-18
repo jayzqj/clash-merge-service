@@ -4,13 +4,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app import mcii, web
 from app.config import Config
 from app.mcii_manager import Manager, matches_nodes
 from app.mcii_nodes import ReviewError, allocate, collect, select
-from app.mcii_remote import LoggedOut, Remote
+from app.mcii_remote import LoggedOut, Remote, digest, selection
 from app.pipeline import ServiceState
 from app.schedule import now_cst
 
@@ -239,6 +240,53 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             trigger.assert_not_called()
         self.assertEqual(self.remote.request.await_count, 2)
         self.assertNotIn('/sub/', self.manager.path.read_text(encoding='utf-8'))
+
+    async def test_manage_all_cleanup_and_progress(self):
+        account = self.manager.accounts['1']
+        self.items['11'].update(follow_source_ids=[])
+        self.items['12'] = dict(combo(), id=12, url='/sub/old')
+        account.update(remote='11', updated='today', last=digest(selection(self.items['11'])),
+                       items=self.manager.summaries(self.items))
+        self.manager.local(account, mcii.ORIGIN + 'sub/sample')
+        self.cfg.subscriptions.extend([dict(id='old', url=mcii.ORIGIN + 'sub/old?format=clash'),
+                                       dict(id='other', url='https://example.org/unrelated')])
+        await self.manager.action('manage-all', {})
+        job = self.manager.jobs[0]
+
+        async def delete(path, method):
+            self.assertEqual(job['current'], '1')
+            self.assertEqual((path, method), ('subscriptions/12', 'DELETE'))
+            self.items.pop('12')
+
+        self.remote.request.side_effect = delete
+        await self.manager.run(job)
+        self.assertEqual(job['status'], 'finished', job)
+        self.assertNotIn('current', job)
+        self.assertEqual(job['batch'], ['1'])
+        self.assertEqual([row['id'] for row in self.cfg.subscriptions], [account['local'], 'other'])
+        self.assertEqual(self.manager.state['backups']['1'][0]['remote'], '12')
+        self.assertEqual(len(account['items']), 1)
+
+    async def test_manage_all_takeover_and_protect_unsaved(self):
+        account = self.manager.accounts['1']
+        account.update(items=self.manager.summaries(self.items))
+        job = self.manager.enqueue('manage-all', [])
+        await self.manager.run(job)
+        self.assertEqual(account['remote'], '11')
+        self.assertTrue(self.manager.state['backups']['1'][0]['first'])
+        self.items['12'] = dict(combo(), id=12, url='/sub/old')
+        account.update(items=self.manager.summaries(self.items), updated='today')
+        job = self.manager.enqueue('manage-all', [])
+        await self.manager.run(job)
+        self.assertIn('1', job['failed'])
+        self.remote.request.assert_not_awaited()
+
+    async def test_write_throttle_does_not_block_queue(self):
+        response = httpx.Response(429, headers={'Retry-After': '3600'})
+        with patch.object(httpx.AsyncClient, 'request', return_value=response) as request:
+            with self.assertRaisesRegex(ReviewError, '429.*3600'):
+                await Remote('sample').request('subscriptions/11', 'PUT', {})
+            request.assert_awaited_once()
 
     async def test_migration_is_independent(self):
         encrypted = mcii.cipher(self.cfg).encrypt(b'example-session').decode()

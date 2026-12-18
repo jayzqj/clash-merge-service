@@ -45,7 +45,7 @@ from app.names import CC_TO_CN
 from app.pipeline import ServiceState, load_state, reschedule, run_pipeline, scheduler_loop
 from app.purity_diagnostics import issue_reasons, issue_summary
 from app.purity_history import change_score_cache, score_page
-from app.schedule import in_execution_window
+from app.schedule import in_execution_window, now_cst
 from app.score_cache import CacheConflict, METRICS, normalized_ip, valid_score
 from app import mcii, runtime
 from app.mcii_manager import Manager, ReviewError
@@ -422,8 +422,12 @@ async def api_purity_errors(started_at: str, reason: str, page: int = 1, metric:
 async def api_get_config(request: Request, summary: bool = False, _user: str = Depends(_check_auth)):
     view = _cfg().public_view()
     if summary:
-        mcii.describe(view.get('subscriptions', []), _cfg().subscriptions, mcii.read(_cfg()))
+        manager = getattr(app.state, 'mcii', None)
+        updates = {account['local']: account['updated'] for account in manager.accounts.values()
+                   if account.get('local') and account.get('updated')} if manager and manager.cfg is _cfg() else {}
         for source in view.get('subscriptions', []):
+            if source.get('id') in updates:
+                source.setdefault('updated_at', updates[source['id']])
             value = source.get('url', '')
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
             source['url'] = value[:160] + ('…' if len(value) > 160 else '')
@@ -808,7 +812,7 @@ async def api_add_subscription(body: SubscriptionIn,
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     updates = {}
-    if any(map(mcii.fingerprint, urls)):
+    if (body.mcii_cookie or body.mcii_clear or body.mcii_confirm) and any(map(mcii.fingerprint, urls)):
         updates, _ = await _mcii_review(urls, body, saving=True)
     if len(cfg.subscriptions) + len(urls) > MAX_SUBSCRIPTIONS:
         raise HTTPException(status_code=400,
@@ -820,7 +824,8 @@ async def api_add_subscription(body: SubscriptionIn,
             raise HTTPException(status_code=400,
                                 detail=f"第 {index} 个来源与已保存来源或本次输入重复，请移除重复项后重试")
         existing.add(identity)
-    sources = [{"id": cfg.new_subscription_id(), "url": url,
+    updated = now_cst().strftime('%Y-%m-%d %H:%M:%S')
+    sources = [{"id": cfg.new_subscription_id(), "url": url, "updated_at": updated,
                 "name": body.name.strip(), "enabled": True} for url in urls]
     cfg.data.setdefault("subscriptions", []).extend(sources)
     if updates:
@@ -897,7 +902,7 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
             raise HTTPException(status_code=400, detail=str(exc)) from None
     old_url = target['url']
     updates = {}
-    if mcii.fingerprint(url) and (body.enabled is None or body.url or body.name is not None or body.mcii_cookie or body.mcii_clear):
+    if mcii.fingerprint(url) and (body.mcii_cookie or body.mcii_clear or body.mcii_confirm):
         updates, _ = await _mcii_review([url], body, sub_id, saving=True)
         if not any(row is target and row['url'] == old_url for row in cfg.subscriptions):
             raise HTTPException(409, '订阅已变化，请刷新后重试')
@@ -919,6 +924,8 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
                     manager.save()
     if body.name is not None:
         target["name"] = body.name.strip()
+    if body.name is not None or body.url or body.enabled is not None:
+        target['updated_at'] = now_cst().strftime('%Y-%m-%d %H:%M:%S')
     if updates or (mcii.fingerprint(old_url) and url != old_url):
         mcii.save(cfg, updates)
     cfg.save()

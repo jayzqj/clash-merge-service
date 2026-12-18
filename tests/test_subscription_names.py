@@ -88,6 +88,7 @@ class SubscriptionNameTests(unittest.TestCase):
             self.assertFalse(response.json()["run_started"])
             self.assertEqual(response.json()["next_run"], self.state.next_run)
             stored = Config.load(self.cfg.path).subscriptions[0]
+            self.assertRegex(stored.pop("updated_at"), r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
             self.assertEqual(stored, {**original, "name": value.strip()})
         self.start.assert_not_called()
         self.reschedule.assert_not_called()

@@ -7,7 +7,7 @@ import Icon from './icons/Icon.vue'
 export type Account = {
   id: string; manual: boolean; auto: boolean; paused: boolean; valid: boolean
   capacity: number; limit: number; slots?: number; used?: number | null; email?: string
-  remote?: string; previous?: string; previousName?: string
+  remote?: string; managed?: boolean; previous?: string; previousName?: string
   items: {id: string; name: string; count: number}[]
   backups: {id: string; time: string; first: boolean}[]
 }
@@ -23,6 +23,12 @@ const query = ref('')
 const expiredOnly = ref(false)
 const expired = computed(() => props.accounts.filter(account => !account.valid))
 const available = computed(() => props.accounts.reduce((total, account) => total + account.capacity, 0))
+const eligible = computed(() => props.accounts.filter(account => account.valid && !account.manual))
+function manageAll() {
+  if (window.confirm(`托管全部 ${eligible.value.length} 个可用账号？已暂停的将恢复托管，登录失效和手动禁用的将跳过。\n未绑定的单个组合会先备份再接管。项目订阅生成并保存后，将删除同账号其他旧组合和对应本地订阅源，旧链接会失效。`)) {
+    props.run('manage-all', {})
+  }
+}
 const rows = computed(() => {
   const search = query.value.trim().toLowerCase()
   return props.accounts.filter(account => (!expiredOnly.value || !account.valid) &&
@@ -98,6 +104,7 @@ function approve(message: string, action: string, account: Account, remote?: str
       </div>
       <span class="hint mr-auto">可分配 {{ available.toLocaleString() }} 个节点</span>
       <label class="search"><Icon name="search" size="sm" /><input v-model="query" type="search" placeholder="搜索邮箱或 ID" aria-label="搜索邮箱或 ID"></label>
+      <button class="btn btn-secondary" :disabled="busy || !eligible.length" @click="manageAll"><Icon name="layers" size="sm" />一键全部托管</button>
       <button class="btn btn-primary" @click="open('新增账号')"><Icon name="plus" size="sm" />新增账号</button>
     </div>
     <div v-if="migration.invalid" class="history">
@@ -137,7 +144,7 @@ function approve(message: string, action: string, account: Account, remote?: str
           </div>
         </div>
         <footer>
-          <span><Icon name="layers" size="sm"/>{{ account.manual ? '手动禁用' : account.auto ? '自动停用' : account.paused ? '已暂停托管' : account.remote ? '托管中' : '未托管' }}</span>
+          <span><Icon name="layers" size="sm"/>{{ account.manual ? '手动禁用' : account.auto ? '自动停用' : account.paused ? '已暂停托管' : account.remote ? '托管中' : account.managed ? '托管中 · 待生成' : '未托管' }}</span>
           <button v-if="account.valid" class="text-link" @click="open('管理组合',account.id)">管理组合<Icon name="chevronRight" size="sm"/></button>
           <button v-else class="renew" @click="open('更新 Cookie',account.id)">更新 Cookie</button>
         </footer>

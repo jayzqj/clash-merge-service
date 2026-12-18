@@ -14,6 +14,7 @@ type NodeRow = {
 }
 type Counts = Record<string, number>
 type Job = {
+  current?: string; batch?: string[]
   id: string; start: string; scheduled: boolean; mode: string; status: string; reason?: string
   progress: Record<string, {page: number; count: number; fetched?: number; completed_at?: string; missing: number; complete: boolean; account: string}>
   errors: Record<string,string>; done: Record<string,string>; failed: Record<string,string>
@@ -64,7 +65,7 @@ function showHelp(mode: string, event: Event, pin = false) {
 function escapeHelp(event: KeyboardEvent) {
   if (event.key === 'Escape') closeHelp()
 }
-const labels: Record<string,string> = { sync: '同步节点', generate: '生成订阅', both: '一键同步并生成',
+const labels: Record<string,string> = { sync: '同步节点', generate: '生成订阅', both: '一键同步并生成', 'manage-all': '一键全部托管',
   running: '执行中', queued: '排队中', failed: '有异常', finished: '已完成', paused: '已暂停',
   review: '待确认', cancelled: '已取消', skipped: '已跳过', keep: '强制保留', exclude: '排除', normal: '普通' }
 const tab = ref(0)
@@ -136,7 +137,7 @@ async function run(action: string, body: object = {}) {
   busy.value = true
   try {
     const reply = await api<Reply>('mcii/manager/' + action, 'POST', body)
-    if (action === 'start') tab.value = 3
+    if (action === 'start' || action === 'manage-all') tab.value = 3
     if (action === 'settings') notify('同步设置已保存')
     if (action === 'visibility') notify('同步范围已保存')
     if (action === 'countries') notify('国家和协议已同步')
@@ -158,6 +159,12 @@ const statistics = computed(() => {
 })
 const latestSync = computed(() => statistics.value.map(row => row.time).filter(Boolean).sort().pop())
 const accounts = computed(() => new Map(data.value?.accounts.map(account => [account.id, account.email || `账号 #${account.id}`])))
+function accountTotal(job: Job) {
+  return job.batch?.length ?? job.preview?.details.length ?? 0
+}
+function processed(job: Job) {
+  return Object.keys(job.done).length + Object.keys(job.failed).length
+}
 const owner = (node: NodeRow) => accounts.value.get(data.value!.owners[node.exit_ip]) || '未分配'
 const rule = (node: NodeRow) => data.value!.rules[node.exit_ip] || 'normal'
 const checkedFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -328,10 +335,22 @@ async function copy() {
       <section v-for="job in data.jobs" :key="job.id" class="panel block-panel space-y-2">
         <div class="actions"><strong>{{ job.scheduled ? '定时' : '手动' }} · {{ labels[job.mode] }}</strong>
           {{ job.start }} · {{ labels[job.status] }}
-          <button v-if="['running','queued'].includes(job.status) && !job.preview" class="text-link" @click="run('pause',{id:job.id})">暂停</button>
+          <button v-if="['running','queued'].includes(job.status) && !job.preview && !job.batch" class="text-link" @click="run('pause',{id:job.id})">暂停</button>
           <button v-if="job.status === 'paused'" class="text-link" @click="run('resume',{id:job.id})">继续</button>
           <button v-if="['review','paused','queued'].includes(job.status)" class="text-link" @click="run('cancel',{id:job.id})">取消任务</button>
         </div>
+        <div v-if="accountTotal(job) && !['review','cancelled'].includes(job.status)" class="space-y-1">
+          <div class="flex flex-wrap gap-x-4 text-sm tabular-nums" aria-live="polite">
+            <strong>账号进度 {{ processed(job) }} / {{ accountTotal(job) }}</strong>
+            <span class="text-emerald-700">成功 {{ Object.keys(job.done).length }}</span>
+            <span :class="{'text-red-700': Object.keys(job.failed).length}">失败 {{ Object.keys(job.failed).length }}</span>
+            <span v-if="job.current && job.status === 'running'" class="break-all">当前执行 {{ accounts.get(job.current) || `账号 #${job.current}` }}</span>
+          </div>
+          <progress class="w-full h-2 accent-emerald-600" aria-label="账号进度" :value="processed(job)" :max="accountTotal(job)"></progress>
+        </div>
+        <p v-else-if="job.current && job.status === 'running'">正在核对账号 {{ accounts.get(job.current) || job.current }}</p>
+        <p v-for="id in job.batch" :key="id" class="break-all">{{ accounts.get(id) || `账号 #${id}` }} ·
+          <span :class="{'text-red-700': job.failed[id]}">{{ job.done[id] || job.failed[id] || (job.current === id ? '执行中' : labels[job.status] === '已取消' ? '已取消' : '等待处理') }}</span></p>
         <p v-if="job.reason" class="alert">{{ job.reason }}</p>
         <p v-for="warning in job.warnings" :key="warning">{{ warning }}</p>
         <p v-for="(progress,country) in job.progress" :key="country">{{ countryLabel(country) }} · {{ progress.complete ? '完成' : '已处理' }} {{ progress.page - 1 }} 页 · 去重前 {{ progress.fetched ?? '—' }} · 国家内去重后 {{ progress.count }} · 缺少 IP {{ progress.missing }}
@@ -344,8 +363,8 @@ async function copy() {
           <p v-for="row in job.preview.details" :key="row.id">{{ accounts.get(row.id) || `账号 #${row.id}` }} · {{ row.count ? summary(row.countries) : '停用本地订阅源' }} · 配额 {{ row.count }}/{{ row.capacity }} · 新增 {{ row.added }} · 移除 {{ row.removed }}
             {{ job.done[row.id] }} {{ job.failed[row.id] }}</p>
           <button v-if="job.status === 'review'" class="btn btn-primary" @click="run('confirm',{id:job.id,confirm:job.preview.confirm})">确认生成并保存订阅源</button>
-          <button v-if="job.status === 'failed' && Object.keys(job.failed).length" class="btn btn-secondary" @click="run('retry',{id:job.id})">仅重试失败账号</button>
         </div>
+        <button v-if="job.status === 'failed' && Object.keys(job.failed).length" class="btn btn-secondary" @click="run('retry',{id:job.id})">仅重试失败账号</button>
       </section>
     </template>
     <section v-if="tab === 4" class="panel block-panel space-y-4">

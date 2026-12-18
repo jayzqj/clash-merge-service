@@ -44,7 +44,7 @@ class Remote:
         headers = {'Cookie': 'nodepool_session=' + self.token, 'Origin': ORIGIN.rstrip('/'),
                    'Referer': ORIGIN, 'Accept': 'application/json'}
         async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
-            while True:
+            for attempt in range(2):
                 try:
                     response = await client.request(method, ORIGIN + 'api/v1/' + path, headers=headers,
                                                     json=data, params=params)
@@ -56,6 +56,8 @@ class Remote:
                             seconds = int(delay) if delay.isdigit() else parsedate_to_datetime(delay).timestamp() - time.time()
                         except (ValueError, TypeError, OverflowError):
                             seconds = 60
+                        if attempt or seconds > 5 or method != 'GET':
+                            raise ReviewError(f'原站限流（HTTP 429），请在 {max(1, int(seconds))} 秒后重试')
                         await asyncio.sleep(max(1, seconds))
                         continue
                     if not response.is_success:

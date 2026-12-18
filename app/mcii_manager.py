@@ -112,6 +112,7 @@ class Manager:
         elif row:
             row['enabled'] = False
         if row:
+            row['updated_at'] = stamp()
             try:
                 self.cfg.save()
             except Exception:
@@ -189,6 +190,14 @@ class Manager:
         history[:] = [row for row in history if row['first'] or row in changes[:10]]
         self.save()
 
+    def takeover(self, key, remote, item):
+        row = next((row for row in self.cfg.subscriptions if mcii.fingerprint(row['url'], remote=True)
+                    == mcii.fingerprint(link(item), remote=True)), None)
+        if row and any(other.get('local') == row['id'] for other in self.accounts.values()):
+            raise ReviewError('该订阅源已关联其他账号')
+        self.backup(key, item, True)
+        self.accounts[key].update(remote=remote, local=row and row['id'], last=digest(selection(item)))
+
     async def account_action(self, action, body):
         key = body['id']
         account = self.accounts[key]
@@ -225,12 +234,7 @@ class Manager:
                 account.update(old)
                 del self.state['removed'][key]
             else:
-                row = next((row for row in self.cfg.subscriptions if mcii.fingerprint(row['url'], remote=True)
-                            == mcii.fingerprint(link(item), remote=True)), None)
-                if row and any(other.get('local') == row['id'] for other in self.accounts.values()):
-                    raise ReviewError('该订阅源已关联其他账号')
-                self.backup(key, item, True)
-                account.update(remote=remote, local=row and row['id'], last=digest(selection(item)))
+                self.takeover(key, remote, item)
         elif action == 'restore':
             entry = next(row for row in self.state['backups'][key] if row['id'] == body['backup'])
             if entry['remote'] != account.get('remote'):
@@ -252,8 +256,9 @@ class Manager:
             account['items'] = self.summaries(restored)
             self.state['owners'] = {address: owner for address, owner in self.state['owners'].items() if owner != key}
             row = self.source(account)
-            if row and row['url'] != link(current):
+            if row:
                 row['url'] = link(current)
+                row['updated_at'] = stamp()
                 self.cfg.save()
         else:
             raise ReviewError('未知操作')
@@ -312,7 +317,7 @@ class Manager:
         state = self.state
         accounts = []
         for key, account in self.accounts.items():
-            public = {field: value for field, value in account.items() if field not in ('session', 'last')}
+            public = {field: value for field, value in account.items() if field not in ('session', 'last', 'cleanup')}
             old = state['removed'].get(key, {})
             local = self.source(old)
             backups = [{field: entry[field] for field in ('id', 'time', 'first')}
@@ -380,16 +385,98 @@ class Manager:
             if not account['valid'] or account.get('paused') or self.manual(account):
                 continue
             try:
+                job['current'] = key
                 account.update(await self.inspect(self.client(account), key))
             except LoggedOut:
                 account['valid'] = False
                 job['warnings'].append(f'账号 {key} 登录失效')
+            finally:
+                job.pop('current', None)
         preview = self.preview()
         skipped = preview['total'] - preview['count']
         job['warnings'] = [text for text in job['warnings'] if not text.startswith('账号等级不足，已跳过')]
         if skipped:
             job['warnings'].append(f'账号等级不足，已跳过 {skipped} 个没有可用来源的节点')
         return preview
+
+    async def cleanup(self, account, client, items):
+        pending = account.get('cleanup')
+        if not pending:
+            return 0
+        key = account['id']
+        remote = account['remote']
+        kept = items.get(remote)
+        row = self.source(account)
+        if (not kept or not kept['nodes'] or not row or not row.get('enabled', True)
+                or not account.get('updated') or account.get('last') != digest(selection(kept))
+                or mcii.fingerprint(row['url'], remote=True) != mcii.fingerprint(link(kept), remote=True)):
+            raise ReviewError('托管链接或节点已变化，已保留旧组合')
+        deleted = 0
+        for code, expected in list(pending.items()):
+            protected = {owner.get('local') for owner in self.accounts.values() if owner.get('local')}
+            if any(source['id'] in protected and mcii.fingerprint(source['url'], remote=True) == expected['url']
+                   for source in self.cfg.subscriptions):
+                raise ReviewError('旧订阅源仍有关联账号，已保留')
+            if code == remote or expected['url'] == mcii.fingerprint(link(kept), remote=True):
+                raise ReviewError('旧链接与托管链接冲突')
+            if code in items:
+                item = items[code]
+                if (digest(combination(item)) != expected['body']
+                        or mcii.fingerprint(link(item), remote=True) != expected['url']):
+                    raise ReviewError('旧组合已变化，请重新确认全部托管')
+                self.backup(key, item)
+                await client.request('subscriptions/' + code, 'DELETE')
+                items = await client.subscriptions()
+                if (code in items or remote not in items or link(items[remote]) != link(kept)
+                        or selection(items[remote]) != selection(kept)):
+                    raise ReviewError('删除结果未确认，请核对原站组合')
+            saved = self.cfg.subscriptions
+            remaining = [source for source in saved if mcii.fingerprint(source['url'], remote=True) != expected['url']]
+            if len(remaining) != len(saved):
+                self.cfg.data['subscriptions'] = remaining
+                try:
+                    self.cfg.save()
+                except Exception:
+                    self.cfg.data['subscriptions'] = saved
+                    raise
+                mcii.save(self.cfg)
+            account['items'] = self.summaries(items)
+            del pending[code]
+            deleted += 1
+            self.save()
+        return deleted
+
+    async def manage_account(self, key, task):
+        account = self.accounts[key]
+        if not account['valid'] or self.manual(account):
+            raise ReviewError('登录失效或已手动禁用')
+        client = self.client(account)
+        profile = await client.identity()
+        if profile['id'] != key:
+            raise ReviewError('账号身份发生变化')
+        items = await client.subscriptions()
+        account.update(profile, items=self.summaries(items))
+        if set(items) - set(task['items']) or account.get('remote') != task['remote']:
+            raise ReviewError('组合已变化，请刷新后重新执行全部托管')
+        if not account.get('remote') and items:
+            if len(items) != 1:
+                raise ReviewError('存在多个未绑定组合，请先指定托管组合')
+            code = next(iter(items))
+            self.takeover(key, code, items[code])
+            task['remote'] = code
+        remote = account.get('remote')
+        if remote and remote not in items:
+            raise ReviewError('托管组合已不存在')
+        account.update(paused=False, managed=True)
+        pending = account.setdefault('cleanup', {})
+        for code, item in items.items():
+            if code != remote:
+                pending[code] = dict(url=mcii.fingerprint(link(item), remote=True), body=digest(combination(item)))
+        self.save()
+        if not account.get('updated') or not remote:
+            return '已托管，等待生成订阅'
+        deleted = await self.cleanup(account, client, items)
+        return f'已托管，已清理 {deleted} 个旧组合' if deleted else '已托管'
 
     async def publish(self, key, task):
         account = self.accounts[key]
@@ -443,38 +530,56 @@ class Manager:
             raise ReviewError('原站写入结果与分配方案不符')
         self.local(account, link(current))
         account.update(last=digest(selection(current)), updated=stamp(), items=self.summaries(items))
+        self.save()
+        if account.get('cleanup'):
+            await self.cleanup(account, client, items)
         await self.refresh_profile(key)
         return result
 
     async def generate(self, job):
+        bulk = job['mode'] == 'manage-all'
+        job['failed'].clear()
         for key, task in job['plan'].items():
             if key in job['done']:
                 continue
+            job['current'] = key
+            self.save()
             try:
-                job['done'][key] = await self.publish(key, task)
-                owners = self.state['owners']
-                for address in list(owners):
-                    if owners[address] == key:
-                        del owners[address]
-                owners.update(dict.fromkeys(task['choices'], key))
-                job['failed'].pop(key, None)
+                operation = self.manage_account(key, task) if bulk else self.publish(key, task)
+                job['done'][key] = await asyncio.wait_for(operation, timeout=60)
+                if not bulk:
+                    owners = self.state['owners']
+                    for address in list(owners):
+                        if owners[address] == key:
+                            del owners[address]
+                    owners.update(dict.fromkeys(task['choices'], key))
+            except asyncio.TimeoutError:
+                job['failed'][key] = '原站处理超过 60 秒，请核对后重试'
             except Exception as error:
                 if isinstance(error, LoggedOut) and key in self.accounts:
                     self.accounts[key]['valid'] = False
                 job['failed'][key] = describe(error)
+            job.pop('current', None)
             self.save()
         if not job['failed']:
-            self.state['target'] = job['preview']['count']
+            if not bulk:
+                self.state['target'] = job['preview']['count']
             job.pop('plan')
 
     def enqueue(self, mode, countries, scheduled=False):
-        if mode not in ('sync', 'both', 'generate'):
+        if mode not in ('sync', 'both', 'generate', 'manage-all'):
             raise ReviewError('任务类型无效')
-        if mode != 'generate' and not countries:
+        if mode in ('sync', 'both') and not countries:
             raise ReviewError('请先选择国家')
         job = dict(id=uuid4().hex, mode=mode, scheduled=scheduled, start=stamp(), status='queued',
                    pages={}, progress={}, errors={}, failed={}, done={}, history={}, warnings=[])
-        if mode != 'generate':
+        if mode == 'manage-all':
+            job['plan'] = {key: dict(remote=account.get('remote'), items=[row['id'] for row in account['items']])
+                           for key, account in self.accounts.items() if account['valid'] and not self.manual(account)}
+            if not job['plan']:
+                raise ReviewError('没有可托管的账号')
+            job['batch'] = list(job['plan'])
+        elif mode != 'generate':
             for country in countries:
                 job['pages'][country] = {}
                 job['progress'][country] = dict(page=1, missing=0, count=0, fetched=0)
@@ -568,7 +673,7 @@ class Manager:
                     job['plan'] = plan
                     self.save()
             if 'plan' in job:
-                if not job['done'] and not job['failed'] and not job['scheduled']:
+                if job['mode'] != 'manage-all' and not job['done'] and not job['failed'] and not job['scheduled']:
                     review = await self.review(job)
                     plan = review.pop('plan')
                     if review != job['preview'] or plan != job['plan']:
@@ -683,7 +788,11 @@ class Manager:
                         rules.pop(address, None)
             elif action == 'import':
                 return await self.import_rows(body)
+            elif action == 'manage-all':
+                self.enqueue('manage-all', [])
             elif action == 'start':
+                if body['mode'] == 'manage-all':
+                    raise ReviewError('请从账号管理确认全部托管')
                 if not self.scope():
                     raise ReviewError('请先在国家管理中选择国家')
                 self.enqueue(body['mode'], self.scope())

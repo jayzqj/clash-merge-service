@@ -1,13 +1,5 @@
-export interface MciiInfo {
-  configured: boolean
-  error?: string
-  updated: string | null
-  missing: number
-  follows: { source_id: number; name: string; owners: string[] }[]
-}
-
 export interface Source {
-  mcii?: MciiInfo
+  updated_at?: string
   id: string
   name?: string
   enabled: boolean
