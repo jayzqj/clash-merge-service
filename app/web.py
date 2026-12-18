@@ -48,6 +48,7 @@ from app.purity_history import change_score_cache, score_page
 from app.schedule import in_execution_window
 from app.score_cache import CacheConflict, METRICS, normalized_ip, valid_score
 from app import mcii, runtime
+from app.mcii_manager import Manager, ReviewError
 from app.node_links import import_source, import_sources, is_node_source, normalize_links, source_identity, MAX_SOURCE_LENGTH, PROTOCOLS
 
 log = logging.getLogger(__name__)
@@ -214,6 +215,8 @@ async def lifespan(app: FastAPI):
     STATE = load_state(CFG)
     task = _spawn(scheduler_loop(CFG, STATE))
     _spawn(mcii.refresh_loop(CFG))
+    app.state.mcii = Manager(CFG, MAX_SUBSCRIPTIONS)
+    _spawn(app.state.mcii.loop())
     log.info("clash-merge service started; next run %s", STATE.next_run)
     yield
     pending = list(_TASKS)
@@ -716,6 +719,23 @@ def _check_mcii(request: Request):
         raise HTTPException(401, '查重码无效')
 
 
+@app.get('/api/mcii/manager')
+async def mcii_manager(_user: str = Depends(_check_auth)):
+    return app.state.mcii.view()
+
+
+@app.post('/api/mcii/manager/{action}')
+async def mcii_action(action: str, body: dict, _user: str = Depends(_check_auth)):
+    try:
+        return await app.state.mcii.action(action, body)
+    except ReviewError as error:
+        raise HTTPException(400, str(error)) from None
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError, IndexError):
+        raise HTTPException(400, '请求或原站数据异常，请刷新后重试') from None
+    except OSError:
+        raise HTTPException(500, '本地保存失败，请检查存储') from None
+
+
 @app.get('/api/mcii/key')
 async def mcii_key(_user: str = Depends(_check_auth)):
     return {'key': _mcii_key()}
@@ -887,13 +907,23 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
                for s in cfg.subscriptions):
             raise HTTPException(status_code=400, detail="subscription already exists")
         target["url"] = url
+    managed = False
     if body.enabled is not None:
         target["enabled"] = body.enabled
+        manager = getattr(app.state, 'mcii', None)
+        if manager and manager.cfg is cfg:
+            for account in manager.accounts.values():
+                if account.get('local') == sub_id:
+                    managed = True
+                    account['auto'] = False
+                    manager.save()
     if body.name is not None:
         target["name"] = body.name.strip()
     if updates or (mcii.fingerprint(old_url) and url != old_url):
         mcii.save(cfg, updates)
     cfg.save()
+    if managed and body.url is None:
+        return _saved_sources_response()
     # A display-name edit changes no pipeline inputs or schedule.
     if body.url is None and body.enabled is None:
         return {"ok": True, "run_started": False,

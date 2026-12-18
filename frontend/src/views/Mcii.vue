@@ -1,0 +1,331 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { api } from '@/api'
+import { notify, errorText, refresh } from '@/state'
+import Pagination from '@/components/common/Pagination.vue'
+
+type NodeRow = {
+  id: number; exit_ip: string; type: string; name: string; country: string; region: string
+  sources: {id: number; name: string}[]; latency_ms: number | null; last_checked_at: string
+}
+type Account = {
+  id: string; name: string; manual: boolean; auto: boolean; paused: boolean; valid: boolean
+  capacity: number; limit: number; remote?: string; previous?: string; previousName?: string
+  items: {id: string; name: string; count: number}[]
+  backups: {id: string; time: string; first: boolean}[]
+}
+type Counts = Record<string, number>
+type Job = {
+  id: string; start: string; scheduled: boolean; mode: string; status: string; reason?: string
+  progress: Record<string, {page: number; count: number; missing: number; complete: boolean; account: string}>
+  errors: Record<string,string>; done: Record<string,string>; failed: Record<string,string>
+  warnings: string[]; history: Record<string,string>
+  preview?: {total: number; count: number; confirm: string; rules: Counts; details: {
+    id: string; name: string; countries: Counts; count: number; added: number; removed: number; capacity: number
+  }[]}
+}
+type Settings = {targets: Counts; countries: string[]; times: string[]; enabled: boolean; notify: boolean}
+type Model = {
+  countries: {code: string; name: string}[]
+  accounts: Account[]; nodes: NodeRow[]; rules: Record<string,string>; owners: Record<string,string>
+  settings: Settings; jobs: Job[]; migration: Counts; snapshots: Record<string,string>
+}
+type Backup = {name: string; nodes: {node_id: number; source_id: number}[]; rule_profile_id: number | null
+  source_ids: number[]; follow_source_ids: number[]}
+type Reply = {confirm?: string; rows?: {line: number; name: string; id: string; action: string}[]
+  saved?: number; original?: Backup; plan?: Backup}
+const tabs = ['节点列表', '账号管理', '同步设置', '任务记录']
+const labels: Record<string,string> = { sync: '同步节点', generate: '生成订阅', both: '一键同步并生成',
+  running: '执行中', queued: '排队中', failed: '有异常', finished: '已完成', paused: '已暂停',
+  review: '待确认', cancelled: '已取消', skipped: '已跳过', keep: '强制保留', exclude: '排除', normal: '普通' }
+const tab = ref(0)
+const data = ref<Model>()
+const busy = ref(false)
+const failure = ref('')
+const settings = ref<Settings>()
+const code = ref('')
+const time = ref('08:00')
+const selected = ref(new Set<string>())
+const page = ref(1)
+const cookies = ref('')
+const updating = ref('')
+const review = ref<Reply>()
+const restore = ref<{id: string; backup: string; result: Reply}>()
+const filters = reactive({q: '', countries: [] as string[], protocol: '', source: '', owner: '', assigned: '',
+  min: '', max: '', rule: '', sort: 'latency', selected: false})
+const size = 40
+let timer: number
+let requestId = 0
+function windowScroll() { window.scrollTo(0, 0) }
+async function load() {
+  const current = ++requestId
+  try {
+    const result = await api<Model>('mcii/manager')
+    if (current !== requestId) return
+    failure.value = ''
+    data.value = result
+    settings.value ??= structuredClone(result.settings)
+    const ips = new Set(result.nodes.map(node => node.exit_ip))
+    const before = selected.value.size
+    for (const ip of selected.value) if (!ips.has(ip)) selected.value.delete(ip)
+    if (before > selected.value.size) notify(`取消了 ${before - selected.value.size} 个已消失出口的勾选`, 'info')
+    page.value = Math.min(page.value, Math.max(1, Math.ceil(filtered.value.length / size)))
+  } catch (error) { failure.value = errorText(error) }
+}
+onMounted(() => {
+  load()
+  timer = window.setInterval(() => {
+    if (!busy.value && !document.hidden) load()
+  }, 5000)
+})
+onUnmounted(() => window.clearInterval(timer))
+async function run(action: string, body: object = {}) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const reply = await api<Reply>('mcii/manager/' + action, 'POST', body)
+    if (action === 'start') tab.value = 3
+    if (action === 'settings') notify('同步设置已保存')
+    if (action === 'verify') notify('登录有效，已刷新组合')
+    if (['remove','restore','rebind'].includes(action)) refresh()
+    return reply
+  } catch (error) { notify(errorText(error), 'error') }
+  finally { await load(); busy.value = false }
+}
+function resetImport(id = '') {
+  cookies.value = ''
+  review.value = undefined
+  updating.value = id
+}
+async function importRows() {
+  const reply = await run('import', {cookies: cookies.value, id: updating.value, confirm: review.value?.confirm})
+  if (reply?.saved != null) {
+    notify(`已保存 ${reply.saved} 个账号`)
+    resetImport()
+  } else review.value = reply
+}
+async function restoreBackup(id: string, backup: string, confirm?: string) {
+  const result = await run('restore', {id, backup, confirm})
+  if (result) restore.value = result.confirm ? {id, backup, result} : undefined
+}
+function approve(message: string, action: string, id: string, remote?: string) {
+  if (window.confirm(message)) run(action, {id, remote})
+}
+function addCountry() {
+  const country = code.value.trim().toUpperCase()
+  if (!/^[A-Z]{2}$/.test(country)) return notify('请填写两位国家或地区代码', 'error')
+  settings.value!.targets[country] ??= 0
+  if (!settings.value!.countries.includes(country)) settings.value!.countries.push(country)
+  code.value = ''
+}
+function removeCountry(country: string) {
+  delete settings.value!.targets[country]
+  settings.value!.countries = settings.value!.countries.filter(value => value !== country)
+}
+const nodes = computed(() => data.value?.nodes ?? [])
+const accounts = computed(() => new Map(data.value?.accounts.map(account => [account.id, account.name])))
+const sources = computed(() => new Map(nodes.value.flatMap(node => node.sources.map(source => [source.id,source.name] as const))))
+const owner = (node: NodeRow) => accounts.value.get(data.value!.owners[node.exit_ip]) || '未分配'
+const rule = (node: NodeRow) => data.value!.rules[node.exit_ip] || 'normal'
+const filtered = computed(() => {
+  const query = filters.q.trim().toLowerCase()
+  return nodes.value.filter(node => {
+    const address = node.exit_ip
+    const assigned = accounts.value.has(data.value!.owners[address])
+    return (!query || [node.name, address, node.country, node.region, ...node.sources.map(source => source.name)]
+      .join(' ').toLowerCase().includes(query)) &&
+      (!filters.countries.length || filters.countries.includes(node.country)) &&
+      (!filters.protocol || filters.protocol === node.type) &&
+      (!filters.source || node.sources.some(source => String(source.id) === filters.source)) &&
+      (!filters.owner || filters.owner === data.value!.owners[address]) &&
+      (!filters.assigned || assigned === (filters.assigned === 'yes')) &&
+      (!filters.rule || filters.rule === rule(node)) &&
+      (filters.min === '' || node.latency_ms != null && node.latency_ms >= Number(filters.min)) &&
+      (filters.max === '' || node.latency_ms != null && node.latency_ms <= Number(filters.max)) &&
+      (!filters.selected || selected.value.has(address))
+  }).sort((left, right) => {
+    if (filters.sort === 'country') return left.country.localeCompare(right.country)
+    if (filters.sort === 'owner') return owner(left).localeCompare(owner(right))
+    if (filters.sort === 'checked') return (right.last_checked_at || '').localeCompare(left.last_checked_at || '')
+    return (left.latency_ms ?? Infinity) - (right.latency_ms ?? Infinity)
+  })
+})
+watch(filters, () => page.value = 1)
+const visible = computed(() => filtered.value.slice((page.value - 1) * size, page.value * size))
+const counts = computed(() => {
+  const result: Counts = {}
+  for (const node of nodes.value) if (selected.value.has(node.exit_ip)) result[node.country] = (result[node.country] || 0) + 1
+  return result
+})
+function summary(values: Counts) { return Object.entries(values).map(([key, value]) => `${key} ${value}`).join(' · ') }
+function choose(rows: NodeRow[]) { for (const row of rows) selected.value.add(row.exit_ip) }
+async function copy() {
+  try { await navigator.clipboard.writeText([...selected.value].join('\n')); notify('出口 IP 已复制') }
+  catch { notify('浏览器不允许访问剪贴板', 'error') }
+}
+</script>
+<template>
+  <div class="page-title"><h1>MCII</h1><button class="btn btn-secondary" @click="load">刷新</button></div>
+  <div class="tab-strip flex-wrap">
+    <button v-for="(name,index) in tabs" :key="name" :aria-pressed="tab === index" @click="tab = index">{{ name }}</button>
+  </div>
+  <p v-if="failure" class="alert">{{ failure }}</p>
+  <fieldset v-if="data && settings" class="space-y-4 mt-4 min-w-0" :disabled="busy">
+    <template v-if="tab === 0">
+      <section class="panel block-panel space-y-3">
+        <div class="actions">
+          <strong>{{ nodes.length }} 个出口</strong>
+          <span class="hint">同步范围 {{ data.settings.countries.join('、') || '尚未设置' }}</span>
+          <button class="text-link mr-auto" @click="tab = 2">修改范围</button>
+          <button v-for="mode in ['sync','generate','both']" :key="mode" class="btn"
+            :class="mode === 'both' ? 'btn-primary' : 'btn-secondary'" @click="run('start',{mode})">{{ labels[mode] }}</button>
+        </div>
+        <div class="filters">
+          <label class="field col-span-2"><input v-model="filters.q" type="search" placeholder="搜索节点、出口 IP、地区或来源"></label>
+          <select v-model="filters.protocol" aria-label="协议"><option value="">全部协议</option>
+            <option v-for="protocol in new Set(nodes.map(node => node.type))" :key="protocol">{{ protocol }}</option></select>
+          <select v-model="filters.source" aria-label="来源"><option value="">全部来源</option>
+            <option v-for="[id,name] in sources" :key="id" :value="String(id)">{{ name }}</option></select>
+          <select v-model="filters.owner" aria-label="账号"><option value="">全部账号</option>
+            <option v-for="[id,name] in accounts" :key="id" :value="id">{{ name }}</option></select>
+          <select v-model="filters.assigned" aria-label="分配状态"><option value="">全部状态</option><option value="yes">已分配</option><option value="no">未分配</option></select>
+          <select v-model="filters.rule" aria-label="规则"><option value="">全部规则</option>
+            <option v-for="value in ['keep','exclude','normal']" :key="value" :value="value">{{ labels[value] }}</option></select>
+          <label class="field"><input v-model="filters.min" type="number" min="0" placeholder="最低延迟 ms"></label>
+          <label class="field"><input v-model="filters.max" type="number" min="0" placeholder="最高延迟 ms"></label>
+          <select v-model="filters.sort" aria-label="排序"><option value="latency">延迟升序</option><option value="checked">最近检测</option><option value="country">国家</option><option value="owner">所属账号</option></select>
+        </div>
+        <div class="actions"><label v-for="country in Object.keys(data.snapshots)" :key="country">
+          <input v-model="filters.countries" type="checkbox" :value="country"> {{ country }}</label></div>
+      </section>
+      <section class="panel overflow-hidden">
+        <div class="filter-bar actions">
+          <strong>已选 {{ selected.size }}</strong><span>{{ summary(counts) }}</span>
+          <button class="text-link" @click="choose(visible)">全选本页</button>
+          <button class="text-link" @click="choose(filtered)">全选筛选结果</button>
+          <label><input v-model="filters.selected" type="checkbox"> 查看已选</label>
+          <button class="text-link" @click="selected.clear(); filters.selected = false">清空选择</button>
+          <button v-for="value in ['keep','exclude','normal']" :key="value" class="btn btn-secondary"
+            :disabled="!selected.size" @click="run('rules',{ips:[...selected],rule:value})">{{ value === 'normal' ? '恢复默认' : labels[value] }}</button>
+          <button class="text-link" :disabled="!selected.size" @click="copy">复制出口 IP</button>
+        </div>
+        <div class="overflow-x-auto"><table class="w-full">
+          <thead><tr><th>节点 / 协议</th><th>出口 IP / 地区</th><th>延迟</th><th>来源</th><th>最近检测</th><th>所属账号</th><th>规则</th></tr></thead>
+          <tbody><tr v-for="node in visible" :key="node.exit_ip">
+            <td><label><input v-model="selected" type="checkbox" :value="node.exit_ip"> {{ node.name }}</label><small>{{ node.type }}</small></td>
+            <td>{{ node.exit_ip }}<small>{{ node.country }} {{ node.region }}</small></td>
+            <td>{{ node.latency_ms ?? '—' }} ms</td><td>{{ node.sources.map(source => source.name).join('、') }}</td>
+            <td>{{ node.last_checked_at }}</td><td>{{ owner(node) }}</td><td>{{ labels[rule(node)] }}</td>
+          </tr></tbody>
+        </table></div>
+        <p v-if="!visible.length" class="empty">{{ nodes.length ? '没有符合筛选条件的节点' : '请在账号管理中验证登录，再到同步设置选择国家并同步。' }}</p>
+        <div class="pager"><Pagination v-model:page="page" :total="filtered.length" :page-size="size" /></div>
+      </section>
+    </template>
+    <template v-if="tab === 1">
+      <section class="panel block-panel space-y-3">
+        <p class="hint">首次迁移已导入 {{ data.migration.imported }} · 重复 {{ data.migration.duplicate }} · 已失效 {{ data.migration.invalid }} · 待验证 {{ data.migration.pending }}</p>
+        <label class="field">{{ updating ? `更新账号 #${updating}` : '新增账号 · 支持批量粘贴' }}
+          <textarea v-model="cookies" autocomplete="off" spellcheck="false" placeholder="每行一个 nodepool_session=…" @input="review = undefined"></textarea>
+        </label>
+        <p v-for="row in review?.rows" :key="row.line">第 {{ row.line }} 行 {{ row.name }} {{ row.id }} · {{ row.action }}</p>
+        <div class="actions"><button class="btn btn-primary" :disabled="!cookies.trim()" @click="importRows">{{ review ? '确认保存' : '验证 Cookie' }}</button>
+          <button v-if="cookies || updating" class="btn btn-secondary" @click="resetImport()">取消</button></div>
+      </section>
+      <section v-if="restore" class="panel block-panel space-y-2">
+        <h2>恢复预览 · {{ restore.result.original?.name }}</h2>
+        <p>可恢复 {{ restore.result.plan?.nodes.length }} / {{ restore.result.original?.nodes.length }} 个节点。失效项目将跳过，恢复后暂停托管。</p>
+        <div v-for="(entry,index) in [restore.result.original,restore.result.plan]" :key="index">
+          <strong>{{ index ? '可恢复内容' : '原始备份' }}</strong>
+          <p>跟随来源 {{ entry?.follow_source_ids?.join('、') || '无' }} · 来源 {{ entry?.source_ids?.join('、') || '无' }} · 规则 {{ entry?.rule_profile_id ?? '无' }}</p>
+          <details><summary>节点 / 来源</summary>{{ entry?.nodes.map(node => `${node.node_id}/${node.source_id}`).join('、') }}</details>
+        </div>
+        <button class="btn btn-primary" @click="restoreBackup(restore.id,restore.backup,restore.result.confirm)">确认恢复</button>
+        <button class="btn btn-secondary" @click="restore = undefined">取消</button>
+      </section>
+      <section v-for="account in data.accounts" :key="account.id" class="panel block-panel space-y-3">
+        <div class="actions"><strong>{{ account.name }} #{{ account.id }}</strong>
+          <span>{{ account.valid ? '登录有效' : '需更新 Cookie' }} · 可分配 {{ account.capacity }} / {{ account.limit }}</span>
+          <span v-if="account.manual">手动禁用</span><span v-if="account.auto">自动停用</span>
+          <button class="text-link" @click="run('verify',{id:account.id})">验证登录</button>
+          <button class="text-link" @click="resetImport(account.id); windowScroll()">更新 Cookie</button>
+          <button class="text-link" @click="approve('清除该账号的登录凭据？','clear',account.id)">清除 Cookie</button>
+          <button class="text-red-700" @click="approve('移除账号并禁用本地订阅源？原站组合会保留。','remove',account.id)">移除账号</button>
+        </div>
+        <div v-for="item in account.items" :key="item.id" class="actions">{{ item.name }} · {{ item.count }} 个节点
+          <template v-if="account.remote === item.id">{{ account.paused ? '已暂停托管' : '托管中' }}
+            <button v-if="account.paused" class="text-link" @click="approve('允许后续生成操作更新此组合？','manage',account.id)">恢复托管</button>
+          </template>
+          <template v-else-if="!account.remote">
+            <button v-if="account.previous === item.id" class="text-link" @click="approve('恢复关联并复用原订阅源？','rebind',account.id,item.id)">恢复关联 {{ account.previousName }}</button>
+            <button v-else class="text-link" @click="approve(`确认备份并接管「${item.name}」？生成时会替换节点、清空跟随来源，并关联匹配的本地订阅源。`,'takeover',account.id,item.id)">备份并接管</button>
+          </template>
+        </div>
+        <details v-if="account.backups.length"><summary>组合备份（{{ account.backups.length }}）</summary>
+          <p v-for="backup in account.backups" :key="backup.id">{{ backup.time }} · {{ backup.first ? '首次接管' : '变更前' }}
+            <button class="text-link" @click="restoreBackup(account.id,backup.id); windowScroll()">预览恢复</button></p>
+        </details>
+      </section>
+    </template>
+    <template v-if="tab === 2">
+      <section class="panel block-panel space-y-4">
+        <h2>同步范围与国家目标</h2>
+        <p class="hint">勾选国家用于手动同步。定时任务仅同步目标大于零的国家。目标全为零时暂停定时任务和生成。</p>
+        <div class="actions"><label class="field"><input v-model="code" list="mcii-countries" placeholder="国家代码，例如 US" @keyup.enter="addCountry"></label>
+          <datalist id="mcii-countries"><option v-for="entry in data.countries" :key="entry.code" :value="entry.code">{{ entry.name }}</option></datalist>
+          <button class="text-link" @click="run('countries')">读取原站国家列表</button>
+          <button class="btn btn-secondary" @click="addCountry">添加国家</button></div>
+        <div v-for="country in Object.keys(settings.targets)" :key="country" class="actions">
+          <label><input v-model="settings.countries" type="checkbox" :value="country"> {{ country }}</label>
+          <label class="field">目标节点数<input v-model.number="settings.targets[country]" type="number" min="0"></label>
+          <span class="hint">{{ data.snapshots[country] || '尚未同步' }}</span>
+          <button class="text-link" @click="removeCountry(country)">移除</button>
+        </div>
+      </section>
+      <section class="panel block-panel space-y-4">
+        <label><input v-model="settings.enabled" type="checkbox"> 每日同步并生成（北京时间）</label>
+        <div class="actions"><label class="field"><input v-model="time" type="time"></label>
+          <button class="btn btn-secondary" :disabled="!time" @click="settings.times = [...new Set([...settings.times,time])].sort()">添加时间</button>
+          <button v-for="value in settings.times" :key="value" class="btn btn-secondary" @click="settings.times = settings.times.filter(item => item !== value)">{{ value }} ×</button></div>
+        <label><input v-model="settings.notify" type="checkbox"> 异常时发送微信通知（沿用系统通知开关和渠道）</label>
+        <p class="hint">生成后只保存订阅源，沿用原检测计划。</p>
+        <button class="btn btn-primary" @click="run('settings',settings)">保存同步设置</button>
+      </section>
+    </template>
+    <template v-if="tab === 3">
+      <p class="hint">已结束任务保留 72 小时。手动生成需确认预览。</p>
+      <section v-for="job in data.jobs" :key="job.id" class="panel block-panel space-y-2">
+        <div class="actions"><strong>{{ job.scheduled ? '定时' : '手动' }} · {{ labels[job.mode] }}</strong>
+          {{ job.start }} · {{ labels[job.status] }}
+          <button v-if="['running','queued'].includes(job.status) && !job.preview" class="text-link" @click="run('pause',{id:job.id})">暂停</button>
+          <button v-if="job.status === 'paused'" class="text-link" @click="run('resume',{id:job.id})">继续</button>
+          <button v-if="['review','paused','queued'].includes(job.status)" class="text-link" @click="run('cancel',{id:job.id})">取消任务</button>
+        </div>
+        <p v-if="job.reason" class="alert">{{ job.reason }}</p>
+        <p v-for="warning in job.warnings" :key="warning">{{ warning }}</p>
+        <p v-for="(progress,country) in job.progress" :key="country">{{ country }} · {{ progress.complete ? '完成' : '已处理' }} {{ progress.page - 1 }} 页 · {{ progress.count }} 个出口 · 缺少 IP {{ progress.missing }}
+          <span v-if="job.errors[country]" class="text-red-700">{{ job.errors[country] }}
+            <button class="text-link" @click="run('country',{id:job.id,country})">重试该国</button></span>
+          <span v-if="job.history[country]">沿用 {{ job.history[country] }} 的结果</span></p>
+        <div v-if="job.preview" class="space-y-2">
+          <strong>分配预览 · 入选 {{ job.preview.count }} / {{ job.preview.total }} · 强制保留 {{ job.preview.rules.keep || 0 }} · 排除 {{ job.preview.rules.exclude || 0 }}</strong>
+          <p v-for="row in job.preview.details" :key="row.id">{{ row.name }} #{{ row.id }} · {{ row.count ? summary(row.countries) : '停用本地订阅源' }} · 配额 {{ row.count }}/{{ row.capacity }} · 新增 {{ row.added }} · 移除 {{ row.removed }}
+            {{ job.done[row.id] }} {{ job.failed[row.id] }}</p>
+          <button v-if="job.status === 'review'" class="btn btn-primary" @click="run('confirm',{id:job.id,confirm:job.preview.confirm})">确认生成并保存订阅源</button>
+          <button v-if="job.status === 'failed' && Object.keys(job.failed).length" class="btn btn-secondary" @click="run('retry',{id:job.id})">仅重试失败账号</button>
+        </div>
+      </section>
+    </template>
+  </fieldset>
+</template>
+<style scoped>
+.actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px; font-size:14px }
+.filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(140px,44%),1fr)); gap:10px }
+.filters > * { min-width:0 }
+label:not(.field) { display:inline-flex; align-items:center; gap:6px }
+td, th { padding:12px 16px; text-align:left; font-size:13px; border-bottom:1px solid #e9eef4; min-width:110px }
+td:first-child { min-width:200px }
+td { overflow-wrap:anywhere }
+small { display:block; color:var(--muted) }
+summary { cursor:pointer }
+</style>

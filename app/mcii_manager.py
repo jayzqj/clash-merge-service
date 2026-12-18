@@ -1,0 +1,595 @@
+import asyncio
+import json
+import logging
+import re
+import time
+from collections import Counter
+from copy import deepcopy
+from uuid import uuid4
+
+from fastapi import HTTPException
+
+from app import mcii, notify
+from app.mcii_nodes import ReviewError, allocate, collect, select, unique
+from app.mcii_remote import LoggedOut, Remote, combination, digest, link, selection
+from app.purity_history import _replace_history
+from app.schedule import now_cst
+
+
+def stamp():
+    return now_cst().strftime('%Y-%m-%d %H:%M:%S')
+
+
+def describe(error):
+    return str(error) if isinstance(error, ReviewError) else '处理失败，请检查原站数据和本地存储'
+
+
+def pair(node):
+    return {'node_id': node['id'], 'source_id': node['sources'][0]['id']}
+
+
+class Manager:
+    def __init__(self, cfg, maximum=200):
+        self.cfg = cfg
+        self.maximum = maximum
+        self.path = cfg.path.parent / 'data' / 'mcii-manager.json'
+        self.lock = asyncio.Lock()
+        self.running = False
+        self.state = json.loads(self.path.read_bytes()) if self.path.exists() else {
+            'settings': {'countries': [], 'targets': {}, 'times': [], 'enabled': False, 'notify': False},
+            'accounts': {}, 'removed': {}, 'backups': {}, 'snapshots': {}, 'rules': {},
+            'owners': {}, 'jobs': [], 'migration': {'imported': 0, 'duplicate': 0, 'invalid': 0,
+                'pending': [row['session'] for row in mcii.read(cfg).values() if row.get('session')]}}
+        self.accounts = self.state['accounts']
+        self.jobs = self.state['jobs']
+        self.save()
+
+    def save(self):
+        self.path.parent.mkdir(exist_ok=True, mode=0o700)
+        _replace_history(self.path, json.dumps(self.state, ensure_ascii=False, separators=(',', ':')).encode())
+
+    def client(self, account):
+        if not account.get('session'):
+            raise LoggedOut('缺少 Cookie')
+        return Remote(mcii.cipher(self.cfg).decrypt(account['session'].encode()).decode())
+
+    def source(self, account):
+        return next((row for row in self.cfg.subscriptions if row['id'] == account.get('local')), None)
+
+    def manual(self, account):
+        row = self.source(account)
+        return bool(row and not row.get('enabled', True) and not account.get('auto'))
+
+    def local(self, account, url=None, remove=False):
+        row = self.source(account)
+        if row and self.manual(account) and not remove:
+            raise ReviewError('订阅源已手动禁用')
+        saved = deepcopy(self.cfg.subscriptions)
+        if url:
+            if any(mcii.fingerprint(other['url'], remote=True) == mcii.fingerprint(url, remote=True)
+                   for other in saved if other['id'] != account.get('local')):
+                raise ReviewError('订阅地址已存在，请先确认关联')
+            if not row:
+                if len(saved) >= self.maximum:
+                    raise ReviewError('本地订阅源数量达到上限')
+                row = {'id': self.cfg.new_subscription_id(), 'name': 'MCII · ' + account['name']}
+                self.cfg.data.setdefault('subscriptions', []).append(row)
+            row.update(url=url, enabled=True)
+        elif row:
+            row['enabled'] = False
+        if row:
+            try:
+                self.cfg.save()
+            except Exception:
+                self.cfg.data['subscriptions'] = saved
+                raise
+            account.update(local=row['id'], auto=not url and not remove)
+
+    async def inspect(self, remote, expected=None):
+        identity = await remote.identity()
+        if expected and identity['id'] != expected:
+            raise ReviewError('账号 ID 不匹配，请通过新增账号添加')
+        items = await remote.subscriptions()
+        identity['items'] = self.summaries(items)
+        return identity
+
+    @staticmethod
+    def summaries(items):
+        return [dict(id=key, name=item['name'], count=len(item['nodes'] or []),
+                     pairs=selection(item)[0])
+                for key, item in items.items()]
+
+    async def migrate(self):
+        migration = self.state['migration']
+        for encrypted in list(migration['pending']):
+            try:
+                identity = await self.inspect(self.client({'session': encrypted}))
+                key = identity['id']
+                if key in self.accounts or key in self.state['removed']:
+                    status = 'duplicate'
+                else:
+                    self.accounts[key] = dict(identity, session=encrypted, valid=True)
+                    status = 'imported'
+            except LoggedOut:
+                status = 'invalid'
+            except Exception:
+                continue
+            migration[status] += 1
+            migration['pending'].remove(encrypted)
+            self.save()
+
+    async def import_rows(self, body):
+        lines = body['cookies'].splitlines()
+        if not 1 <= len(lines) <= 100 or body.get('id') and len(lines) != 1:
+            raise ReviewError('单次最多 100 行，更新指定账号时请仅填写一行')
+        rows, valid = [], {}
+        for index, line in enumerate(lines, 1):
+            try:
+                token = mcii.session(line)
+                identity = await self.inspect(Remote(token), body.get('id'))
+                key = identity['id']
+                if key in valid:
+                    raise ReviewError('批次内重复，跳过')
+                valid[key] = (identity, token)
+                rows.append(dict(line=index, id=key, name=identity['name'],
+                                 action='更新 Cookie' if key in self.accounts else '新增'))
+            except HTTPException:
+                rows.append(dict(line=index, action='Cookie 格式错误，跳过'))
+            except Exception as error:
+                rows.append(dict(line=index, action=describe(error)))
+        signature = digest([rows, body['cookies']])
+        if body.get('confirm') != signature:
+            return {'rows': rows, 'confirm': signature}
+        for key, (identity, token) in valid.items():
+            encrypted = mcii.cipher(self.cfg).encrypt(token.encode()).decode()
+            self.accounts.setdefault(key, {}).update(identity, session=encrypted, valid=True)
+        self.save()
+        return {'saved': len(valid)}
+
+    def backup(self, key, item, first=False):
+        history = self.state['backups'].setdefault(key, [])
+        entry = dict(id=uuid4().hex, remote=str(item['id']), time=stamp(), first=first,
+                     updated=item.get('updated_at'), body=combination(item))
+        history.insert(0, entry)
+        changes = [row for row in history if not row['first']]
+        history[:] = [row for row in history if row['first'] or row in changes[:10]]
+        self.save()
+
+    async def account_action(self, action, body):
+        key = body['id']
+        account = self.accounts[key]
+        if action == 'remove':
+            manual = self.manual(account)
+            self.local(account, remove=True)
+            self.state['removed'][key] = {field: account.get(field) for field in ('local', 'remote', 'paused', 'last')}
+            self.state['removed'][key]['auto'] = not manual
+            del self.accounts[key]
+        elif action == 'clear':
+            account.pop('session', None)
+            account['valid'] = False
+        elif action == 'manage':
+            account['paused'] = False
+        elif action == 'verify':
+            try:
+                account.update(await self.inspect(self.client(account), key), valid=True)
+            except LoggedOut:
+                account['valid'] = False
+                self.save()
+                raise
+        elif action in ('takeover', 'rebind'):
+            if account.get('remote'):
+                raise ReviewError('已有托管组合')
+            remote = body['remote']
+            client = self.client(account)
+            if (await client.identity())['id'] != key:
+                raise ReviewError('账号身份发生变化')
+            item = (await client.subscriptions())[remote]
+            if action == 'rebind':
+                old = self.state['removed'][key]
+                if old['remote'] != remote or not self.source(old):
+                    raise ReviewError('历史关联不匹配')
+                account.update(old)
+                del self.state['removed'][key]
+            else:
+                row = next((row for row in self.cfg.subscriptions if mcii.fingerprint(row['url'], remote=True)
+                            == mcii.fingerprint(link(item), remote=True)), None)
+                if row and any(other.get('local') == row['id'] for other in self.accounts.values()):
+                    raise ReviewError('该订阅源已关联其他账号')
+                self.backup(key, item, True)
+                account.update(remote=remote, local=row and row['id'], last=digest(selection(item)))
+        elif action == 'restore':
+            entry = next(row for row in self.state['backups'][key] if row['id'] == body['backup'])
+            if entry['remote'] != account.get('remote'):
+                raise ReviewError('备份不属于当前组合')
+            client = self.client(account)
+            item = (await client.subscriptions())[entry['remote']]
+            plan = await client.restore_plan(entry)
+            signature = digest([entry, plan, combination(item)])
+            if body.get('confirm') != signature:
+                return {'original': entry['body'], 'plan': plan, 'confirm': signature}
+            self.backup(key, item)
+            await client.request('subscriptions/' + entry['remote'], 'PUT', plan)
+            account['paused'] = True
+            self.save()
+            restored = await client.subscriptions()
+            current = restored[entry['remote']]
+            if selection(current) != selection(plan) or current['name'] != plan['name'] or current['rule_profile_id'] != plan['rule_profile_id']:
+                raise ReviewError('原站恢复结果与预览不符，已暂停托管，请核对原站组合')
+            account['items'] = self.summaries(restored)
+            self.state['owners'] = {address: owner for address, owner in self.state['owners'].items() if owner != key}
+            row = self.source(account)
+            if row and row['url'] != link(current):
+                row['url'] = link(current)
+                self.cfg.save()
+        else:
+            raise ReviewError('未知操作')
+        self.save()
+        return {}
+
+    def capacity(self, account):
+        if not account['valid'] or account.get('paused') or self.manual(account):
+            return 0
+        if not account.get('remote') and len(account['items']) >= account['slots']:
+            return 0
+        return max(0, account['limit'] - sum(item['count'] for item in account['items']
+                                              if item['id'] != account.get('remote')))
+
+    def view(self):
+        state = self.state
+        accounts = []
+        for key, account in self.accounts.items():
+            public = {field: value for field, value in account.items() if field not in ('session', 'last')}
+            old = state['removed'].get(key, {})
+            local = self.source(old)
+            backups = [{field: entry[field] for field in ('id', 'time', 'first')}
+                       for entry in state['backups'].get(key, []) if entry['remote'] == account.get('remote')]
+            accounts.append(dict(public, capacity=self.capacity(account), manual=self.manual(account),
+                                 backups=backups, previous=local and old.get('remote'),
+                                 previousName=local and (local.get('name') or local['id'])))
+        return dict(settings=state['settings'], accounts=accounts, rules=state['rules'], owners=state['owners'],
+                    countries=state.get('countries', []),
+                    migration=dict(state['migration'], pending=len(state['migration']['pending'])),
+                    nodes=list(unique(state['snapshots']).values()),
+                    snapshots={key: value['time'] for key, value in state['snapshots'].items()},
+                    jobs=[{key: value for key, value in job.items() if key not in ('pages', 'plan')}
+                          for job in self.jobs])
+
+    def preview(self, countries):
+        state = self.state
+        targets = {key: count for key, count in state['settings']['targets'].items() if count}
+        if not targets:
+            raise ReviewError('目标全为零，已暂停生成')
+        required = set(targets) | set(countries)
+        missing = required - state['snapshots'].keys()
+        if missing:
+            raise ReviewError('缺少完整结果，请先同步 ' + ', '.join(sorted(missing)))
+        rows = unique(state['snapshots'])
+        selected = select(rows, targets, state['rules'])
+        capacities = {key: self.capacity(account) for key, account in self.accounts.items() if self.capacity(account)}
+        total = sum(targets.values())
+        groups = allocate(selected, capacities, state['owners'], total, total < state.get('target', 0))
+        if not selected:
+            raise ReviewError('没有符合条件的出口，已保留原订阅')
+        plan, details = {}, []
+        for key, account in self.accounts.items():
+            nodes = groups.get(key, [])
+            if not nodes and (key not in capacities or not account.get('local') or account.get('auto')
+                              or key not in state['owners'].values()):
+                continue
+            previous = next(({tuple(value) for value in item['pairs']} for item in account['items']
+                             if item['id'] == account.get('remote')), set())
+            choices = {node['exit_ip']: pair(node) for node in nodes}
+            chosen = {(value['node_id'], value['source_id']) for value in choices.values()}
+            plan[key] = dict(choices=choices, remote=account.get('remote'))
+            details.append(dict(id=key, name=account['name'], count=len(nodes), capacity=capacities[key],
+                                countries=dict(Counter(node['country'] for node in nodes)),
+                                added=len(chosen - previous), removed=len(previous - chosen)))
+        return {'plan': plan, 'details': details, 'total': total, 'count': len(selected),
+                'rules': dict(Counter(state['rules'].values())), 'confirm': digest([targets, plan, details])}
+
+    async def review(self, job):
+        for key, account in self.accounts.items():
+            if not account['valid'] or account.get('paused') or self.manual(account):
+                continue
+            try:
+                account.update(await self.inspect(self.client(account), key))
+            except LoggedOut:
+                account['valid'] = False
+                job['warnings'].append(f'账号 {key} 登录失效')
+        return self.preview(job['errors'])
+
+    async def publish(self, key, task):
+        account = self.accounts[key]
+        choices = task['choices']
+        if account.get('remote') != task['remote'] or not self.capacity(account):
+            raise ReviewError('账号关联或可用状态已变化')
+        if not choices:
+            self.local(account)
+            return '已自动停用'
+        client = self.client(account)
+        items = await client.subscriptions()
+        remote = account.get('remote')
+        current = items[remote] if remote else None
+        if not remote and len(items) >= account['slots']:
+            raise ReviewError('请先确认接管已有组合')
+        if len(choices) + sum(len(item['nodes'] or []) for code, item in items.items() if code != remote) > account['limit']:
+            raise ReviewError('账号剩余名额已变化')
+        desired = dict(name=current['name'] if current else 'MCII · 自动订阅', nodes=list(choices.values()),
+                       source_ids=[], follow_source_ids=[], rule_profile_id=current['rule_profile_id'] if current else 0)
+        result = '内容一致'
+        if not current:
+            existing_ids = set(items)
+            created = await client.request('subscriptions', 'POST', desired)
+            created = created.get('item') or created.get('subscription') or created
+            if isinstance(created, dict) and created.get('id'):
+                remote = str(int(created['id']))
+            else:
+                fresh = await client.subscriptions()
+                matches = [code for code, item in fresh.items() if code not in existing_ids
+                           and item['name'] == desired['name'] and selection(item) == selection(desired)]
+                if len(matches) != 1:
+                    raise ReviewError('原站创建结果不明确，请验证账号后核对组合')
+                remote = matches[0]
+            account['remote'] = task['remote'] = remote
+            self.save()
+            result = '已创建'
+        elif selection(current) != selection(desired):
+            if digest(selection(current)) != account.get('last'):
+                self.backup(key, current)
+            await client.request('subscriptions/' + remote, 'PUT', desired)
+            result = '已更新'
+        if result != '内容一致':
+            items = await client.subscriptions()
+        current = items[remote]
+        if selection(current) != selection(desired):
+            raise ReviewError('原站写入结果与分配方案不符')
+        self.local(account, link(current))
+        account.update(last=digest(selection(current)), updated=stamp(), items=self.summaries(items))
+        return result
+
+    async def generate(self, job):
+        for key, task in job['plan'].items():
+            if key in job['done']:
+                continue
+            try:
+                job['done'][key] = await self.publish(key, task)
+                owners = self.state['owners']
+                for address in list(owners):
+                    if owners[address] == key:
+                        del owners[address]
+                owners.update(dict.fromkeys(task['choices'], key))
+                job['failed'].pop(key, None)
+            except Exception as error:
+                if isinstance(error, LoggedOut) and key in self.accounts:
+                    self.accounts[key]['valid'] = False
+                job['failed'][key] = describe(error)
+            self.save()
+        if not job['failed']:
+            self.state['target'] = job['preview']['total']
+            job.pop('plan')
+
+    def enqueue(self, mode, countries, scheduled=False):
+        if mode not in ('sync', 'both', 'generate'):
+            raise ReviewError('任务类型无效')
+        if mode != 'generate' and not countries:
+            raise ReviewError('请先选择国家')
+        job = dict(id=uuid4().hex, mode=mode, scheduled=scheduled, start=stamp(), status='queued',
+                   pages={}, progress={}, errors={}, failed={}, done={}, history={}, warnings=[])
+        if mode != 'generate':
+            for country in countries:
+                job['pages'][country] = {}
+                job['progress'][country] = dict(page=1, missing=0, count=0)
+        self.jobs.insert(0, job)
+        self.save()
+        return job
+
+    async def sync(self, job):
+        pending = [country for country in job['pages'] if country not in job['errors']]
+
+        async def worker(account):
+            while pending and job['status'] == 'running':
+                country = pending.pop(0)
+                progress = job['progress'][country]
+                progress['account'] = account['id']
+                try:
+                    client = self.client(account)
+                    while job['status'] == 'running':
+                        items, done = await client.page(progress['page'], countries=country, status='healthy')
+                        rows, missing = collect(country, items, job['pages'][country])
+                        progress.update(page=progress['page'] + 1, missing=progress['missing'] + missing, count=len(rows))
+                        if done:
+                            self.state['snapshots'][country] = dict(rows=rows, time=stamp())
+                            del job['pages'][country]
+                            progress['complete'] = True
+                        else:
+                            job['pages'][country] = rows
+                        self.save()
+                        if done:
+                            break
+                except LoggedOut:
+                    account['valid'] = False
+                    job['warnings'].append(f"账号 {account['id']} 登录失效")
+                    pending.insert(0, country)
+                    self.save()
+                    return
+                except Exception as error:
+                    job['errors'][country] = describe(error)
+                    self.save()
+
+        while pending and job['status'] == 'running':
+            available = [account for account in self.accounts.values() if account['valid']]
+            if not available:
+                break
+            await asyncio.gather(*(worker(account) for account in available))
+        if job['status'] == 'paused':
+            return
+        if pending:
+            job.update(status='paused', reason='无可用登录凭据，请更新后继续')
+            self.save()
+            await self.alert(job)
+            return
+        rows = unique(self.state['snapshots'])
+        self.state['rules'] = {key: rule for key, rule in self.state['rules'].items() if key in rows}
+        job['history'] = {key: self.state['snapshots'][key]['time'] for key in job['errors']
+                          if key in self.state['snapshots']}
+
+    async def alert(self, job):
+        settings = self.state['settings']
+        if settings['notify'] and self.cfg.notify_enabled and self.cfg.wechat_webhook:
+            messages = [job.get('reason'), *job['warnings']]
+            for group in ('errors', 'failed'):
+                messages.extend(f'{key} {value}' for key, value in job[group].items())
+            if any(messages):
+                await notify.send_wechat(self.cfg.wechat_webhook, 'MCII ' + job['start'] + '\n' +
+                                         '\n'.join(filter(None, messages))[:1500])
+
+    async def run(self, job):
+        self.running = True
+        try:
+            job['status'] = 'running'
+            self.save()
+            if 'plan' not in job:
+                await self.sync(job)
+                if job['status'] == 'paused':
+                    return
+                if job['mode'] != 'sync':
+                    review = await self.review(job)
+                    plan = review.pop('plan')
+                    job['preview'] = review
+                    if not job['scheduled']:
+                        job['status'] = 'review'
+                        self.save()
+                        return
+                    job['plan'] = plan
+                    self.save()
+            if 'plan' in job:
+                if not job['done'] and not job['failed'] and not job['scheduled']:
+                    review = await self.review(job)
+                    plan = review.pop('plan')
+                    if review != job['preview'] or plan != job['plan']:
+                        job.pop('plan')
+                        job.update(status='review', preview=review)
+                        job['warnings'].append('方案已变化，请重新确认')
+                        self.save()
+                        return
+                await self.generate(job)
+        except Exception as error:
+            job['reason'] = describe(error)
+        finally:
+            self.running = False
+        job.update(status='failed' if job['errors'] or job['failed'] or job.get('reason') else 'finished',
+                   ended=time.time())
+        self.save()
+        await self.alert(job)
+
+    def tick(self, now):
+        settings = self.state['settings']
+        minute = now.strftime('%Y-%m-%d %H:%M')
+        if self.state.get('minute') == minute:
+            return
+        self.state['minute'] = minute
+        previous = len(self.jobs)
+        self.jobs[:] = [job for job in self.jobs if time.time() - job.get('ended', time.time()) < 72 * 3600]
+        countries = [key for key, value in settings['targets'].items() if value]
+        if countries and settings['enabled'] and minute[-5:] in settings['times']:
+            busy = any(job['status'] in ('queued', 'running', 'paused') for job in self.jobs)
+            if busy:
+                self.jobs.insert(0, dict(id=uuid4().hex, mode='both', scheduled=True, start=stamp(),
+                                         status='skipped', reason='已有 MCII 任务', ended=time.time(),
+                                         progress={}, warnings=[], failed={}, done={}, errors={}, history={}))
+            else:
+                self.enqueue('both', countries, True)
+        if previous != len(self.jobs) or minute[-5:] in settings['times']:
+            self.save()
+
+    async def loop(self):
+        retry = 0
+        task = None
+        try:
+            while True:
+                self.tick(now_cst())
+                if not task or task.done():
+                    if task:
+                        try:
+                            task.result()
+                        except Exception:
+                            logging.error('MCII 任务执行异常，请检查持久化文件和通知渠道')
+                    if time.time() >= retry and self.state['migration']['pending']:
+                        async with self.lock:
+                            await self.migrate()
+                        retry = time.time() + 300
+                    job = next((job for job in reversed(self.jobs) if job['status'] in ('queued', 'running')), None)
+                    task = asyncio.create_task(self.run(job)) if job and not self.lock.locked() else None
+                await asyncio.sleep(1)
+        finally:
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def action(self, action, body):
+        async with self.lock:
+            if action == 'pause':
+                job = next(job for job in self.jobs if job['id'] == body['id'])
+                if job['status'] not in ('queued', 'running') or 'plan' in job:
+                    raise ReviewError('仅可暂停同步任务')
+                job.update(status='paused', reason='手动暂停')
+            elif self.running:
+                raise ReviewError('任务执行中，请稍后再试')
+            elif action == 'countries':
+                account = next((account for account in self.accounts.values() if account['valid']), None)
+                if not account:
+                    raise ReviewError('请先添加有效账号')
+                options = await self.client(account).request('options')
+                self.state['countries'] = [dict(code=row['code'], name=row['name']) for row in options['countries']]
+            elif action == 'settings':
+                countries = list(dict.fromkeys(body['countries']))
+                targets = body['targets']
+                times = sorted(set(body['times']))
+                if (any(not re.fullmatch('[A-Z]{2}', code) for code in [*countries, *targets])
+                        or any(type(value) is not int or not 0 <= value <= 40000 for value in targets.values())
+                        or any(not re.fullmatch('(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) for value in times)
+                        or body['enabled'] and not times):
+                    raise ReviewError('请检查国家代码、目标数和定时时间')
+                self.state['settings'] = dict(countries=countries, targets=targets, times=times,
+                                              enabled=bool(body['enabled']), notify=bool(body['notify']))
+            elif action == 'rules':
+                rules = self.state['rules']
+                for address in set(body['ips']) & unique(self.state['snapshots']).keys():
+                    if body['rule'] in ('keep', 'exclude'):
+                        rules[address] = body['rule']
+                    else:
+                        rules.pop(address, None)
+            elif action == 'import':
+                return await self.import_rows(body)
+            elif action == 'start':
+                self.enqueue(body['mode'], self.state['settings']['countries'])
+            elif action in ('resume', 'cancel', 'retry', 'confirm', 'country'):
+                job = next(job for job in self.jobs if job['id'] == body['id'])
+                status = job['status']
+                if action == 'cancel' and status in ('review', 'paused', 'queued'):
+                    job.update(status='cancelled', ended=time.time())
+                elif action == 'resume' and status == 'paused':
+                    job.pop('reason', None)
+                    job['status'] = 'queued'
+                elif action == 'country' and body['country'] in job['errors']:
+                    country = body['country']
+                    retry = self.enqueue('sync', [country])
+                    retry['pages'][country] = deepcopy(job['pages'][country])
+                    retry['progress'][country] = deepcopy(job['progress'][country])
+                elif action == 'retry' and status == 'failed' and job['failed']:
+                    job.pop('ended', None)
+                    job['status'] = 'queued'
+                elif action == 'confirm' and status == 'review':
+                    review = await self.review(job)
+                    plan = review.pop('plan')
+                    if body['confirm'] != review['confirm'] or job['preview'] != review:
+                        job['preview'] = review
+                        self.save()
+                        raise ReviewError('方案已变化，请重新核对预览')
+                    job.update(plan=plan, status='queued')
+                else:
+                    raise ReviewError('任务状态已变化')
+            else:
+                return await self.account_action(action, body)
+            self.save()
+            return {}

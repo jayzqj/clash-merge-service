@@ -4,6 +4,7 @@ import AppLayout from './components/layout/AppLayout.vue'
 import Toast from './components/common/Toast.vue'
 import Overview from './views/Overview.vue'
 import Sources from './views/Sources.vue'
+import Mcii from './views/Mcii.vue'
 import ScoreCache from './views/ScoreCache.vue'
 import DynamicExits from './views/DynamicExits.vue'
 import Report from './views/Report.vue'
@@ -45,6 +46,7 @@ onUnmounted(() => {
     <template v-if="config && status">
       <Overview v-if="current.id === 'overview'" :config="config" :status="status" />
       <Sources v-else-if="current.id === 'sources'" :config="config" />
+      <Mcii v-else-if="current.id === 'mcii'" />
       <ScoreCache v-else-if="current.id === 'score-cache'" :running="status.running" />
       <DynamicExits v-else-if="current.id === 'dynamic-exits'" :running="status.running" />
       <Report v-else-if="current.id === 'report'" :status="status" :countries="config.available_countries" />

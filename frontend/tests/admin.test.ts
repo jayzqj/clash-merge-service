@@ -59,6 +59,31 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+describe('MCII 节点管理', () => {
+  it('跨页选择后按出口批量设置规则，筛选保留选择', async () => {
+    const nodes = Array.from({length: 41}, (_, index) => ({
+      name: `服务器${index}`, exit_ip: `192.0.2.${index}`, country: 'US', sources: [], latency_ms: index
+    }))
+    const model = {nodes, jobs: [], accounts: [], snapshots: {US:'today'}, owners: {}, rules: {}, migration: {},
+      settings: {countries: ['US'], times: [], targets: {US: 5}}}
+    request.mockResolvedValueOnce(json(model))
+    await visit('mcii')
+    await click('全选本页')
+    await click('下一页')
+    await click('全选本页')
+    input('input[type=search]', '服务器40')
+    await nextTick()
+    expect(wrapper.text()).toContain('已选 41')
+    request.mockResolvedValueOnce(json({})).mockResolvedValueOnce(json(model))
+    await click('强制保留')
+    expect(request).toHaveBeenCalledWith('/api/mcii/manager/rules', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ips:nodes.map(node => node.exit_ip), rule:'keep'})
+    }))
+    await click('同步设置')
+    expect(wrapper.text()).toContain('保存同步设置')
+  })
+})
+
 describe('运行概览与报告', () => {
   it('相同的错误原因按 CF 和 IG 独立读取', async () => {
     const groups = [{ reason: 'HTTP 429', count: 1 }]
@@ -114,7 +139,8 @@ describe('运行概览与报告', () => {
   })
 
   it('首页只显示摘要，遮蔽令牌且复制完整地址，未配置时禁用复制', async () => {
-    expect(wrapper.findAll('nav a')).toHaveLength(8)
+    expect(wrapper.findAll('nav a')).toHaveLength(9)
+    expect(wrapper.get('nav a[href="#mcii"]').text()).toContain('MCII')
     expect(wrapper.findAll('.stat-card')).toHaveLength(4)
     expect(wrapper.find('table, form').exists()).toBe(false)
     expect(wrapper.text()).toContain('暂无执行记录')

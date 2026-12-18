@@ -1,0 +1,260 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
+
+from app import mcii, web
+from app.config import Config
+from app.mcii_manager import Manager
+from app.mcii_nodes import ReviewError, allocate, collect, select
+from app.mcii_remote import LoggedOut, Remote
+from app.pipeline import ServiceState
+from app.schedule import now_cst
+
+
+def item(number, address=None, latency=10):
+    return dict(id=number, name=str(number), exit_ip=address if address is not None else f'192.0.2.{number}',
+                status='healthy', latency_ms=latency, last_checked_at='2026-12-01T12:00:00Z',
+                sources=[dict(id=4, max_users=2), dict(id=3, max_users=0, name='free')])
+
+
+def combo():
+    return dict(id=11, name='原组合', url='/sub/sample', nodes=[dict(node_id=8, source_id=3)],
+                follow_source_ids=[5], source_ids=[], rule_profile_id=2)
+
+
+class AllocationTests(unittest.TestCase):
+    def test_filter_before_dedup(self):
+        invalid = [dict(item(1), sources=[dict(id=1, max_users=value)]) for value in ('0', None, False)]
+        rows, missing = collect('US', invalid + [item(2, ' '), item(3), dict(item(4), status='unhealthy')], {})
+        self.assertEqual((len(rows), missing), (1, 1))
+        rows, _ = collect('US', [item(5, '192.0.2.3', 1)], rows)
+        self.assertEqual(rows['192.0.2.3']['id'], 5)
+        self.assertEqual(len(rows['192.0.2.3']['sources']), 1)
+
+    def test_weighted_rules(self):
+        rows, _ = collect('US', [item(index) for index in range(1, 12)], {})
+        rows, _ = collect('HK', [item(index) for index in range(12, 22)], rows)
+        selected = select(rows, {'US': 2, 'HK': 1, 'JP': 6}, {'192.0.2.11': 'keep', '192.0.2.1': 'exclude'})
+        self.assertEqual([node['country'] for node in selected], ['US'] * 6 + ['HK'] * 3)
+        self.assertEqual(selected[0]['id'], 11)
+        self.assertNotIn(1, [node['id'] for node in selected])
+        with self.assertRaises(ReviewError):
+            select(rows, {'US': 1}, dict.fromkeys(rows, 'keep'))
+
+    def test_downsize(self):
+        nodes = [item(index) for index in range(1, 4)]
+        owners = {node['exit_ip']: str(min(2, node['id'])) for node in nodes}
+        allocation = allocate(nodes, {'1': 3, '2': 3}, owners, 3, True)
+        self.assertEqual(list(allocation), ['2'])
+        with self.assertRaisesRegex(ReviewError, '201.*2 个'):
+            allocate(nodes, {'1': 200}, owners, 401, False)
+
+
+class ManagerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cfg = Config(path=Path(folder.name) / 'config.json')
+        self.cfg.data['subscriptions'] = []
+        self.manager = Manager(self.cfg)
+        self.remote = AsyncMock()
+        self.remote.identity.return_value = dict(id='1', name='甲', limit=200, slots=1)
+        self.items = {'11': combo()}
+        self.remote.subscriptions.return_value = self.items
+        self.enterContext(patch.object(self.manager, 'client', return_value=self.remote))
+        self.manager.accounts['1'] = dict(id='1', name='甲', valid=True, items=[], slots=1, limit=200)
+        self.manager.state['settings'].update(countries=['US'], targets={'US': 1})
+        self.remote.page.return_value = ([item(1)], True)
+
+    async def test_pause_restart_and_retry(self):
+        self.remote.page.side_effect = [([item(1)], False), LoggedOut()]
+        job = self.manager.enqueue('sync', ['US'])
+        await self.manager.run(job)
+        restored = Manager(self.cfg)
+        self.assertEqual(restored.jobs[0]['status'], 'paused')
+        self.assertEqual(restored.jobs[0]['progress']['US']['page'], 2)
+        restored.accounts['1']['valid'] = True
+        await restored.action('resume', {'id': job['id']})
+        self.remote.page.side_effect = [([item(2)], True)]
+        with patch.object(restored, 'client', return_value=self.remote):
+            await restored.run(restored.jobs[0])
+        self.remote.page.assert_awaited_with(2, countries='US', status='healthy')
+        self.assertEqual(len(restored.view()['nodes']), 2)
+
+    async def test_failure_uses_last_snapshot(self):
+        self.items.clear()
+        await self.manager.run(self.manager.enqueue('sync', ['US']))
+        self.remote.page.side_effect = ReviewError('断线')
+        job = self.manager.enqueue('both', ['US'])
+        await self.manager.run(job)
+        self.assertIn('US', job['history'])
+        self.assertEqual(job['status'], 'review')
+        job = self.manager.enqueue('both', ['JP'])
+        await self.manager.run(job)
+        self.assertEqual(job['status'], 'failed')
+        self.remote.request.assert_not_awaited()
+
+    async def test_idle_worker_picks_up_invalid_session(self):
+        self.manager.accounts['2'] = dict(self.manager.accounts['1'], id='2')
+        invalid = AsyncMock()
+        invalid.page.side_effect = LoggedOut()
+        with patch.object(self.manager, 'client', side_effect=lambda account: invalid if account['id'] == '1' else self.remote):
+            job = self.manager.enqueue('sync', ['US'])
+            await self.manager.run(job)
+        self.assertEqual(job['status'], 'finished')
+        self.assertEqual(job['progress']['US']['account'], '2')
+        self.assertFalse(self.manager.accounts['1']['valid'])
+
+    async def test_takeover_review_publish_and_repair(self):
+        async def write(path, method, body):
+            self.items['11'].update(body)
+
+        self.remote.request.side_effect = write
+        await self.manager.action('takeover', dict(id='1', remote='11'))
+        self.assertEqual(self.manager.state['backups']['1'][0]['body']['follow_source_ids'], [5])
+        job = self.manager.enqueue('both', ['US'])
+        await self.manager.run(job)
+        self.assertEqual(job['status'], 'review')
+        stale = job['preview']['confirm']
+        self.manager.state['snapshots']['US']['rows']['192.0.2.1']['sources'][0]['id'] = 9
+        with self.assertRaises(ReviewError):
+            await self.manager.action('confirm', dict(id=job['id'], confirm=stale))
+        self.remote.request.assert_not_awaited()
+        await self.manager.action('confirm', dict(id=job['id'], confirm=job['preview']['confirm']))
+        with patch.object(web, '_changed_response') as trigger:
+            await self.manager.run(job)
+            self.assertEqual(job['status'], 'finished', job)
+            self.assertEqual(self.items['11']['follow_source_ids'], [])
+            self.assertEqual(self.cfg.subscriptions[0]['url'], mcii.ORIGIN + 'sub/sample')
+            self.items['11']['url'] = '/sub/new'
+            await self.manager.run(self.manager.enqueue('both', ['US'], True))
+            self.assertEqual(self.cfg.subscriptions[0]['url'], mcii.ORIGIN + 'sub/new')
+            self.manager.local(self.manager.accounts['1'])
+            self.assertFalse(self.cfg.subscriptions[0]['enabled'])
+            await self.manager.run(self.manager.enqueue('both', ['US'], True))
+            self.assertTrue(self.cfg.subscriptions[0]['enabled'])
+            trigger.assert_not_called()
+        self.assertEqual(self.remote.request.await_count, 2)
+        self.assertNotIn('/sub/', self.manager.path.read_text(encoding='utf-8'))
+
+    async def test_migration_is_independent(self):
+        encrypted = mcii.cipher(self.cfg).encrypt(b'example-session').decode()
+        self.manager.accounts.clear()
+        self.manager.state['migration']['pending'] = [encrypted, encrypted]
+        self.remote.identity.side_effect = [ReviewError('超时'), self.remote.identity.return_value]
+        await self.manager.migrate()
+        self.assertEqual(self.manager.view()['migration']['pending'], 1)
+        self.remote.identity.side_effect = None
+        await self.manager.migrate()
+        self.assertEqual(self.manager.view()['migration']['duplicate'], 1)
+        self.assertNotIn(encrypted, json.dumps(self.manager.view()))
+        self.assertNotIn('example-session', self.manager.path.read_text())
+        self.assertNotIn('remote', self.manager.accounts['1'])
+        self.assertFalse(self.cfg.subscriptions)
+
+    async def test_import_confirm_and_identity(self):
+        with patch('app.mcii_manager.Remote', return_value=self.remote):
+            body = dict(cookies='nodepool_session=example\nbad')
+            preview = await self.manager.action('import', body)
+            self.assertNotIn('session', self.manager.accounts['1'])
+            result = await self.manager.action('import', dict(body, confirm=preview['confirm']))
+            self.assertEqual(result['saved'], 1)
+            saved = self.manager.accounts['1']['session']
+            self.remote.identity.return_value = dict(id='2')
+            result = await self.manager.action('import', dict(cookies='nodepool_session=different', id='1'))
+            self.assertIn('不匹配', result['rows'][0]['action'])
+            self.assertEqual(saved, self.manager.accounts['1']['session'])
+
+    async def test_backup_failure_blocks_writes(self):
+        with patch.object(self.manager, 'save', side_effect=OSError):
+            with self.assertRaises(OSError):
+                await self.manager.action('takeover', dict(id='1', remote='11'))
+        self.assertNotIn('remote', self.manager.accounts['1'])
+        self.remote.request.assert_not_awaited()
+
+    async def test_create_and_retry_failed_only(self):
+        self.items.clear()
+        async def create(path, method, body):
+            self.items['11'] = dict(combo(), **body)
+            return {'selected_count': 1}
+        self.remote.request.side_effect = create
+        job = self.manager.enqueue('both', ['US'], True)
+        with patch.object(self.cfg, 'save', side_effect=OSError):
+            await self.manager.run(job)
+        self.assertIn('1', job['failed'])
+        self.assertEqual(self.cfg.subscriptions, [])
+        job['done']['2'] = '成功'
+        job['plan']['2'] = {}
+        await self.manager.action('retry', dict(id=job['id']))
+        await self.manager.run(job)
+        self.assertEqual(job['status'], 'finished', job)
+        self.remote.request.assert_awaited_once()
+        self.assertEqual(len(self.cfg.subscriptions), 1)
+        self.assertEqual(job['done']['2'], '成功')
+
+    async def test_partial_restore_and_pause(self):
+        await self.manager.action('takeover', dict(id='1', remote='11'))
+        backup = self.manager.state['backups']['1'][0]
+        client = Remote('example')
+        with patch.object(client, 'request', return_value={'items': []}), patch.object(
+                client, 'page', side_effect=[([dict(id=3, enabled=True)], True), ([item(8)], True)]):
+            restored = await client.restore_plan(backup)
+        self.assertEqual(restored['nodes'], combo()['nodes'])
+        self.assertEqual(restored['follow_source_ids'], [])
+        self.assertIsNone(restored['rule_profile_id'])
+        self.remote.restore_plan.return_value = restored
+        self.remote.request.side_effect = lambda path, method, body: self.items['11'].update(body)
+        body = dict(id='1', backup=backup['id'])
+        preview = await self.manager.action('restore', body)
+        self.remote.request.assert_not_awaited()
+        await self.manager.action('restore', dict(body, confirm=preview['confirm']))
+        self.assertTrue(self.manager.accounts['1']['paused'])
+        self.assertFalse(self.manager.capacity(self.manager.accounts['1']))
+        for _ in range(12):
+            self.manager.backup('1', self.items['11'])
+        self.assertEqual(len(self.manager.state['backups']['1']), 11)
+        self.assertTrue(self.manager.state['backups']['1'][-1]['first'])
+
+    async def test_manual_disable_and_rebind(self):
+        self.cfg.data['subscriptions'] = [dict(id='source', name='old', enabled=True, url=mcii.ORIGIN + 'sub/sample')]
+        await self.manager.action('takeover', dict(id='1', remote='11'))
+        self.enterContext(patch.object(web.app.state, 'mcii', self.manager, create=True))
+        self.enterContext(patch.multiple(web, CFG=self.cfg, STATE=ServiceState()))
+        with patch.object(web, '_changed_response') as trigger:
+            result = await web.api_patch_subscription('source', web.SubscriptionPatch(enabled=False))
+            self.assertTrue(result['saved_only'])
+            self.assertFalse(self.manager.capacity(self.manager.accounts['1']))
+            await self.manager.run(self.manager.enqueue('sync', ['US']))
+            self.assertEqual(len(self.manager.view()['nodes']), 1)
+            await self.manager.action('remove', {'id': '1'})
+            self.manager.accounts['1'] = dict(id='1', name='甲', valid=True, items=[], slots=1, limit=200)
+            await self.manager.action('rebind', dict(id='1', remote='11'))
+            self.assertTrue(self.manager.manual(self.manager.accounts['1']))
+            self.assertEqual(len(self.cfg.subscriptions), 1)
+            trigger.assert_not_called()
+
+    async def test_schedule_and_retention(self):
+        now = now_cst()
+        self.manager.state['settings'].update(enabled=True, times=[now.strftime('%H:%M')], targets={'US': 0})
+        self.manager.tick(now)
+        self.assertFalse(self.manager.jobs)
+        self.manager.state['settings']['targets']['US'] = 1
+        self.manager.state.pop('minute')
+        self.manager.enqueue('sync', ['JP'])
+        self.manager.jobs.append(dict(ended=1, status='finished'))
+        self.manager.tick(now)
+        self.assertEqual(len(self.manager.jobs), 2)
+        self.assertEqual(self.manager.jobs[0]['status'], 'skipped')
+
+    async def test_auth(self):
+        self.enterContext(patch.object(web.app.state, 'mcii', self.manager, create=True))
+        self.enterContext(patch.object(web, '_admin_password', 'test'))
+        client = TestClient(web.app, headers={'X-Requested-With': 'XMLHttpRequest'})
+        self.addCleanup(client.close)
+        self.assertEqual(client.get('/api/mcii/manager').status_code, 401)
+        client.auth = (web.ADMIN_USER, 'test')
+        self.assertEqual(client.get('/api/mcii/manager').json()['accounts'][0]['id'], '1')

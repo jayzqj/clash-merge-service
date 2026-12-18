@@ -5,6 +5,7 @@ import { dirty, updateSettings, type SettingsPage } from './settings'
 export const links = [
   { id: 'overview', label: '运行概览', icon: 'grid' },
   { id: 'sources', label: '订阅源', icon: 'link' },
+  { id: 'mcii', label: 'MCII', icon: 'grid' },
   { id: 'detection', label: '检测策略', icon: 'pulse' },
   { id: 'score-cache', label: '评分缓存', icon: 'clock' },
   { id: 'dynamic-exits', label: '动态出口', icon: 'pulse' },
