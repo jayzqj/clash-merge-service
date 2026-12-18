@@ -37,6 +37,11 @@ type Backup = {name: string; nodes: {node_id: number; source_id: number}[]; rule
 type Reply = {confirm?: string; rows?: {line: number; name: string; id: string; action: string}[]
   saved?: number; original?: Backup; plan?: Backup}
 const tabs = ['节点列表', '账号管理', '同步设置', '任务记录', '国家管理']
+const taskActions = [
+  {mode: 'sync', help: '按同步范围拉取源站节点，只刷新列表，不改订阅。'},
+  {mode: 'generate', help: '用已有列表按国家目标分配节点，确认预览后更新订阅。'},
+  {mode: 'both', help: '先同步节点，再预览分配结果，确认后更新订阅。'}
+]
 const labels: Record<string,string> = { sync: '同步节点', generate: '生成订阅', both: '一键同步并生成',
   running: '执行中', queued: '排队中', failed: '有异常', finished: '已完成', paused: '已暂停',
   review: '待确认', cancelled: '已取消', skipped: '已跳过', keep: '强制保留', exclude: '排除', normal: '普通' }
@@ -67,7 +72,7 @@ const cookies = ref('')
 const updating = ref('')
 const review = ref<Reply>()
 const restore = ref<{id: string; backup: string; result: Reply}>()
-const filters = reactive({q: '', countries: [] as string[], protocol: '', source: '', owner: '', assigned: '',
+const filters = reactive({countries: [] as string[], protocol: '', owner: '', assigned: '',
   min: '', max: '', rule: '', sort: 'latency', selected: false})
 const size = 40
 let timer: number
@@ -143,19 +148,14 @@ function removeCountry(country: string) {
 }
 const nodes = computed(() => data.value?.nodes ?? [])
 const accounts = computed(() => new Map(data.value?.accounts.map(account => [account.id, account.name])))
-const sources = computed(() => new Map(nodes.value.flatMap(node => node.sources.map(source => [source.id,source.name] as const))))
 const owner = (node: NodeRow) => accounts.value.get(data.value!.owners[node.exit_ip]) || '未分配'
 const rule = (node: NodeRow) => data.value!.rules[node.exit_ip] || 'normal'
 const filtered = computed(() => {
-  const query = filters.q.trim().toLowerCase()
   return nodes.value.filter(node => {
     const address = node.exit_ip
     const assigned = accounts.value.has(data.value!.owners[address])
-    return (!query || [node.name, address, countryLabel(node.country), node.region, ...node.sources.map(source => source.name)]
-      .join(' ').toLowerCase().includes(query)) &&
-      (!filters.countries.length || filters.countries.includes(node.country)) &&
+    return (!filters.countries.length || filters.countries.includes(node.country)) &&
       (!filters.protocol || filters.protocol === node.type) &&
-      (!filters.source || node.sources.some(source => String(source.id) === filters.source)) &&
       (!filters.owner || filters.owner === data.value!.owners[address]) &&
       (!filters.assigned || assigned === (filters.assigned === 'yes')) &&
       (!filters.rule || filters.rule === rule(node)) &&
@@ -196,16 +196,19 @@ async function copy() {
           <strong>{{ nodes.length }} 个出口</strong>
           <span class="hint">同步范围 {{ data.settings.countries.map(countryLabel).join('、') || '尚未设置' }}</span>
           <button class="text-link mr-auto" @click="tab = 2">修改范围</button>
-          <button v-for="mode in ['sync','generate','both']" :key="mode" class="btn"
-            :class="mode === 'both' ? 'btn-primary' : 'btn-secondary'" @click="run('start',{mode})">{{ labels[mode] }}</button>
+          <span class="hint">生成订阅后只保存订阅源，不会立即启动检测。</span>
+        </div>
+        <div class="task-actions">
+          <div v-for="{mode,help} in taskActions" :key="mode" class="task-action">
+            <button class="btn" :aria-describedby="`mcii-help-${mode}`"
+              :class="mode === 'both' ? 'btn-primary' : 'btn-secondary'" @click="run('start',{mode})">{{ labels[mode] }}</button>
+            <span :id="`mcii-help-${mode}`">{{ help }}</span>
+          </div>
         </div>
         <div class="filters">
-          <label class="field col-span-2"><input v-model="filters.q" type="search" placeholder="搜索节点、出口 IP、地区或来源"></label>
           <select v-model="filters.protocol" aria-label="协议"><option value="">全部协议</option>
             <option v-for="protocol in data.protocols?.length ? data.protocols : new Set(nodes.map(node => node.type))" :key="protocol">{{ protocol }}</option></select>
           <MciiCountries v-model="filters.countries" :options="options" />
-          <select v-model="filters.source" aria-label="来源"><option value="">全部来源</option>
-            <option v-for="[id,name] in sources" :key="id" :value="String(id)">{{ name }}</option></select>
           <select v-model="filters.owner" aria-label="账号"><option value="">全部账号</option>
             <option v-for="[id,name] in accounts" :key="id" :value="id">{{ name }}</option></select>
           <select v-model="filters.assigned" aria-label="分配状态"><option value="">全部状态</option><option value="yes">已分配</option><option value="no">未分配</option></select>
@@ -294,7 +297,7 @@ async function copy() {
         <h2>同步范围与国家目标</h2>
         <p class="hint">下拉框选择手动同步范围。取消选择会保留目标数。定时任务仅同步目标大于零的国家，目标全为零时暂停定时任务和生成。</p>
         <div class="actions">
-          <div class="w-full max-w-sm"><MciiCountries :model-value="settings.countries" :options="options" @update:model-value="setCountries" /></div>
+          <div class="w-full max-w-sm"><MciiCountries sync :model-value="settings.countries" :options="options" @update:model-value="setCountries" /></div>
           <button class="text-link" @click="tab = 4">国家管理</button>
         </div>
         <div v-for="country in Object.keys(settings.targets)" :key="country" class="actions">
@@ -360,6 +363,15 @@ async function copy() {
 </template>
 <style scoped>
 .actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px; font-size:14px }
+.task-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; padding:12px 0; border-block:1px solid #e5ebf2 }
+.task-action { display:flex; align-items:center; gap:12px; color:#52647b; font-size:13px; line-height:1.55 }
+.task-action button { flex:none }
+@media (max-width:1220px) { .task-action { flex-direction:column; align-items:flex-start; gap:6px } }
+@media (max-width:720px) {
+  .task-actions { grid-template-columns:1fr; gap:12px }
+  .task-action { display:grid; grid-template-columns:136px 1fr; align-items:center; gap:10px }
+  .task-action button { padding-inline:6px; font-size:13px }
+}
 .filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(140px,44%),1fr)); gap:10px }
 .filters > * { min-width:0 }
 label:not(.field) { display:inline-flex; align-items:center; gap:6px }

@@ -2,10 +2,14 @@ import { readFileSync, writeFileSync } from 'node:fs'
 
 const script = readFileSync('dist/admin.js', 'utf8').trim()
 const style = readFileSync('dist/style.css', 'utf8').trim()
+const flagLicense = readFileSync('node_modules/flag-icons/LICENSE', 'utf8').trim().replace(/\r\n/g, '\n')
 const path = '../app/static/admin.html'
 if (/<\/?script\b/i.test(script) || /<\/style/i.test(style)) throw Error('Invalid inline asset')
 const html = `<!doctype html>
 <html lang="zh-CN">
+<!-- flag-icons
+${flagLicense}
+-->
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
