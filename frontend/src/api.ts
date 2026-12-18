@@ -38,6 +38,7 @@ export interface Config {
   }
   check_front: { configured: boolean; name?: string; type?: string; server?: string; port?: number }
   check_front_enabled: boolean
+  connectivity_enabled: boolean
   connectivity_url: string
   connectivity_timeout_ms: number
   connectivity_rounds: number
@@ -136,7 +137,9 @@ export interface Report {
   prefilter_kept?: number
   protocol_input?: number
   protocol_kept?: number
+  connectivity_enabled?: boolean
   connectivity_passed?: number
+  exit_history_kept?: number
   fixed_exit_kept?: number
   exit_dedup_kept?: number
   rejection_counts?: Record<string, number>
@@ -174,7 +177,7 @@ export interface Status {
     run_id?: string
     total_nodes?: number
     completed_nodes?: number
-    connectivity_samples?: number
+    connectivity_samples?: number | null
     remaining_nodes?: number
     can_finish?: boolean
     finish_requested?: boolean

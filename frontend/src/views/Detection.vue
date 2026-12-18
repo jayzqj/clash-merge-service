@@ -29,10 +29,18 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
   <div v-show="tab === 'connectivity'" class="space-y-5">
     <section class="panel block-panel">
       <h2><Icon name="pulse" />连通性检测</h2>
-      <OptionRow v-model="draft.purity_delay_screen" name="purity_delay_screen" label="批量检测连通性">
+      <OptionRow v-model="draft.connectivity_enabled" name="connectivity_enabled" label="独立检测连通性">
+        开启后先访问指定测试地址，再验证固定出口。关闭后仅用固定出口判断可用性，普通节点和后置链路都须通过验证。
+      </OptionRow>
+      <div v-if="!draft.connectivity_enabled" class="info mt-4">
+        <strong>仅验证固定出口</strong>
+        <p class="mt-1">每轮并行访问 3 个出口站，至少 2 个站连续两轮返回一致的公网 IPv4。出口与历史或评分结果冲突时排除。</p>
+        <p class="mt-1">不测指定地址的成功率和延迟。同出口同协议优先保留有效响应更多、复核更快的节点。失效节点多时可能更慢。</p>
+      </div>
+      <OptionRow v-if="draft.connectivity_enabled" v-model="draft.purity_delay_screen" name="purity_delay_screen" label="批量检测连通性">
         开启后每个检测进程分批采样，关闭后逐个检测。两种方式都要求多数采样通过。
       </OptionRow>
-      <div class="fields">
+      <div v-if="draft.connectivity_enabled" class="fields">
         <label class="field wide">测试地址
           <input v-model="draft.connectivity_url" name="connectivity_url" type="url" required pattern="https?://.+" maxlength="2048" spellcheck="false" />
         </label>
@@ -85,9 +93,9 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
             </label>
           </div>
         </fieldset>
-        <label class="field wide">跳过连通性测试的节点关键字
+        <label class="field wide">{{ draft.connectivity_enabled ? '跳过连通性测试的节点关键字' : '豁免纯净度过滤的普通节点关键字' }}
           <input v-model="draft.connectivity_skip_keywords" name="connectivity_skip_keywords" placeholder="多个关键字用逗号分隔" />
-          <small>不区分大小写。匹配的普通节点仍测纯净度，免于连通性测试和纯净度过滤。HTTP 和静态 TCP 节点仍须验证完整链路。</small>
+          <small>不区分大小写。匹配的普通节点可跳过独立测速和纯净度过滤，仍须验证固定出口。HTTP 和静态 TCP 节点仍须验证完整链路。</small>
         </label>
       </div>
     </section>
@@ -95,10 +103,10 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
   <section v-show="tab === 'purity'" class="panel block-panel">
     <h2><Icon name="shield" />纯净度检测</h2>
     <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="启用纯净度检测">
-      评分越低越纯净。同一出口 IP 当天复用评分，北京时间零点后重新检测。关闭后仍检测连通性，保留缓存并隐藏名称中的纯净度。保存后可重新应用规则更新名称。
+      评分越低越纯净。同一出口 IP 当天复用评分，北京时间零点后重新检测。关闭后仍验证固定出口，保留缓存并隐藏名称中的纯净度。保存后可重新应用规则更新名称。
     </OptionRow>
     <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="纯净度过滤">
-      对通过连通性检测的节点按本轮或历史评分筛选。无评分的节点会被排除，豁免节点除外。
+      对通过固定出口验证的节点按本轮或历史评分筛选。无评分的节点会被排除，豁免节点除外。
     </OptionRow>
     <div class="fields">
       <label v-if="draft.purity_filter_enabled" class="field">纯净度预留上限（%）

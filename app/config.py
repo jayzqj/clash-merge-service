@@ -59,7 +59,7 @@ DEFAULTS: dict = {
     "purity_threshold": 15,
     "purity_info_url": "https://my.ippure.com/v1/info",
     "purity_workers": 1,
-    # Batch vs sequential connectivity testing; both are mandatory.
+    "connectivity_enabled": True,
     "purity_delay_screen": True,
     "purity_delay_url": "https://cp.cloudflare.com/generate_204",  # legacy field
     # Optional extra front candidate. It must pass the same tests as subscription nodes.
@@ -80,8 +80,6 @@ DEFAULTS: dict = {
     "connectivity_batch_size": 50,
     "included_countries": [],
     "excluded_protocols": [],
-    # Nodes whose name contains one of these (case-insensitive) skip the
-    # connectivity test and only get a purity score; they count as connected.
     "connectivity_skip_keywords": ["racknerd"],
     # Score ceiling for the ini's linux.do url-test group (docs/adr/0006).
     "linuxdo_purity_threshold": 15,
@@ -204,6 +202,10 @@ class Config:
                 or not math.isfinite(value)):
             return 15
         return value
+
+    @property
+    def connectivity_enabled(self) -> bool:
+        return self.data.get("connectivity_enabled", True) is not False
 
     @property
     def connectivity_batch_size(self) -> int:
@@ -347,6 +349,8 @@ class Config:
             errors.append("ini_url must be an https URL")
         errors.extend(self.output_path_errors())
         proxy = self.data.get("fetch_proxy_url", "")
+        if type(self.data.get("connectivity_enabled", True)) is not bool:
+            errors.append("connectivity_enabled 必须是布尔值")
         if not re.fullmatch(r"https?://\S+", str(self.data.get("connectivity_url", ""))):
             errors.append("连通性测试地址须为 http:// 或 https:// 地址")
         timeout = self.data.get("connectivity_timeout_ms", 10000)

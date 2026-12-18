@@ -8,10 +8,8 @@ Pipeline order (hard requirement):
    fetch below is still fail-fast — the run cannot convert without it.
 2. reject known country mismatches and internal servers, merge + dedup
 3. pre-filter by the ini's exclude_remarks and excluded protocols
-4. mandatory per-node connectivity, then optional purity and Cloudflare checks;
-   ordinary nodes matching ``connectivity_skip_keywords`` skip independent connectivity
-   and are only scored; backend chains always require a current-round pass
-5. require connectivity and a permitted country, preferring the current exit
+4. exclude known dynamic exits, optionally sample connectivity, verify exits and score
+5. require a fixed exit and a permitted country, preferring the current exit
 6. optional filter: current or last successful scores <= configured threshold;
    normalize display names (flag + Chinese country name; static
    nodes rebuilt as "🇺🇸 美国 静态31 1.2.3.4"), then sort by purity
@@ -212,8 +210,8 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
     intentional = sum(report.get(key, 0) for key in (
         "country_excluded", "protocol_excluded", "connectivity_excluded", "country_review_excluded",
         "purity_filter_excluded", "renamed_keyword_excluded", "chain_dependency_excluded",
-        "fixed_exit_excluded", "exit_dedup_removed"))
-    if not new and report.get('fixed_exit_excluded'):
+        "exit_history_skipped", "fixed_exit_excluded", "exit_dedup_removed"))
+    if not new and (report.get('fixed_exit_excluded') or report.get('exit_history_skipped')):
         raise FetchError('guard', '固定出口筛选后无可发布节点，已保留原订阅')
     if report.get("early_finish") and not new:
         raise FetchError("guard", "提前结束后没有可发布的节点，已保留原订阅")
@@ -461,8 +459,10 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     live_cfg = cfg
     cfg = Config(data=copy.deepcopy(cfg.data), path=cfg.path)
     started = time.time()
-    state.progress = RunProgress(state.last_run, cfg.data.get("connectivity_rounds", 3), cfg.purity_workers)
+    rounds = cfg.data.get("connectivity_rounds", 3) if cfg.connectivity_enabled else 0
+    state.progress = RunProgress(state.last_run, rounds, cfg.purity_workers)
     report: dict = {"started_at": _now_cst(), "ok": False,
+                    "connectivity_enabled": cfg.connectivity_enabled,
                     "purity_enabled": cfg.data.get("purity_enabled", True),
                     "purity_filter_enabled": cfg.data.get("purity_filter_enabled", False),
                     "purity_threshold": cfg.data.get("purity_threshold", 15)}
@@ -624,23 +624,29 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 if r.get("measured") and r.get("match") is False)
             step = "availability"
             step_timer.start(step)
-            # Current connectivity decides output; history is display-only.
-            records = load_availability(cfg)
-            kept, astats = update_availability(cfg, records, to_test, purity)
-            report.update(astats)
-            kept, connectivity_stats = filter_connected(to_test, purity)
-            report.update(connectivity_stats)
-            report["connectivity_samples"] = [{"name": p["name"],
-                "successes": purity[dedup_key(p)].get("connectivity_successes", 0),
-                "attempts": purity[dedup_key(p)].get("connectivity_attempts", 0),
-                "samples_ms": purity[dedup_key(p)].get("connectivity_samples_ms", [])}
-                for p in to_test]
-            report["connectivity_skip_keywords"] = cfg.connectivity_skip_keywords
-            report["connectivity_skipped"] = [p["name"] for p in to_test
-                                              if purity[dedup_key(p)].get("connectivity_skipped")]
-            report["connectivity_skipped_count"] = len(report["connectivity_skipped"])
-
-            rejected['连通性失败'] = removed(to_test, kept)
+            candidates = [proxy for proxy in to_test if not purity[dedup_key(proxy)].get("exit_history_skipped")]
+            if len(candidates) < len(to_test):
+                rejected['历史动态出口预排除'] = removed(to_test, candidates)
+                report["exit_history_kept"] = len(candidates)
+            kept = candidates
+            if cfg.connectivity_enabled:
+                records = load_availability(cfg)
+                _, astats = update_availability(cfg, records, candidates, purity)
+                report.update(astats)
+                kept, connectivity_stats = filter_connected(candidates, purity)
+                report.update(connectivity_stats)
+                report["connectivity_samples"] = [{"name": proxy["name"],
+                    "successes": purity[dedup_key(proxy)].get("connectivity_successes", 0),
+                    "attempts": purity[dedup_key(proxy)].get("connectivity_attempts", 0),
+                    "samples_ms": purity[dedup_key(proxy)].get("connectivity_samples_ms", [])}
+                    for proxy in candidates]
+                report["connectivity_skip_keywords"] = cfg.connectivity_skip_keywords
+                report["connectivity_skipped"] = [proxy["name"] for proxy in candidates
+                                                  if purity[dedup_key(proxy)].get("connectivity_skipped")]
+                report["connectivity_skipped_count"] = len(report["connectivity_skipped"])
+                rejected['连通性失败'] = removed(candidates, kept)
+            else:
+                report["connectivity_samples"] = []
             rejected.update({DYNAMIC: [], CHANGED: [], UNKNOWN: []})
             verified = []
             for proxy in kept:
@@ -648,7 +654,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 if record.get('fixed_exit'):
                     verified.append(proxy)
                 else:
-                    observed = '、'.join(record.get('observed_ips', [])) or '未获取 IPv4'
+                    observed = '、'.join(record.get('observed_ips', [])) or record.get('connectivity_error') or '未获取 IPv4'
                     rejected[record.get('exit_rejection', UNKNOWN)].append(f"{proxy['name']} · {observed}")
             report.update(fixed_exit_kept=len(verified), fixed_exit_excluded=len(kept) - len(verified))
             step = "country-review"

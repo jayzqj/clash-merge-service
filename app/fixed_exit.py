@@ -43,7 +43,7 @@ def sample_exit(checker, proxy):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
         first = list(pool.map(query, SITES))
-        if len(set(first) - {None}) > 1:
+        if len(set(first) - {None}) > 1 or (not any(first) and getattr(checker, "exit_only", False) is True):
             return [first]
         return [first, list(pool.map(query, SITES))]
 
@@ -94,6 +94,25 @@ class ExitHistory:
             self.save()
         return len(keys)
 
+    def evaluate(self, proxy, record):
+        samples = record.get('exit_samples', [])
+        addresses = {address for row in samples for address in row if address}
+        for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip'):
+            if address := public_ipv4(record.get(field)):
+                addresses.add(address)
+        observed = sorted(addresses)
+        previous = self.entries.get(self.identity(proxy))
+        if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
+                or record.get('purity_ip_mismatch')):
+            return DYNAMIC, observed
+        if self.dynamic(previous):
+            return CHANGED, observed
+        if previous and addresses - {previous}:
+            return CHANGED, [previous, *observed]
+        if len(samples) != 2 or sum(all(pair) for pair in zip(*samples)) < 2:
+            return UNKNOWN, observed
+        return None, observed
+
     def verify(self, proxies, records):
         stamp = now_cst().strftime('%Y-%m-%d %H:%M:%S')
         for proxy in proxies:
@@ -105,27 +124,19 @@ class ExitHistory:
                 previous = 'changed'
             if previous == 'changed' and record:
                 self.remember(identity, proxy, [], stamp, legacy=True)
-            if not record.get('connected'):
+            if not record.get('connected') and not record.get('exit_only'):
                 continue
-            samples = record.pop('exit_samples', [])
-            addresses = {address for row in samples for address in row if address}
-            for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip'):
-                if address := public_ipv4(record.get(field)):
-                    addresses.add(address)
-            record['observed_ips'] = sorted(addresses)
-            if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
-                    or record.get('purity_ip_mismatch')):
-                record['exit_rejection'] = DYNAMIC
-            elif previous and (previous == 'changed' or addresses - {previous}):
-                record['exit_rejection'] = CHANGED
-                if previous != 'changed':
-                    record['observed_ips'].insert(0, previous)
-            elif len(samples) != 2 or sum(all(pair) for pair in zip(*samples)) < 2:
-                record['exit_rejection'] = UNKNOWN
+            reason, observed = self.evaluate(proxy, record)
+            record.pop('exit_samples', None)
+            record['observed_ips'] = observed
+            if record.get('exit_only'):
+                record['connected'] = reason is None
+            if reason:
+                record['exit_rejection'] = reason
             else:
-                record['exit_ip'] = self.entries[identity] = addresses.pop()
+                record['exit_ip'] = self.entries[identity] = observed[0]
                 record['fixed_exit'] = True
-            if record.get('exit_rejection') in (CHANGED, DYNAMIC):
+            if reason in (CHANGED, DYNAMIC):
                 self.remember(identity, proxy, record['observed_ips'], stamp, legacy=previous == 'changed')
         self.save()
 
@@ -141,6 +152,8 @@ class ExitHistory:
 
 
 def quality(record):
+    if record.get('exit_only'):
+        return -record.get('exit_successes', 0), record.get('exit_elapsed_ms', float('inf'))
     attempts = record.get('connectivity_attempts') or 0
     rate = record.get('connectivity_successes', 0) / attempts if attempts else -1
     return -rate, record.get('delay_ms') or float('inf')

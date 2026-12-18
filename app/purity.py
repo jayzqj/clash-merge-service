@@ -1,4 +1,4 @@
-"""Mandatory current-round connectivity; scoring is independent and optional.
+"""Current-round validation with optional independent connectivity sampling.
 
 TCP backend nodes use the same verified front during checks and publication.
 """
@@ -15,12 +15,13 @@ import socket
 import statistics
 import threading
 from collections import Counter
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
 from app.config import DEFAULTS
-from app.fixed_exit import best_per_exit, sample_exit
+from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, sample_exit
 from app.dialer import is_backend, is_http, is_udp
 from app.ig import IGRiskClient
 from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
@@ -42,8 +43,8 @@ SELECTOR_GROUP = "MERGE-CHECK"
 UDP_TYPES = ("hysteria2", "tuic", "wireguard")
 INFO_TIMEOUT = 30
 
-# Each node must pass a strict majority of all configured samples.
 DELAY_URL = "https://cp.cloudflare.com/generate_204"
+MAX_EXIT_LANES = 4
 MAX_FRONT_CANDIDATES = 8
 RACKNERD_PROTOCOL_PRIORITY = {"tuic": 0, "anytls": 1, "hysteria2": 2, "vless": 3}
 
@@ -214,9 +215,47 @@ class BatchStats:
             self.errors += 1
 
 
+class ExitLane:
+    exit_only = True
+    username = "worker"
+
+    def __init__(self, checker, port):
+        self.checker = checker
+        self.port = port
+        self.group = "MERGE-EXIT-" + secrets.token_hex(8)
+        self.password = secrets.token_hex(16)
+
+    def configure(self, config):
+        config["proxy-groups"].append({"name": self.group, "type": "select",
+                                       "proxies": list(config["proxy-groups"][0]["proxies"])})
+        config.setdefault("listeners", []).append({
+            "name": self.group, "type": "socks", "listen": "127.0.0.1", "port": self.port,
+            "udp": False, "proxy": self.group, "users": [{"username": self.username, "password": self.password}]})
+
+    def check_listener(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as probe:
+            probe.sendall(b"\x05\x01\x02")
+            with probe.makefile("rb") as stream:
+                if stream.read(2) != b"\x05\x02":
+                    raise RuntimeError("出口复核入口未启用身份验证")
+                username = self.username.encode("ascii")
+                password = self.password.encode("ascii")
+                probe.sendall(bytes((1, len(username))) + username + bytes((len(password),)) + password)
+                if stream.read(2) != b"\x01\x00":
+                    raise RuntimeError("出口复核入口身份验证失败")
+
+    def _select(self, name):
+        self.checker._select(name, self.group)
+
+    def _score_session(self, timeout, headers, ipv4):
+        proxy = f"socks5://{self.username}:{self.password}@127.0.0.1:{self.port}"
+        return self.checker._score_session(timeout, headers, ipv4, proxy=proxy)
+
+
 class MihomoChecker:
     def __init__(self, config, worker_id: int = 0):
         self.cfg = config
+        self.exit_only = not config.connectivity_enabled
         self.exit_history = None
         self.included_countries = frozenset(config.data.get("included_countries", []))
         self.worker_id = worker_id
@@ -231,6 +270,8 @@ class MihomoChecker:
         self.info_url = config.data.get("purity_info_url", DEFAULTS["purity_info_url"])
         self.controller_secret = secrets.token_urlsafe(24)
         self._selector_client: httpx.Client | None = None
+        self._selector_lock = threading.Lock()
+        self.exit_lanes = []
         self._stage_barrier: threading.Barrier | None = None
         self.front_internal_name = "__merge_front_" + secrets.token_hex(8)
         self.purity_cooldown = PurityCooldown()
@@ -300,7 +341,18 @@ class MihomoChecker:
         cfg = build_mihomo_config(proxies, front_name, self.mixed_port,
                                   self.controller_port, extra_proxies=extra)
         self.batch_members = {}
-        if self.cfg.data.get("purity_delay_screen", True):
+        self.exit_lanes = []
+        if not self.cfg.connectivity_enabled and len(proxies) > 1:
+            with ExitStack() as sockets:
+                while len(self.exit_lanes) < min(MAX_EXIT_LANES, len(proxies)):
+                    reserved = sockets.enter_context(socket.socket())
+                    reserved.bind(("127.0.0.1", 0))
+                    port = reserved.getsockname()[1]
+                    if port not in (self.mixed_port, self.controller_port):
+                        lane = ExitLane(self, port)
+                        lane.configure(cfg)
+                        self.exit_lanes.append(lane)
+        elif self.cfg.connectivity_enabled and self.cfg.data.get("purity_delay_screen", True):
             tested = self._tested(proxies, self.check_front)
             for group, batch in self._batches(tested):
                 members = [proxy["name"] for proxy in batch]
@@ -334,6 +386,8 @@ class MihomoChecker:
                               headers={"Authorization": f"Bearer {self.controller_secret}"},
                               trust_env=False)
                 if r.status_code == 200:
+                    for lane in self.exit_lanes:
+                        lane.check_listener()
                     return True
             except httpx.HTTPError:
                 pass
@@ -352,17 +406,18 @@ class MihomoChecker:
                 stop_process(self.proc)
                 self.proc = None
 
-    def _select(self, name: str) -> None:
-        if self._selector_client is None:
-            self._selector_client = httpx.Client(
-                headers={"Authorization": f"Bearer {self.controller_secret}"}, trust_env=False)
-        response = self._selector_client.put(self._controller(f"/proxies/{SELECTOR_GROUP}"),
+    def _select(self, name: str, group=SELECTOR_GROUP) -> None:
+        with self._selector_lock:
+            if self._selector_client is None:
+                self._selector_client = httpx.Client(
+                    headers={"Authorization": f"Bearer {self.controller_secret}"}, trust_env=False)
+        response = self._selector_client.put(self._controller(f"/proxies/{group}"),
                                              json={"name": name}, timeout=10)
         response.raise_for_status()
 
-    def _score_session(self, timeout, headers, ipv4):
+    def _score_session(self, timeout, headers, ipv4, proxy=None):
         scheme = "socks5" if ipv4 else "http"
-        return curl_requests.Session(proxy=f"{scheme}://127.0.0.1:{self.mixed_port}",
+        return curl_requests.Session(proxy=proxy or f"{scheme}://127.0.0.1:{self.mixed_port}",
                                      curl_options={CurlOpt.IPRESOLVE: 1} if ipv4 else {},
                                      timeout=timeout, trust_env=False, allow_redirects=False,
                                      default_headers=False, headers=headers)
@@ -680,6 +735,8 @@ class MihomoChecker:
             with self.timings.measure("exit"):
                 address, location = checker._exit_trace(proxy, record)
             record['trace_ip'] = address
+            if address and self.exit_history is not None and self._reject_before_scoring(proxy, record):
+                return
             record.update(self.score_cache.check(address, "score",
                           lambda: checker.check_one(proxy, exit_ip=address), enabled=enabled))
             if address and not record.get("exit_ip"):
@@ -703,7 +760,79 @@ class MihomoChecker:
                 if record.get("cf_score") is None:
                     record.update(self.score_cache.check(address, "cf_score"))
 
-    def _check_shard(self, shard, worker_id, front=None, stage=None):
+    def _precheck_exit(self, channel, proxy, record):
+        self.progress(phase="跨站复核出口 IPv4")
+        with self.timings.measure("exit"):
+            started = time.monotonic()
+            samples = sample_exit(channel, proxy)
+            elapsed = time.monotonic() - started
+        record["exit_samples"] = samples
+        if record.get("exit_only"):
+            record["exit_elapsed_ms"] = round(elapsed * 1000, 3)
+            record["exit_successes"] = sum(bool(address) for row in samples for address in row)
+        reason = self._reject_before_scoring(proxy, record)
+        if len(samples) == 1 and reason == DYNAMIC:
+            record["exit_early_conflict"] = True
+        return reason
+
+    def _reject_before_scoring(self, proxy, record):
+        reason, _ = self.exit_history.evaluate(proxy, record)
+        if reason in (DYNAMIC, CHANGED) or (record.get("exit_only") and reason == UNKNOWN):
+            record["exit_precheck_rejected"] = True
+            return reason
+        return None
+
+    def _check_by_exit(self, checker, shard, front):
+        pending = iter(shard)
+        dispatch = threading.Lock()
+        scoring = threading.Lock()
+        cancelled = threading.Event()
+        units = 1 + self._score_units()
+
+        def run(channel):
+            records = {}
+            try:
+                while not cancelled.is_set() and not checker._sampling_stopped():
+                    with dispatch:
+                        proxy = next(pending, None)
+                    if proxy is None:
+                        break
+                    if checker.proc.poll() is not None:
+                        raise RuntimeError("检测内核在本轮中途退出")
+                    record = {"exit_only": True, "connected": False, "measured": False,
+                              "score": None, "attempts": 0}
+                    if front is not None:
+                        record["front_key"] = dedup_key(front)
+                    elif self.cfg.skips_connectivity(proxy):
+                        record["connectivity_skipped"] = True
+                    reason = self._precheck_exit(channel, proxy, record)
+                    if not reason:
+                        with scoring:
+                            if cancelled.is_set() or checker._stage_aborted() or STOPPING.is_set():
+                                break
+                            self._score_connected(checker, proxy, record)
+                        reason, _ = self.exit_history.evaluate(proxy, record)
+                    if checker.proc.poll() is not None:
+                        raise RuntimeError("检测内核在本轮中途退出")
+                    record["connected"] = reason is None
+                    if reason:
+                        record["exit_rejection"] = reason
+                    records[dedup_key(proxy)] = record
+                    self.progress(units=units, nodes=int(front is None or reason != UNKNOWN))
+            except BaseException:
+                cancelled.set()
+                raise
+            if STOPPING.is_set():
+                raise RuntimeError("application is shutting down")
+            return records
+
+        if not checker.exit_lanes:
+            return run(checker)
+        with ThreadPoolExecutor(max_workers=len(checker.exit_lanes)) as pool:
+            futures = [pool.submit(run, channel) for channel in checker.exit_lanes]
+            return {key: record for future in as_completed(futures) for key, record in future.result().items()}
+
+    def _check_shard(self, shard, worker_id, front=None, stage=None, *, synchronize=True):
         checker = MihomoChecker(self.cfg, worker_id=worker_id)
         checker.purity_cooldown = self.purity_cooldown
         checker.cf_cooldown = self.cf_cooldown
@@ -720,7 +849,7 @@ class MihomoChecker:
         try:
             if not checker.start(shard):
                 raise RuntimeError(f"检测内核 worker {worker_id} 启动失败，请检查端口和内核日志")
-            if stage is not None:
+            if stage is not None and synchronize:
                 stage.wait()
                 if checker.proc.poll() is not None:
                     raise RuntimeError(f"检测内核 worker {worker_id} 在等待其他分片时退出")
@@ -729,6 +858,8 @@ class MihomoChecker:
                 raise RuntimeError("application is shutting down")
             if self.finish_requested.is_set():
                 return {}
+            if self.exit_only:
+                return self._check_by_exit(checker, shard, front)
             # The keyword exemption applies only to independent node checks.
             # A backend must verify the whole chain, even if its name matches.
             tested = self._tested(shard, front)
@@ -780,18 +911,14 @@ class MihomoChecker:
                 if connected and self.exit_history is not None and self.exit_history.known_dynamic(p):
                     rec['exit_history_skipped'] = True
                 elif connected:
-                    self._score_connected(checker, p, rec)
-                    if self.exit_history is not None and (stage is None or not stage.broken):
-                        self.progress(phase="跨站复核出口 IPv4")
-                        with self.timings.measure("exit"):
-                            rec["exit_samples"] = sample_exit(checker, p)
-                            if len(rec['exit_samples']) == 1:
-                                rec['exit_early_conflict'] = True
+                    if self.exit_history is None or not self._precheck_exit(checker, p, rec):
+                        if stage is None or not stage.broken:
+                            self._score_connected(checker, p, rec)
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
                 self.progress(units=score_units, nodes=int(front is None or connected),
-                              phase="节点评分" if score_units and connected else None)
+                              phase="节点评分" if score_units and connected and not rec.get("exit_precheck_rejected") else None)
             log.info("worker %d: connectivity passed %d/%d, skipped %d; front=%s", worker_id,
                      len(passed), sampled, len(skipped), front.get("name") if front else "direct")
             log.info("worker %d: scoring complete, measured %d/%d", worker_id,
@@ -823,17 +950,72 @@ class MihomoChecker:
                 raise
         return results
 
+    def _check_backends(self, backends, candidates, units):
+        def attempt(pending, fronts, worker_id=None, stage=None):
+            records = {}
+            attempts = tried = 0
+            for index, front in enumerate(fronts):
+                joining_stage = stage is not None and index == 0
+                if not pending or (stage is not None and stage.broken):
+                    break
+                if self.finish_requested.is_set() and not joining_stage:
+                    break
+                if STOPPING.is_set():
+                    raise RuntimeError("application is shutting down")
+                self.progress(add_total=len(pending) * units if index or worker_id is not None else 0,
+                              phase="检测后置节点链路")
+                if worker_id is None:
+                    checked = self._run_stage(pending, front)
+                else:
+                    checked = self._check_shard(pending, worker_id, front, stage, synchronize=joining_stage)
+                records.update(checked)
+                attempts += len(checked)
+                tried += 1
+                retry = []
+                for proxy in pending:
+                    record = checked.get(dedup_key(proxy), {})
+                    if not record.get("connected") and record.get("exit_rejection") not in (DYNAMIC, CHANGED):
+                        retry.append(proxy)
+                pending = retry
+            return records, pending, attempts, tried
+
+        if len(candidates) < 3 or min(len(backends), self.cfg.purity_workers) < 2:
+            return attempt(backends, candidates)
+        records, pending, attempts, tried = attempt(backends, candidates[:1])
+        if not pending or self.finish_requested.is_set():
+            return records, pending, attempts, tried
+        workers = min(len(pending), self.cfg.purity_workers)
+        stage = threading.Barrier(workers)
+        remaining = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                futures = [pool.submit(attempt, shard, candidates[1:], worker_id, stage)
+                           for worker_id, shard in enumerate(_shard(pending, workers))]
+                for future in as_completed(futures):
+                    checked, failed, count, depth = future.result()
+                    records.update(checked)
+                    remaining.extend(failed)
+                    attempts += count
+                    tried = max(tried, 1 + depth)
+            except BaseException:
+                stage.abort()
+                raise
+        return records, remaining, attempts, tried
+
     def check_all(self, proxies):
         self.summary = {}
         self.timings = CheckTimings()
         self.batch_stats = BatchStats()
+        if self.exit_only and self.exit_history is None:
+            self.exit_history = ExitHistory(self.cfg)
         batch_size = self.cfg.connectivity_batch_size
         self.score_cache = ScoreCache(self.cfg.path.parent)
         try:
             return self._check_all(proxies)
         finally:
             self.summary["check_timings"] = self.timings.snapshot()
-            self.summary.update({"purity_delay_screen": self.cfg.data.get("purity_delay_screen", True),
+            self.summary.update({"connectivity_enabled": not self.exit_only,
+                                 "purity_delay_screen": not self.exit_only and self.cfg.data.get("purity_delay_screen", True),
                                  "connectivity_batch_size": batch_size,
                                  "connectivity_batches": self.batch_stats.count,
                                  "connectivity_batch_max": self.batch_stats.largest,
@@ -845,17 +1027,27 @@ class MihomoChecker:
     def _check_all(self, proxies):
         self.ig_client = IGRiskClient(self.ig_client.cooldown)
         score_units = self._score_units()
-        units = int(self.cfg.data.get("connectivity_rounds", 3)) + score_units
-        direct = [p for p in proxies if not is_backend(p) or is_udp(p)]
-        backends = [p for p in proxies if is_backend(p) and not is_udp(p)]
-        self.progress(total=sum(score_units if self.cfg.skips_connectivity(p) else units for p in direct)
-                      + len(backends) * units, total_nodes=len(proxies), phase="检测普通节点")
+        rounds = 0 if self.exit_only else int(self.cfg.data.get("connectivity_rounds", 3))
+        units = (rounds or 1) + score_units
+        direct, backends, excluded = [], [], []
         results = {}
+        for proxy in proxies:
+            if self.exit_history is not None and self.exit_history.known_dynamic(proxy):
+                excluded.append(proxy)
+                results[dedup_key(proxy)] = {"connected": False, "exit_history_skipped": True,
+                                             "exit_rejection": CHANGED, "measured": False, "score": None}
+            elif is_backend(proxy) and not is_udp(proxy):
+                backends.append(proxy)
+            else:
+                direct.append(proxy)
+        self.progress(total=sum(score_units if rounds and self.cfg.skips_connectivity(proxy) else units
+                                for proxy in direct) + len(backends) * units,
+                      total_nodes=len(proxies), nodes=len(excluded), phase="检测普通节点")
         if direct:
             with self.timings.measure("direct"):
-                results = self._run_stage(direct)
-            if self.exit_history is not None:
-                self.exit_history.verify(direct, results)
+                results.update(self._run_stage(direct))
+        if self.exit_history is not None and (direct or excluded):
+            self.exit_history.verify(direct + excluded, results)
         direct_samples = [record["connectivity_samples_ms"] for record in results.values()
                           if record.get("connectivity_samples_ms")]
         # RackNerd is preferred even when exempt from independent sampling:
@@ -881,8 +1073,11 @@ class MihomoChecker:
             candidates = best_per_exit(eligible, results, [])
 
         def quality(p):
-            return (dedup_key(p) not in eligible_keys,
-                    results[dedup_key(p)].get("delay_ms") or float("inf"))
+            record = results[dedup_key(p)]
+            if self.exit_only:
+                return (dedup_key(p) not in eligible_keys, -record.get("exit_successes", 0),
+                        record.get("exit_elapsed_ms", float("inf")))
+            return (dedup_key(p) not in eligible_keys, record.get("delay_ms") or float("inf"))
 
         preferred = [p for p in candidates if is_racknerd(p)]
         preferred.sort(key=lambda p: (RACKNERD_PROTOCOL_PRIORITY.get(
@@ -899,19 +1094,15 @@ class MihomoChecker:
                         "connectivity_direct_sampled": len(direct_samples),
                         "connectivity_direct_successes": [sum(value is not None for value in values)
                                                          for values in zip(*direct_samples)],
-                        "connectivity_rounds": self.cfg.data.get("connectivity_rounds", 3),
+                        "connectivity_rounds": rounds,
                         "connectivity_url": self.cfg.data.get("connectivity_url") or DELAY_URL,
                         "connectivity_timeout_ms": self.cfg.data.get("connectivity_timeout_ms", 10000)}
-        pending = backends
-        for index, front in enumerate(candidates):
-            if not pending or self.finish_requested.is_set():
-                break
-            self.progress(add_total=len(pending) * units if index else 0,
-                          phase="检测后置节点链路")
+        pending, attempts, fronts_tried = backends, 0, 0
+        if backends and candidates and not self.finish_requested.is_set():
             with self.timings.measure("chain"):
-                checked = self._run_stage(pending, front)
+                checked, pending, attempts, fronts_tried = self._check_backends(backends, candidates, units)
             results.update(checked)
-            pending = [p for p in pending if not checked.get(dedup_key(p), {}).get("connected")]
+        self.summary.update(backend_attempts=attempts, backend_fronts_tried=fronts_tried)
         if self.exit_history is not None:
             self.exit_history.verify(backends, results)
         if self.finish_requested.is_set():
@@ -919,7 +1110,7 @@ class MihomoChecker:
                 results.pop(dedup_key(proxy), None)
             backends = []
         else:
-            self.progress(nodes=len(pending))
+            self.progress(nodes=len(pending), units=0 if fronts_tried else units * len(pending))
         for p in backends:
             results.setdefault(dedup_key(p), {"connected": False, "connectivity_attempts": 0,
                                "connectivity_error": "本轮没有测通的前置节点，无法验证后置链路",
@@ -927,6 +1118,7 @@ class MihomoChecker:
         self.summary["purity_backfilled"] = self._backfill_purity(results)
         self.summary['exit_history_skipped'] = sum(bool(record.get('exit_history_skipped')) for record in results.values())
         self.summary['exit_early_conflicts'] = sum(bool(record.get('exit_early_conflict')) for record in results.values())
+        self.summary['exit_precheck_rejected'] = sum(bool(record.get('exit_precheck_rejected')) for record in results.values())
         lookups = Counter(rec["exit_lookup"] for rec in results.values() if "exit_lookup" in rec)
         errors = [{"name": proxy["name"], "reason": rec["exit_error"], "ip_only": bool(rec.get("exit_ip_only"))}
                   for proxy in proxies if (rec := results.get(dedup_key(proxy), {})).get("exit_error")]

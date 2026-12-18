@@ -10,8 +10,9 @@ export const tabs = {
 export type Tab = keyof typeof tabs
 export type SettingsPage = 'detection' | 'rules' | 'system'
 
+const samplingFields = ['connectivity_url', 'connectivity_timeout_ms', 'connectivity_rounds', 'purity_delay_screen', 'connectivity_batch_size'] as const
 const groups = {
-  connectivity: ['connectivity_url', 'connectivity_timeout_ms', 'connectivity_rounds', 'purity_delay_screen', 'connectivity_batch_size',
+  connectivity: ['connectivity_enabled', ...samplingFields,
     'included_countries', 'excluded_protocols', 'connectivity_skip_keywords'],
   purity: ['purity_enabled', 'purity_filter_enabled', 'purity_threshold', 'purity_workers'],
   risk: ['cloudflare_enabled', 'cloudflare_ig_enabled'],
@@ -42,6 +43,7 @@ export function dirty(section: keyof typeof sections) {
 export function updateSettings(config: Config, discard?: SettingsPage) {
   const values = {
     ...config,
+    connectivity_enabled: config.connectivity_enabled ?? true,
     connectivity_skip_keywords: (config.connectivity_skip_keywords ?? []).join('，'),
     included_countries: [...(config.included_countries ?? [])],
     excluded_protocols: [...(config.excluded_protocols ?? [])],
@@ -85,7 +87,9 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
       throw new FieldError('purity_enabled', '启用纯净度过滤时需要同时启用纯净度检测。')
     }
     if (!draft.purity_filter_enabled) delete body.purity_threshold
-    if (!draft.purity_delay_screen) delete body.connectivity_batch_size
+    if (!draft.connectivity_enabled) {
+      for (const field of samplingFields) delete body[field]
+    } else if (!draft.purity_delay_screen) delete body.connectivity_batch_size
     if (draft.clearFront) {
       body.check_front = null
       body.check_front_enabled = false
@@ -121,6 +125,7 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
       if (key === 'clearFront' || (key === 'check_front_enabled' && snapshot.clearFront)) value = false
       if (key === 'purity_threshold' && !snapshot.purity_filter_enabled) value = baseline[key]
       if (key === 'connectivity_batch_size' && !snapshot.purity_delay_screen) value = baseline[key]
+      if (!snapshot.connectivity_enabled && samplingFields.some(field => field === key)) value = baseline[key]
       if (same(draft[key], snapshot[key])) Reflect.set(draft, key, value)
       Reflect.set(baseline, key, Array.isArray(value) ? [...value] : value)
     }

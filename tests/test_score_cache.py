@@ -368,10 +368,10 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(records[dedup_key(node())]["score"])
         self.assertEqual(self.info.call_count, 2)
 
-    async def full_round(self, proxies):
+    async def full_round(self, proxies, *, exits=None):
         self.fetch.return_value = proxies
         if self.cfg.data.get('purity_enabled'):
-            self.samples.side_effect = None
+            self.samples.side_effect = None if exits is None else [[[address] * 3] * 2 for address in exits]
             self.samples.return_value = [[self.ip] * 3] * 2
         report = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState())
         self.assertTrue(report["ok"], report)
@@ -500,6 +500,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.info.call_count, 4)
 
     async def test_rate_limit_skips_only_same_exit_and_preserves_cached_scores(self):
+        self.cfg.data["cloudflare_enabled"] = False
         await self.full_round([node()])
         self.next_day()
         self.info.reset_mock()
@@ -507,8 +508,10 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.trace.side_effect = [(self.ip, "JP"), (self.ip, "JP"), (other, "JP")]
         self.info.side_effect = [reply(429, text="too many", headers={"Retry-After": "120"}),
                                  reply(json={"fraudScore": 5, "countryCode": "JP", "ip": other})]
-        report, proxies = await self.full_round([node(), node("JP02", 444), node("JP03", 445)])
-        self.assertEqual((len(proxies), self.info.call_count), (1, 2))
+        report, proxies = await self.full_round([node(), node("JP02", 444), node("JP03", 445)],
+                                                exits=[self.ip, self.ip, other])
+        self.assertEqual((len(proxies), self.info.call_count), (2, 2))
+        self.assertEqual(report["fixed_exit_kept"], 3)
         self.assertEqual(report['exit_dedup_removed'], 1)
         rejected, delayed = report["purity_errors"]
         self.assertEqual(rejected["failures"][0]["retry_after"], "120")

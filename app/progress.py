@@ -95,7 +95,9 @@ class RunProgress:
                 check_elapsed = time.monotonic() - self.check_started
                 estimated = elapsed + check_elapsed / self.done * max(0, self.total - self.done) + 10
                 basis = "按当前采样进度估算；链路重试会调整"
-            elif self.previous.get("ok") and not self.previous.get("early_finish") and self.previous.get("kind") != "reapply" and self.previous.get("duration_seconds"):
+            elif (self.previous.get("ok") and not self.previous.get("early_finish")
+                  and self.previous.get("kind") != "reapply" and self.previous.get("duration_seconds")
+                  and self.previous.get("connectivity_enabled", True) == bool(self.rounds)):
                 estimated = self.previous["duration_seconds"] * (self.rounds + 1) / (self.previous.get("connectivity_rounds", 2) + 1)
                 estimated *= self.previous.get("purity_workers", 1) / self.workers
                 basis = "参考上一轮耗时与并发数"
@@ -104,7 +106,7 @@ class RunProgress:
                 estimated = None
             return {"elapsed_seconds": round(elapsed, 1), "run_id": self.run_id,
                     "total_nodes": self.total_nodes, "completed_nodes": self.completed_nodes,
-                    "connectivity_samples": self.samples,
+                    "connectivity_samples": self.samples if self.rounds else None,
                     "remaining_nodes": self.total_nodes - self.completed_nodes,
                     "can_finish": self._can_finish(), "finish_requested": finishing,
                     "estimated_total_seconds": round(max(elapsed, estimated), 1) if estimated is not None else None,

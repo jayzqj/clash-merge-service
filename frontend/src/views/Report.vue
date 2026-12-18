@@ -62,6 +62,7 @@ const groups = computed(() => {
   if (!result) return []
   const field = (key: string) => result[key] ?? '—'
   const hasCache = result.cache_fallback_nodes != null
+  const exitOnly = result.connectivity_enabled === false
   const cacheDetail = (metric: string, enabled: unknown) => !hasCache || !enabled ? null :
     `当日命中 ${field(metric + '_cache_hit')} · 失败回退 ${field(metric + '_cache_fallback')}`
   const sections = [
@@ -94,12 +95,14 @@ const groups = computed(() => {
       ['取得 IP 但缺少地区', result.exit_missing_country]
     ], note: '仅在主接口未返回完整 IP 和地区时使用 ip.sb。统计包含评分时的出口查询，地区筛选结果另计。' },
     { title: '检测与评分', icon: 'pulse', rows: [
-      ['连通性规则', result.connectivity_rounds ? `每条链路检测 ${result.connectivity_rounds} 次，至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
-      ['检测方式', result.purity_delay_screen == null ? null : result.purity_delay_screen ? `每进程每批最多 ${field('connectivity_batch_size')} 个 · ${field('purity_workers')} 个并行进程` : '逐个检测'],
-      ['实际批次', result.purity_delay_screen ? `共 ${field('connectivity_batches')} 批（含链路重试） · 最大一批 ${field('connectivity_batch_max')} 个` : null],
-      ['批量请求异常', result.purity_delay_screen ? `${field('connectivity_batch_errors')} 次` : null],
+      ['连通性规则', exitOnly ? '仅验证固定出口，未单独测速' : result.connectivity_rounds ? `每条链路检测 ${result.connectivity_rounds} 次，至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
+      ['检测方式', exitOnly ? '3 站 2 轮，至少 2 站连续返回一致的公网 IPv4' : result.purity_delay_screen == null ? null : result.purity_delay_screen ? `每进程每批最多 ${field('connectivity_batch_size')} 个 · ${field('purity_workers')} 个并行进程` : '逐个检测'],
+      ['实际批次', !exitOnly && result.purity_delay_screen ? `共 ${field('connectivity_batches')} 批（含链路重试） · 最大一批 ${field('connectivity_batch_max')} 个` : null],
+      ['批量请求异常', !exitOnly && result.purity_delay_screen ? `${field('connectivity_batch_errors')} 次` : null],
       ['直连各次成功数', result.connectivity_direct_successes?.length ? `${result.connectivity_direct_successes.join(' / ')}（每次 ${result.connectivity_direct_sampled} 个，不含豁免和后置链路）` : null],
-      ['连通性', result.connectivity_passed == null ? result.kind !== 'reapply' && result.ok ? '此记录没有独立连通性结果' : null : `通过 ${result.connectivity_passed} / ${field('connectivity_total')} · 排除 ${field('connectivity_excluded')}`],
+      ['连通性', exitOnly ? null : result.connectivity_passed == null ? result.kind !== 'reapply' && result.ok ? '此记录没有独立连通性结果' : null : `通过 ${result.connectivity_passed} / ${field('connectivity_total')} · 排除 ${field('connectivity_excluded')}`],
+      ['出口预验证排除', result.exit_precheck_rejected],
+      ['后置链路尝试', result.backend_attempts == null ? null : `${result.backend_attempts} 次 · 使用 ${field('backend_fronts_tried')} 个前置`],
       ['跳过连通性', result.connectivity_skipped_count],
       ['纯净度检测', result.purity_measured == null ? null : result.purity_enabled === false ? '已关闭' : `已测 ${result.purity_measured} · 连通但未评分 ${result.purity_unscored_connected ?? field('purity_unmeasured')}`],
       ['沿用历史分数', hasCache ? null : result.purity_reused], ['出口 IP 不符', result.purity_mismatched_exit_ip],

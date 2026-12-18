@@ -42,6 +42,7 @@
   "purity_threshold": 15,
   "execution_start": "08:00",
   "execution_end": "23:59",
+  "connectivity_enabled": true,
   "connectivity_url": "https://cp.cloudflare.com/generate_204",
   "connectivity_timeout_ms": 10000,
   "fetch_proxy_url": "",

@@ -15,6 +15,7 @@ export function fixture(): Config {
     desktop: { enabled: false, autorun: false, core_available: false, data_dir: '' },
     check_front: { configured: false },
     check_front_enabled: false,
+    connectivity_enabled: true,
     connectivity_url: 'https://example.org/test',
     connectivity_timeout_ms: 10000,
     connectivity_rounds: 3,

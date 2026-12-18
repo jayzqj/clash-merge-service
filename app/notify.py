@@ -62,6 +62,7 @@ def _node_counts_text(report: dict) -> str:
     if report.get("custom_front_added"):
         add("加入自定义前置后", "protocol_input")
     add("排除协议后", "protocol_kept")
+    add("历史动态出口预排除后", "exit_history_kept")
     add("连通性筛选后", "connectivity_passed")
     add('固定出口验证后', 'fixed_exit_kept')
     add("地区复核后", "country_review_kept")
@@ -103,6 +104,8 @@ def success_text(report: dict) -> str:
                    "失败地址见管理页\n")
     if report.get("early_finish"):
         partial += f"提前结束，已完成 {report['completed_nodes']}/{report['total_nodes']} 个节点，跳过 {report['skipped_nodes']} 个\n"
+    connectivity = (f"本轮连通性：通过 {report.get('connectivity_passed', 0)} 个，排除 {report.get('connectivity_excluded', 0)} 个\n"
+                    if report.get("connectivity_enabled", True) else "本轮仅用固定出口验证可用性，已关闭独立测速\n")
     return (
         "Clash 合并订阅：本次执行成功\n"
         f"订阅源：{ok}/{total} 个成功\n"
@@ -110,7 +113,7 @@ def success_text(report: dict) -> str:
         f"节点：合并 {report.get('total_in', 0)} 个，去重 {report.get('dedup_removed', 0)} 个，"
         f"最终 {report.get('proxies_out', 0)} 个\n"
         f"{_node_counts_text(report)}"
-        f"本轮连通性：通过 {report.get('connectivity_passed', 0)} 个，排除 {report.get('connectivity_excluded', 0)} 个\n"
+        f"{connectivity}"
         f"纯净度：实测 {report.get('purity_measured', 0)} 个，当日命中 {report.get('purity_cache_hit', 0)} 个，无分数 {report.get('purity_unmeasured', 0)} 个\n"
         f"三项评分缓存：当日命中 {report.get('cache_hit_nodes', 0)} 个节点，失败回退 {report.get('cache_fallback_nodes', 0)} 个节点\n"
         f"后置节点：{report.get('backend_total', 0)} 个\n"
