@@ -67,8 +67,11 @@ class Remote:
         profile = await self.request('me')
         user = profile['user']
         limits = profile.get('limits') or {}
-        return {'id': str(int(user['id'])), 'name': user.get('display_name') or user.get('username') or str(user['id']),
-                'limit': min(200, int(limits.get('nodes', user.get('node_limit', 200)))),
+        email = (user.get('email') or '').strip()
+        limit = int(limits['nodes'] if 'nodes' in limits else user['node_limit'])
+        used = (profile.get('usage') or {}).get('nodes')
+        return {'id': str(int(user['id'])), 'name': email or '未绑定邮箱', 'email': email,
+                'limit': max(0, limit), 'used': int(used) if used is not None else None,
                 'slots': int(limits.get('subscriptions', user.get('subscription_limit', 1)))}
 
     async def subscriptions(self):

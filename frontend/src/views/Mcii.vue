@@ -11,7 +11,7 @@ type NodeRow = {
 }
 type Account = {
   id: string; name: string; manual: boolean; auto: boolean; paused: boolean; valid: boolean
-  capacity: number; limit: number; remote?: string; previous?: string; previousName?: string
+  capacity: number; limit: number; used?: number | null; email?: string; remote?: string; previous?: string; previousName?: string
   items: {id: string; name: string; count: number}[]
   backups: {id: string; time: string; first: boolean}[]
 }
@@ -25,7 +25,7 @@ type Job = {
     id: string; name: string; countries: Counts; count: number; added: number; removed: number; capacity: number
   }[]}
 }
-type Settings = {targets: Counts; countries: string[]; times: string[]; enabled: boolean; notify: boolean}
+type Settings = {times: string[]; enabled: boolean; notify: boolean}
 type Model = {
   countries: {code: string; name: string}[]
   protocols: string[]; visible_countries: string[]; options_time?: string
@@ -39,8 +39,8 @@ type Reply = {confirm?: string; rows?: {line: number; name: string; id: string; 
 const tabs = ['节点列表', '账号管理', '同步设置', '任务记录', '国家管理']
 const taskActions = [
   {mode: 'sync', help: '按同步范围拉取源站节点，只刷新列表，不改订阅。'},
-  {mode: 'generate', help: '用已有列表按国家目标分配节点，确认预览后更新订阅并保存订阅源。不会立即启动检测。'},
-  {mode: 'both', help: '先同步节点，再按国家目标分配。确认预览后更新订阅并保存订阅源。不会立即启动检测。'}
+  {mode: 'generate', help: '使用所选国家已同步的全部合格节点，确认预览后更新订阅。额度不足时保留原订阅，不会立即启动检测。'},
+  {mode: 'both', help: '先同步所选国家的全部节点，再按账号额度分配。确认预览后更新订阅，不会立即启动检测。'}
 ]
 const activeHelp = ref('')
 const helpPosition = ref({})
@@ -149,7 +149,7 @@ async function run(action: string, body: object = {}) {
     const reply = await api<Reply>('mcii/manager/' + action, 'POST', body)
     if (action === 'start') tab.value = 3
     if (action === 'settings') notify('同步设置已保存')
-    if (action === 'visibility') notify('国家显示范围已保存')
+    if (action === 'visibility') notify('同步范围已保存')
     if (action === 'countries') notify('国家和协议已同步')
     if (action === 'verify') notify('登录有效，已刷新组合')
     if (['remove','restore','rebind'].includes(action)) refresh()
@@ -176,17 +176,9 @@ async function restoreBackup(id: string, backup: string, confirm?: string) {
 function approve(message: string, action: string, id: string, remote?: string) {
   if (window.confirm(message)) run(action, {id, remote})
 }
-function setCountries(codes: string[]) {
-  const draft = settings.value!
-  draft.countries = codes
-  for (const country of codes) draft.targets[country] ??= 0
-}
-function removeCountry(country: string) {
-  delete settings.value!.targets[country]
-  settings.value!.countries = settings.value!.countries.filter(value => value !== country)
-}
+const scope = computed(() => data.value?.visible_countries ?? [])
 const nodes = computed(() => data.value?.nodes ?? [])
-const accounts = computed(() => new Map(data.value?.accounts.map(account => [account.id, account.name])))
+const accounts = computed(() => new Map(data.value?.accounts.map(account => [account.id, account.email || `账号 #${account.id}`])))
 const owner = (node: NodeRow) => accounts.value.get(data.value!.owners[node.exit_ip]) || '未分配'
 const rule = (node: NodeRow) => data.value!.rules[node.exit_ip] || 'normal'
 const filtered = computed(() => {
@@ -233,10 +225,10 @@ async function copy() {
       <section class="panel block-panel space-y-3">
         <div class="actions">
           <strong>{{ nodes.length }} 个出口</strong>
-          <span class="hint">同步范围 {{ data.settings.countries.map(countryLabel).join('、') || '尚未设置' }}</span>
-          <button class="text-link mr-auto" @click="tab = 2">修改范围</button>
+          <span class="hint" :title="scope.map(countryLabel).join('、')">同步范围 {{ scope.length > 7 ? `${scope.length} 个国家和地区` : scope.map(countryLabel).join('、') || '尚未设置' }}</span>
+          <button class="text-link mr-auto" @click="tab = 4">修改范围</button>
           <div v-for="{mode,help} in taskActions" :key="mode" class="task-action">
-            <button class="btn"
+            <button class="btn" :disabled="!scope.length"
               :class="mode === 'both' ? 'btn-primary' : 'btn-secondary'" @click="run('start',{mode})">{{ labels[mode] }}</button>
             <span class="task-help" @pointerenter="$event.pointerType === 'mouse' && showHelp(mode, $event)"
               @pointerleave="!pinned && activeHelp === mode && closeHelp()">
@@ -316,13 +308,18 @@ async function copy() {
         <button class="btn btn-secondary" @click="restore = undefined">取消</button>
       </section>
       <section v-for="account in data.accounts" :key="account.id" class="panel block-panel space-y-3">
-        <div class="actions"><strong>{{ account.name }} #{{ account.id }}</strong>
-          <span>{{ account.valid ? '登录有效' : '需更新 Cookie' }} · 可分配 {{ account.capacity }} / {{ account.limit }}</span>
+        <div class="actions"><strong class="break-all">{{ account.email || (account.email === '' ? '未绑定邮箱' : '邮箱待刷新') }} #{{ account.id }}</strong>
+          <span>{{ account.valid ? '登录有效' : '需更新 Cookie' }}</span>
           <span v-if="account.manual">手动禁用</span><span v-if="account.auto">自动停用</span>
           <button class="text-link" @click="run('verify',{id:account.id})">验证登录</button>
           <button class="text-link" @click="resetImport(account.id); windowScroll()">更新 Cookie</button>
           <button class="text-link" @click="approve('清除该账号的登录凭据？','clear',account.id)">清除 Cookie</button>
           <button class="text-red-700" @click="approve('移除账号并禁用本地订阅源？原站组合会保留。','remove',account.id)">移除账号</button>
+        </div>
+        <div class="quota">
+          <div class="actions"><span>源站节点用量</span><strong>{{ account.used ?? '—' }} / {{ account.email == null ? '—' : account.limit }}</strong>
+            <span class="hint ml-auto">托管可分配 {{ account.capacity }} 个</span></div>
+          <progress v-if="account.used != null && account.limit > 0" aria-label="源站节点用量" :value="account.used" :max="account.limit"></progress>
         </div>
         <div v-for="item in account.items" :key="item.id" class="actions">{{ item.name }} · {{ item.count }} 个节点
           <template v-if="account.remote === item.id">{{ account.paused ? '已暂停托管' : '托管中' }}
@@ -341,20 +338,13 @@ async function copy() {
     </template>
     <template v-if="tab === 2">
       <section class="panel block-panel space-y-4">
-        <h2>同步范围与国家目标</h2>
-        <p class="hint">下拉框选择手动同步范围。取消选择会保留目标数。定时任务仅同步目标大于零的国家，目标全为零时暂停定时任务和生成。</p>
         <div class="actions">
-          <div class="w-full max-w-sm"><MciiCountries sync :model-value="settings.countries" :options="options" @update:model-value="setCountries" /></div>
-          <button class="text-link" @click="tab = 4">国家管理</button>
+          <h2>同步范围 · {{ scope.length }} 个国家和地区</h2>
+          <button class="text-link" @click="tab = 4">前往国家管理</button>
         </div>
-        <div v-for="country in Object.keys(settings.targets)" :key="country" class="actions">
-          <strong>{{ countryLabel(country) }}</strong>
-          <button v-if="settings.countries.includes(country)" class="text-link" @click="setCountries(settings.countries.filter(value => value !== country))">手动同步 ×</button>
-          <span v-else class="hint">未选手动同步</span>
-          <label class="field">目标节点数<input v-model.number="settings.targets[country]" type="number" min="0"></label>
-          <span class="hint">{{ data.snapshots[country] || '尚未同步' }}</span>
-          <button class="text-link" @click="removeCountry(country)">移除</button>
-        </div>
+        <p v-if="scope.length">{{ scope.map(countryLabel).join('、') }}</p>
+        <p v-else class="hint">尚未选择国家，已暂停同步和生成。</p>
+        <p class="hint">手动和定时同步都会读取所选国家的全部健康节点，筛选不限人数的来源，再按出口 IP 去重。账号额度只影响订阅生成，额度不足时保留原订阅。</p>
       </section>
       <section class="panel block-panel space-y-4">
         <label><input v-model="settings.enabled" type="checkbox"> 每日同步并生成（北京时间）</label>
@@ -383,7 +373,7 @@ async function copy() {
           <span v-if="job.history[country]">沿用 {{ job.history[country] }} 的结果</span></p>
         <div v-if="job.preview" class="space-y-2">
           <strong>分配预览 · 入选 {{ job.preview.count }} / {{ job.preview.total }} · 强制保留 {{ job.preview.rules.keep || 0 }} · 排除 {{ job.preview.rules.exclude || 0 }}</strong>
-          <p v-for="row in job.preview.details" :key="row.id">{{ row.name }} #{{ row.id }} · {{ row.count ? summary(row.countries) : '停用本地订阅源' }} · 配额 {{ row.count }}/{{ row.capacity }} · 新增 {{ row.added }} · 移除 {{ row.removed }}
+          <p v-for="row in job.preview.details" :key="row.id">{{ accounts.get(row.id) || `账号 #${row.id}` }} · {{ row.count ? summary(row.countries) : '停用本地订阅源' }} · 配额 {{ row.count }}/{{ row.capacity }} · 新增 {{ row.added }} · 移除 {{ row.removed }}
             {{ job.done[row.id] }} {{ job.failed[row.id] }}</p>
           <button v-if="job.status === 'review'" class="btn btn-primary" @click="run('confirm',{id:job.id,confirm:job.preview.confirm})">确认生成并保存订阅源</button>
           <button v-if="job.status === 'failed' && Object.keys(job.failed).length" class="btn btn-secondary" @click="run('retry',{id:job.id})">仅重试失败账号</button>
@@ -396,11 +386,11 @@ async function copy() {
         <button class="btn btn-secondary" @click="run('countries')">同步国家和协议</button>
       </div>
       <p class="hint">已同步 {{ data.countries.length }} 个国家和地区、{{ data.protocols.length }} 种协议。{{ data.options_time ? `上次同步 ${data.options_time}` : '请确认有可用账号，或手动同步目录。' }}</p>
-      <p>选中的国家会出现在节点筛选和同步设置的下拉框中。隐藏国家会保留已有同步范围、目标数和节点。</p>
+      <p>保存后，节点列表、手动同步、定时同步和订阅生成共用所选国家。取消选择会保留历史节点，清空后暂停同步和生成。</p>
       <template v-if="visibility">
         <MciiCountries v-model="visibility" :options="data.countries" inline />
         <div class="actions">
-          <button class="btn btn-primary" @click="run('visibility',{countries:visibility})">保存显示范围</button>
+          <button class="btn btn-primary" @click="run('visibility',{countries:visibility})">保存同步范围</button>
           <button class="btn btn-secondary" @click="visibility = defaults.filter(code => countryNames.has(code))">恢复默认七个</button>
           <button class="text-link" @click="visibility = [...data.visible_countries]">撤销更改</button>
         </div>
@@ -410,6 +400,10 @@ async function copy() {
 </template>
 <style scoped>
 .actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px; font-size:14px }
+.quota { max-width:520px }
+.quota progress { display:block; margin-top:6px; width:100%; height:7px; border:0; border-radius:8px; overflow:hidden; background:#e5ebf2; accent-color:var(--green) }
+.quota progress::-webkit-progress-bar { background:#e5ebf2 }
+.quota progress::-webkit-progress-value { background:var(--green); border-radius:8px }
 .task-action { display:inline-flex; align-items:center; gap:2px }
 .task-help { position:relative; display:inline-flex }
 .task-help button { display:grid; place-items:center; width:28px; height:32px; color:#74869a; border-radius:8px }

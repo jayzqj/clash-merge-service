@@ -39,13 +39,26 @@ class Manager:
         self.lock = asyncio.Lock()
         self.running = False
         self.state = json.loads(self.path.read_bytes()) if self.path.exists() else {
-            'settings': {'countries': [], 'targets': {}, 'times': [], 'enabled': False, 'notify': False},
+            'settings': {'times': [], 'enabled': False, 'notify': False},
             'accounts': {}, 'removed': {}, 'backups': {}, 'snapshots': {}, 'rules': {},
             'owners': {}, 'jobs': [], 'migration': {'imported': 0, 'duplicate': 0, 'invalid': 0,
                 'pending': [row['session'] for row in mcii.read(cfg).values() if row.get('session')]}}
         self.accounts = self.state['accounts']
         self.jobs = self.state['jobs']
+        for account in self.accounts.values():
+            if 'email' not in account:
+                account['name'] = '邮箱待刷新'
+        for job in self.jobs:
+            for detail in job.get('preview', {}).get('details', []):
+                detail['name'] = self.accounts.get(detail['id'], {}).get('name', '已移除账号')
         self.save()
+
+    def scope(self):
+        return self.state.get('visible_countries', DEFAULT_COUNTRIES)
+
+    def scoped_nodes(self):
+        snapshots = self.state['snapshots']
+        return unique({code: snapshots[code] for code in self.scope() if code in snapshots})
 
     def save(self):
         self.path.parent.mkdir(exist_ok=True, mode=0o700)
@@ -75,7 +88,7 @@ class Manager:
             if not row:
                 if len(saved) >= self.maximum:
                     raise ReviewError('本地订阅源数量达到上限')
-                row = {'id': self.cfg.new_subscription_id(), 'name': 'MCII · ' + account['name']}
+                row = {'id': self.cfg.new_subscription_id(), 'name': 'MCII · #' + account['id']}
                 self.cfg.data.setdefault('subscriptions', []).append(row)
             row.update(url=url, enabled=True)
         elif row:
@@ -234,8 +247,24 @@ class Manager:
             return 0
         if not account.get('remote') and len(account['items']) >= account['slots']:
             return 0
-        return max(0, account['limit'] - sum(item['count'] for item in account['items']
-                                              if item['id'] != account.get('remote')))
+        managed = sum(item['count'] for item in account['items'] if item['id'] == account.get('remote'))
+        occupied = max(sum(item['count'] for item in account['items']), account.get('used') or 0)
+        return max(0, account['limit'] - (occupied - managed))
+
+    async def refresh_profile(self, key):
+        account = self.accounts[key]
+        try:
+            identity = await asyncio.wait_for(self.client(account).identity(), timeout=25)
+            if identity['id'] != key:
+                raise ReviewError('账号身份发生变化')
+            account.update(identity)
+        except LoggedOut:
+            account['valid'] = False
+        except Exception:
+            logging.warning('MCII 账号资料刷新失败，保留已有数据')
+            return False
+        self.save()
+        return True
 
     async def refresh_options(self):
         for account in self.accounts.values():
@@ -273,29 +302,28 @@ class Manager:
             accounts.append(dict(public, capacity=self.capacity(account), manual=self.manual(account),
                                  backups=backups, previous=local and old.get('remote'),
                                  previousName=local and (local.get('name') or local['id'])))
-        return dict(settings=state['settings'], accounts=accounts, rules=state['rules'], owners=state['owners'],
+        return dict(settings={field: state['settings'][field] for field in ('times', 'enabled', 'notify')},
+                    accounts=accounts, rules=state['rules'], owners=state['owners'],
                     countries=state.get('countries', []),
                     protocols=state.get('protocols', []), options_time=state.get('options_time'),
-                    visible_countries=state.get('visible_countries', DEFAULT_COUNTRIES),
+                    visible_countries=self.scope(),
                     migration=dict(state['migration'], pending=len(state['migration']['pending'])),
-                    nodes=list(unique(state['snapshots']).values()),
+                    nodes=list(self.scoped_nodes().values()),
                     snapshots={key: value['time'] for key, value in state['snapshots'].items()},
                     jobs=[{key: value for key, value in job.items() if key not in ('pages', 'plan')}
                           for job in self.jobs])
 
-    def preview(self, countries):
+    def preview(self):
         state = self.state
-        targets = {key: count for key, count in state['settings']['targets'].items() if count}
-        if not targets:
-            raise ReviewError('目标全为零，已暂停生成')
-        required = set(targets) | set(countries)
-        missing = required - state['snapshots'].keys()
+        if not self.scope():
+            raise ReviewError('请先在国家管理中选择国家')
+        missing = set(self.scope()) - state['snapshots'].keys()
         if missing:
             raise ReviewError('缺少完整结果，请先同步 ' + ', '.join(sorted(missing)))
-        rows = unique(state['snapshots'])
-        selected = select(rows, targets, state['rules'])
+        rows = self.scoped_nodes()
+        selected = select(rows, state['rules'])
         capacities = {key: self.capacity(account) for key, account in self.accounts.items() if self.capacity(account)}
-        total = sum(targets.values())
+        total = len(selected)
         groups = allocate(selected, capacities, state['owners'], total, total < state.get('target', 0))
         if not selected:
             raise ReviewError('没有符合条件的出口，已保留原订阅')
@@ -314,7 +342,8 @@ class Manager:
                                 countries=dict(Counter(node['country'] for node in nodes)),
                                 added=len(chosen - previous), removed=len(previous - chosen)))
         return {'plan': plan, 'details': details, 'total': total, 'count': len(selected),
-                'rules': dict(Counter(state['rules'].values())), 'confirm': digest([targets, plan, details])}
+                'rules': dict(Counter(value for address, value in state['rules'].items() if address in rows)),
+                'confirm': digest([self.scope(), plan, details])}
 
     async def review(self, job):
         for key, account in self.accounts.items():
@@ -325,7 +354,7 @@ class Manager:
             except LoggedOut:
                 account['valid'] = False
                 job['warnings'].append(f'账号 {key} 登录失效')
-        return self.preview(job['errors'])
+        return self.preview()
 
     async def publish(self, key, task):
         account = self.accounts[key]
@@ -374,6 +403,7 @@ class Manager:
             raise ReviewError('原站写入结果与分配方案不符')
         self.local(account, link(current))
         account.update(last=digest(selection(current)), updated=stamp(), items=self.summaries(items))
+        await self.refresh_profile(key)
         return result
 
     async def generate(self, job):
@@ -519,7 +549,7 @@ class Manager:
         self.state['minute'] = minute
         previous = len(self.jobs)
         self.jobs[:] = [job for job in self.jobs if time.time() - job.get('ended', time.time()) < 72 * 3600]
-        countries = [key for key, value in settings['targets'].items() if value]
+        countries = self.scope()
         if countries and settings['enabled'] and minute[-5:] in settings['times']:
             busy = any(job['status'] in ('queued', 'running', 'paused') for job in self.jobs)
             if busy:
@@ -534,6 +564,7 @@ class Manager:
     async def loop(self):
         retry = 0
         retry_options = 0
+        profile_due = {}
         task = None
         try:
             while True:
@@ -549,6 +580,13 @@ class Manager:
                             await self.migrate()
                         retry = time.time() + 300
                     job = next((job for job in reversed(self.jobs) if job['status'] in ('queued', 'running')), None)
+                    if not job and not self.lock.locked():
+                        key = next((key for key, account in self.accounts.items()
+                                    if account['valid'] and time.time() >= profile_due.get(key, 0)), None)
+                        if key:
+                            async with self.lock:
+                                updated = await self.refresh_profile(key)
+                            profile_due[key] = time.time() + (3600 if updated else 300)
                     if (not job and not self.lock.locked() and time.time() >= retry_options
                             and time.time() - self.state.get('options_epoch', 0) >= 6 * 3600
                             and any(account['valid'] for account in self.accounts.values())):
@@ -573,6 +611,8 @@ class Manager:
                     raise ReviewError('仅可暂停同步任务')
                 job.update(status='paused', reason='手动暂停')
             elif action == 'visibility':
+                if self.running or any(job['status'] in ('queued', 'running', 'paused') for job in self.jobs):
+                    raise ReviewError('请先完成或取消当前 MCII 任务，再修改同步范围')
                 codes = body['countries']
                 if not isinstance(codes, list) or not set(codes) <= {row['code'] for row in self.state.get('countries', [])}:
                     raise ReviewError('请从源站目录选择国家或地区')
@@ -583,16 +623,11 @@ class Manager:
                 await self.refresh_options()
                 return {}
             elif action == 'settings':
-                countries = list(dict.fromkeys(body['countries']))
-                targets = body['targets']
                 times = sorted(set(body['times']))
-                if (any(not re.fullmatch('[A-Z]{2}', code) for code in [*countries, *targets])
-                        or any(type(value) is not int or not 0 <= value <= 40000 for value in targets.values())
-                        or any(not re.fullmatch('(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) for value in times)
+                if (any(not re.fullmatch('(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) for value in times)
                         or body['enabled'] and not times):
-                    raise ReviewError('请检查国家代码、目标数和定时时间')
-                self.state['settings'] = dict(countries=countries, targets=targets, times=times,
-                                              enabled=bool(body['enabled']), notify=bool(body['notify']))
+                    raise ReviewError('请检查定时时间')
+                self.state['settings'] = dict(times=times, enabled=bool(body['enabled']), notify=bool(body['notify']))
             elif action == 'rules':
                 rules = self.state['rules']
                 for address in set(body['ips']) & unique(self.state['snapshots']).keys():
@@ -603,7 +638,9 @@ class Manager:
             elif action == 'import':
                 return await self.import_rows(body)
             elif action == 'start':
-                self.enqueue(body['mode'], self.state['settings']['countries'])
+                if not self.scope():
+                    raise ReviewError('请先在国家管理中选择国家')
+                self.enqueue(body['mode'], self.scope())
             elif action in ('resume', 'cancel', 'retry', 'confirm', 'country'):
                 job = next(job for job in self.jobs if job['id'] == body['id'])
                 status = job['status']

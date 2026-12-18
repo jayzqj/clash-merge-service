@@ -60,9 +60,10 @@ afterEach(() => {
 })
 
 describe('MCII 节点管理', () => {
-  it('无节点时从源站目录读取协议，两个下拉框共用国家显示范围', async () => {
-    const model = {nodes: [], jobs: [], accounts: [], snapshots: {}, owners: {}, rules: {}, migration: {},
-      settings: {countries: [], times: [], targets: {}}, protocols: ['ss', 'vless'], visible_countries: ['US'],
+  it('国家管理统一同步范围，账号展示邮箱和源站实际额度', async () => {
+    const model = {nodes: [], jobs: [], accounts: [{id:'1', email:'user@example.org', name:'昵称', items:[],
+      backups:[], used:12, limit:350, capacity:338, valid:true}], snapshots: {}, owners: {}, rules: {}, migration: {},
+      settings: {times: []}, protocols: ['ss', 'vless'], visible_countries: ['US'],
       countries: [{code: 'US', name: '美国'}, {code: 'DE', name: '德国'}]}
     request.mockResolvedValueOnce(json(model))
     await visit('mcii')
@@ -102,16 +103,19 @@ describe('MCII 节点管理', () => {
     await click('完成')
     expect(wrapper.find('.country-panel').exists()).toBe(false)
     await click('同步设置')
-    await wrapper.get('.country-trigger').trigger('click')
-    expect(wrapper.get('.country-grid').text()).not.toContain('德国')
-    await wrapper.get('.country-grid button').trigger('click')
-    expect(wrapper.get('.country-trigger').text()).toBe('美国(US)')
+    expect(wrapper.find('.country-trigger').exists()).toBe(false)
+    expect(wrapper.text()).toContain('美国(US)')
+    expect(wrapper.text()).not.toContain('目标节点数')
+    await click('账号管理')
+    expect(wrapper.text()).toContain('user@example.org')
+    expect(wrapper.text()).not.toContain('昵称')
+    expect(wrapper.text()).toContain('12 / 350')
     await click('国家管理')
     await wrapper.get('.country-panel input').setValue('de')
     expect(wrapper.get('.country-grid').text()).toBe('德国')
     await wrapper.get('.country-grid button').trigger('click')
     request.mockResolvedValueOnce(json({})).mockResolvedValueOnce(json({...model, visible_countries:['US','DE']}))
-    await click('保存显示范围')
+    await click('保存同步范围')
     expect(request).toHaveBeenCalledWith('/api/mcii/manager/visibility', expect.objectContaining({
       method:'POST', body:JSON.stringify({countries:['US','DE']})
     }))
@@ -125,7 +129,7 @@ describe('MCII 节点管理', () => {
       name: `服务器${index}`, exit_ip: `192.0.2.${index}`, country: 'US', sources: [], latency_ms: index
     }))
     const model = {nodes, jobs: [], accounts: [], snapshots: {US:'today'}, owners: {}, rules: {}, migration: {},
-      settings: {countries: ['US'], times: [], targets: {US: 5}}}
+      settings: {times: []}, visible_countries: ['US']}
     request.mockResolvedValueOnce(json(model))
     await visit('mcii')
     await click('全选本页')

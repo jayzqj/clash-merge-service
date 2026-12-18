@@ -1,6 +1,5 @@
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime
-from math import ceil
 
 
 class ReviewError(ValueError):
@@ -49,41 +48,16 @@ def unique(snapshots):
     return rows
 
 
-def select(rows, targets, rules):
-    groups = defaultdict(list)
-    for address, node in rows.items():
-        if targets.get(node['country']) and rules.get(address) != 'exclude':
-            groups[node['country']].append(node)
-    counts = {}
-    errors = []
-    for country, target in targets.items():
-        pool = groups[country]
-        pool.sort(key=lambda node: (rules.get(node['exit_ip']) != 'keep', rank(node)))
-        forced = sum(rules.get(node['exit_ip']) == 'keep' for node in pool)
-        if forced > target:
-            errors.append(f'{country} 目标 {target}，强制保留 {forced}，超出 {forced-target}')
-        counts[country] = min(len(pool), target)
-    if errors:
-        raise ReviewError('；'.join(errors) + '。请提高目标或取消部分强制保留')
-    gap = sum(targets.values()) - sum(counts.values())
-    while gap:
-        active = [country for country in targets if counts[country] < len(groups[country])]
-        if not active:
-            break
-        weight = sum(targets[country] for country in active)
-        shares = {country: divmod(gap * targets[country], weight) for country in active}
-        extras = gap - sum(amount for amount, remainder in shares.values())
-        for index, country in enumerate(sorted(active, key=lambda key: -shares[key][1])):
-            amount = min(shares[country][0] + (index < extras), len(groups[country]) - counts[country])
-            counts[country] += amount
-            gap -= amount
-    return [node for country, count in counts.items() for node in groups[country][:count]]
+def select(rows, rules):
+    eligible = (node for address, node in rows.items() if rules.get(address) != 'exclude')
+    return sorted(eligible, key=lambda node: (rules.get(node['exit_ip']) != 'keep', rank(node)))
 
 
 def allocate(nodes, capacities, owners, target, consolidate):
     gap = target - sum(capacities.values())
     if gap > 0:
-        raise ReviewError(f'还缺 {gap} 个名额，需增加 {ceil(gap/200)} 个满额账号或调低目标')
+        raise ReviewError(f'可用节点 {target} 个，账号可分配 {sum(capacities.values())} 个，还缺 {gap} 个名额。'
+                          '请增加可用账号或排除部分节点，原订阅已保留')
     retained = Counter(owners.get(node['exit_ip']) for node in nodes)
     ordered = sorted(capacities, key=lambda key: -min(capacities[key], retained[key]))
     if consolidate:

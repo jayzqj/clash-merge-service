@@ -4,7 +4,7 @@ import { computed, nextTick, onUnmounted, ref } from 'vue'
 const flags = import.meta.glob<string>('../../node_modules/flag-icons/flags/4x3/*.svg', {
   eager: true, query: '?url', import: 'default'
 })
-const props = defineProps<{ options: {code: string; name: string}[]; inline?: boolean; sync?: boolean }>()
+const props = defineProps<{ options: {code: string; name: string}[]; inline?: boolean }>()
 const selected = defineModel<string[]>({ required: true })
 const open = ref(false)
 const trigger = ref<HTMLButtonElement>()
@@ -20,10 +20,10 @@ function toggle(code: string) {
   selected.value = selected.value.includes(code)
     ? selected.value.filter(value => value !== code) : [...selected.value, code]
 }
-const allSelected = computed(() => props.sync || props.inline
+const allSelected = computed(() => props.inline
   ? !!props.options.length && chosen.value.length === props.options.length : !chosen.value.length)
 function selectAll() {
-  selected.value = props.sync || props.inline
+  selected.value = props.inline
     ? [...new Set([...selected.value, ...props.options.map(row => row.code)])] : []
 }
 function flag(code: string) {
@@ -105,7 +105,7 @@ onUnmounted(close)
     </div>
     <p v-if="!matches.length" class="hint">{{ options.length ? '没有匹配的国家或地区' : '暂无选项，请在国家管理中同步并选择国家' }}</p>
     <div class="country-footer">
-      <span role="status">{{ !inline && !sync && !chosen.length ? '当前显示全部地区' : `已选 ${chosen.length} / ${options.length} 个地区` }}</span>
+      <span role="status">{{ !inline && !chosen.length ? '当前显示全部地区' : `已选 ${chosen.length} / ${options.length} 个地区` }}</span>
       <button v-if="inline && query" class="text-link" @click="selected = [...new Set([...selected, ...matches.map(row => row.code)])]">全选匹配项</button>
       <button v-if="!inline" class="done" @click="close(); trigger?.focus()">完成</button>
     </div>

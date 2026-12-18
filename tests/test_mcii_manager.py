@@ -35,22 +35,21 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(rows['192.0.2.3']['id'], 5)
         self.assertEqual(len(rows['192.0.2.3']['sources']), 1)
 
-    def test_weighted_rules(self):
+    def test_all_eligible_nodes(self):
         rows, _ = collect('US', [item(index) for index in range(1, 12)], {})
         rows, _ = collect('HK', [item(index) for index in range(12, 22)], rows)
-        selected = select(rows, {'US': 2, 'HK': 1, 'JP': 6}, {'192.0.2.11': 'keep', '192.0.2.1': 'exclude'})
-        self.assertEqual([node['country'] for node in selected], ['US'] * 6 + ['HK'] * 3)
+        selected = select(rows, {'192.0.2.11': 'keep', '192.0.2.1': 'exclude'})
+        self.assertEqual([node['country'] for node in selected], ['US'] * 10 + ['HK'] * 10)
         self.assertEqual(selected[0]['id'], 11)
         self.assertNotIn(1, [node['id'] for node in selected])
-        with self.assertRaises(ReviewError):
-            select(rows, {'US': 1}, dict.fromkeys(rows, 'keep'))
+        self.assertEqual(len(select(rows, dict.fromkeys(rows, 'keep'))), 21)
 
     def test_downsize(self):
         nodes = [item(index) for index in range(1, 4)]
         owners = {node['exit_ip']: str(min(2, node['id'])) for node in nodes}
         allocation = allocate(nodes, {'1': 3, '2': 3}, owners, 3, True)
         self.assertEqual(list(allocation), ['2'])
-        with self.assertRaisesRegex(ReviewError, '201.*2 个'):
+        with self.assertRaisesRegex(ReviewError, '还缺 201 个名额'):
             allocate(nodes, {'1': 200}, owners, 401, False)
 
 
@@ -67,10 +66,12 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.remote.subscriptions.return_value = self.items
         self.enterContext(patch.object(self.manager, 'client', return_value=self.remote))
         self.manager.accounts['1'] = dict(id='1', name='甲', valid=True, items=[], slots=1, limit=200)
-        self.manager.state['settings'].update(countries=['US'], targets={'US': 1})
+        self.manager.state['visible_countries'] = ['US']
         self.remote.page.return_value = ([item(1)], True)
 
-    async def test_options_and_visibility_are_independent_of_nodes_and_targets(self):
+    async def test_options_and_visibility_override_old_settings(self):
+        self.manager.state.pop('visible_countries')
+        self.manager.state['settings'].update(countries=['US'], targets={'US': 1})
         countries = [dict(code=code, name=name) for code, name in [('US', '美国'), ('DE', '德国')]]
         self.remote.request.return_value = {'countries': countries, 'types': ['ss', 'vless', 'ss']}
         await self.manager.action('countries', {})
@@ -82,8 +83,8 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.action('visibility', {'countries': ['DE']})
         restored = Manager(self.cfg).view()
         self.assertEqual(restored['visible_countries'], ['DE'])
-        self.assertEqual(restored['settings']['countries'], ['US'])
-        self.assertEqual(restored['settings']['targets'], {'US': 1})
+        self.assertNotIn('countries', restored['settings'])
+        self.assertNotIn('targets', restored['settings'])
         self.assertEqual(restored['jobs'], [])
         with self.assertRaises(ReviewError):
             await self.manager.action('visibility', {'countries': ['ZZ']})
@@ -91,6 +92,39 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ReviewError):
             await self.manager.refresh_options()
         self.assertEqual(self.manager.view()['countries'], countries)
+
+    async def test_scope_and_capacity(self):
+        self.manager.state['settings'].update(countries=['JP'], targets={'US': 1})
+        self.manager.state['snapshots']['JP'] = dict(time='old', rows=collect('JP', [item(6)], {})[0])
+        self.remote.page.side_effect = [([item(1)], False), ([item(2)], True)]
+        await self.manager.action('start', {'mode': 'sync'})
+        job = self.manager.jobs[0]
+        self.assertEqual(list(job['pages']), ['US'])
+        await self.manager.run(job)
+        self.assertEqual(len(self.manager.view()['nodes']), 2)
+        self.assertEqual(self.manager.preview()['count'], 2)
+        self.manager.accounts['1']['limit'] = 1
+        with self.assertRaisesRegex(ReviewError, '还缺 1 个名额'):
+            self.manager.preview()
+        self.assertEqual(len(self.manager.view()['nodes']), 2)
+        self.remote.request.assert_not_called()
+        await self.manager.action('visibility', {'countries': []})
+        with self.assertRaises(ReviewError):
+            await self.manager.action('start', {'mode': 'generate'})
+        self.assertEqual(self.manager.view()['nodes'], [])
+        self.assertIn('JP', self.manager.state['snapshots'])
+
+    async def test_existing_account_uses_effective_limit_and_email(self):
+        remote = Remote('example')
+        profile = dict(user=dict(id=1, email='user@example.org', display_name='昵称', node_limit=100),
+                       limits=dict(nodes=350, subscriptions=2), usage=dict(nodes=9))
+        with patch.object(remote, 'request', return_value=profile), patch.object(self.manager, 'client', return_value=remote):
+            await self.manager.refresh_profile('1')
+            account = self.manager.view()['accounts'][0]
+            self.assertEqual(account['name'], 'user@example.org')
+            self.assertEqual((account['used'], account['limit'], account['capacity']), (9, 350, 341))
+            profile['user']['email'] = ''
+            self.assertEqual((await remote.identity())['name'], '未绑定邮箱')
 
     async def test_pause_restart_and_retry(self):
         self.remote.page.side_effect = [([item(1)], False), LoggedOut()]
@@ -115,6 +149,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.run(job)
         self.assertIn('US', job['history'])
         self.assertEqual(job['status'], 'review')
+        self.manager.state['visible_countries'] = ['JP']
         job = self.manager.enqueue('both', ['JP'])
         await self.manager.run(job)
         self.assertEqual(job['status'], 'failed')
@@ -261,10 +296,14 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_schedule_and_retention(self):
         now = now_cst()
-        self.manager.state['settings'].update(enabled=True, times=[now.strftime('%H:%M')], targets={'US': 0})
+        self.manager.state['visible_countries'] = []
+        self.manager.state['settings'].update(enabled=True, times=[now.strftime('%H:%M')], targets={'JP': 10})
         self.manager.tick(now)
         self.assertFalse(self.manager.jobs)
-        self.manager.state['settings']['targets']['US'] = 1
+        self.manager.state['visible_countries'] = ['US', 'DE']
+        self.manager.state.pop('minute')
+        self.manager.tick(now)
+        self.assertEqual(list(self.manager.jobs.pop()['pages']), ['US', 'DE'])
         self.manager.state.pop('minute')
         self.manager.enqueue('sync', ['JP'])
         self.manager.jobs.append(dict(ended=1, status='finished'))
