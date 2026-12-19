@@ -66,11 +66,11 @@ from app.dialer import (CURRENT_FRONT_KEYWORD, fill_backend_groups, front_group_
 from app.fetcher import FetchError, fetch_subscription, fetch_text, make_client
 from app.groups import (add_low_purity_group, fill_current_front_groups,
                         fill_linuxdo_group, tested_fronts)
-from app.merge import (dedup_key, filter_by_country, merge_proxies, prefix_purity_names,
+from app.merge import (dedup_key, filter_by_country, internal_server, merge_proxies, prefix_purity_names,
                        sort_by_purity, unique_name)
 from app.mihomo_yaml import dump_mihomo
 from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc,
-                       has_country_flag, normalize_name, strip_score_prefix)
+                       has_country_flag, is_racknerd, normalize_name, strip_front_marker, strip_score_prefix)
 from app.notify import failure_text, send_wechat, success_text
 from app.purity import MihomoChecker
 from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit
@@ -244,6 +244,30 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
             "keep the last good file; check the sources")
 
 
+def include_racknerd(doc, nodes, report):
+    groups = doc['proxy-groups']
+    used = {item['name'] for item in doc['proxies'] + groups}
+    for node in nodes:
+        proxy = dict(node)
+        proxy.pop('dialer-proxy', None)
+        proxy['name'] = unique_name(strip_front_marker(proxy['name']), used)
+        used.add(proxy['name'])
+        doc['proxies'].append(proxy)
+    names = [proxy['name'] for proxy in doc['proxies'] if is_racknerd(proxy)]
+    if not names:
+        return
+    targets = [group for group in groups if '自建' in group['name'] and group['type'] == 'select']
+    if not targets:
+        targets = [group for group in groups if '手动选择' in group['name'] and group['type'] == 'select']
+    if not targets:
+        targets = [group for group in groups if group['name'].casefold() == 'all' and group['type'] == 'select']
+    for group in targets:
+        members = group.get('proxies', [])
+        group['proxies'] = list(dict.fromkeys(([] if members == ['REJECT'] else members) + names))
+    report.update(racknerd_kept=len(names), proxies_out=len(doc['proxies']))
+    report['front_or_ordinary'] = report.get('front_or_ordinary', 0) + len(nodes)
+
+
 def published_fronts(doc):
     proxies = doc["proxies"]
     groups = {group["name"]: group for group in doc.get("proxy-groups", [])}
@@ -295,7 +319,8 @@ async def _write_output(cfg: Config, doc: dict) -> None:
     OpenResty serves the output directory statically, and a
     half-written or rejected candidate must never be downloadable.
     It is always removed on failure."""
-    if any(not has_country_flag(str(proxy.get("name", ""))) for proxy in doc.get("proxies", [])):
+    if any(not is_racknerd(proxy) and not has_country_flag(str(proxy.get("name", "")))
+           for proxy in doc.get("proxies", [])):
         raise FetchError("validate", "存在缺少有效地区旗帜或含多个旗帜的节点，请先执行完整检测")
     errors = cfg.output_path_errors()
     if errors:
@@ -381,8 +406,12 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         proxies = doc.get("proxies") or []
         if not proxies:
             raise FetchError("load", "published file has no proxies")
-        fronts = published_fronts(doc)
         report["proxies_in"] = len(proxies)
+        pinned_names = {proxy.get('dialer-proxy') for proxy in proxies if is_backend(proxy)}
+        racknerd = [proxy for proxy in proxies if is_racknerd(proxy) and proxy['name'] not in pinned_names]
+        standalone = {proxy['name'] for proxy in racknerd}
+        proxies = doc['proxies'] = [proxy for proxy in proxies if proxy['name'] not in standalone]
+        fronts = published_fronts(doc)
 
         step = "fetch-ini"
         step_timer.start(step)
@@ -423,6 +452,7 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         for proxy in doc['proxies']:
             if dedup_key(proxy) in pinned:
                 proxy['dialer-proxy'] = pinned[dedup_key(proxy)]
+        include_racknerd(doc, racknerd, report)
         report.update(ensure_ipv6_entries(doc))
 
         step = "write"
@@ -549,9 +579,12 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 if local:
                     trusted.add(s.get("id", "?"))
             source_ids = {}
+            racknerd = [proxy for _, nodes in fetched for proxy in nodes if is_racknerd(proxy)]
+            fetched = [(source, [proxy for proxy in nodes if not is_racknerd(proxy)]) for source, nodes in fetched]
             merged, mstats = merge_proxies(fetched, trusted=trusted, included_countries=included_countries,
                                           source_ids=source_ids, review=review)
             report.update(mstats)
+            report['total_in'] += len(racknerd)
             rejected = report['rejections'] = report.pop('initial_rejections')
             protocols_seen = {str(p.get("type", "")).lower() for p in merged}
             report["protocols_seen"] = sorted(protocols_seen)
@@ -597,6 +630,18 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report["protocol_kept"] = len(eligible)
             report["excluded_protocols"] = sorted(excluded_protocols)
             to_test = eligible
+            front_probes = []
+            if any(is_backend(proxy) and not is_udp(proxy) for proxy in to_test):
+                keys = {dedup_key(proxy) for proxy in to_test}
+                names = {proxy['name'] for proxy in to_test}
+                for proxy in racknerd:
+                    if (is_backend(proxy) or internal_server(str(proxy.get('server', '')))
+                            or str(proxy.get('type', '')).lower() in excluded_protocols or dedup_key(proxy) in keys):
+                        continue
+                    name = unique_name(proxy['name'], names)
+                    names.add(name)
+                    keys.add(dedup_key(proxy))
+                    front_probes.append(dict(proxy, name=name))
             step = "connectivity"
             step_timer.start(step)
             report["purity_workers"] = cfg.purity_workers
@@ -608,7 +653,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             checker.progress = state.progress.update
             checker.finish_requested = state.progress.finish_requested
             try:
-                purity = await state.progress.run_step(asyncio.to_thread(checker.check_all, to_test),
+                purity = await state.progress.run_step(asyncio.to_thread(checker.check_all, to_test + front_probes),
                                                        checker.cancel)
             finally:
                 state.progress.end_checks()
@@ -635,7 +680,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report['cn_exit_attempted'] = cn_attempted
             step = "score-history"
             step_timer.start(step)
-            purity = apply_history(cfg, to_test, purity, source_ids)
+            purity = apply_history(cfg, to_test + [proxy for proxy in front_probes if dedup_key(proxy) in purity],
+                                   purity, source_ids)
             report.update(cache_counts(cfg, purity))
             measured = sum(1 for r in purity.values() if r.get("measured"))
             report["purity_measured"] = measured
@@ -715,11 +761,17 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report["renamed_keyword_kept"] = len(kept)
             step = "chain-filter"
             step_timer.start(step)
+            active_keys = {purity[dedup_key(proxy)].get('front_key') for proxy in kept}
+            active = [proxy for proxy in front_probes if dedup_key(proxy) in active_keys]
+            for proxy in active:
+                record = purity[dedup_key(proxy)]
+                proxy['name'] = normalize_name(proxy['name'], record.get('country'))
+                racknerd.remove(next(node for node in racknerd if dedup_key(node) == dedup_key(proxy)))
             before = kept
-            kept, _ = retain_chain_dependencies(kept, purity)
+            kept, _ = retain_chain_dependencies(kept + active, purity)
             rejected['前置失效'] = review.removed('前置失效', before, kept)
             rejected[DUPLICATE] = []
-            winners = best_per_exit(kept, purity, rejected[DUPLICATE])
+            winners = best_per_exit([proxy for proxy in kept if not is_racknerd(proxy)], purity, rejected[DUPLICATE]) + active
             review.removed(DUPLICATE, kept, winners)
             report.update(exit_dedup_removed=len(rejected[DUPLICATE]), exit_dedup_kept=len(winners))
             kept, _ = retain_chain_dependencies(winners, purity)
@@ -787,6 +839,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report["backend_groups_filled"] = fill_backend_groups(doc, doc["proxies"])
             report.update(bind_front_group(doc, front_group, fronts))
             pin_tested_chains(doc['proxies'], purity)
+            include_racknerd(doc, racknerd, report)
             report.update(ensure_ipv6_entries(doc))
             report["static_nodes_out"] = sum(is_static(p) for p in doc["proxies"])
             report["ordinary_nodes_out"] = report["front_or_ordinary"]

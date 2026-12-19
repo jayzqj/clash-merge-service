@@ -302,6 +302,32 @@ class PublishedAddressFamilyTests(unittest.TestCase):
 
 
 class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_racknerd_bypasses_all_filters_and_reapply(self):
+        self.cfg.data.update(included_countries=['JP'], excluded_protocols=['vmess', 'http'],
+                             purity_filter_enabled=True, purity_threshold=0)
+        first = node('美国 RackNerd', 443, 'vmess')
+        nodes = [first, dict(first), node('racknerd-ws', 444, 'vmess'),
+                 node('RACKNERD', 445, 'http'), node('美国 other', 446, 'vmess')]
+        ini = ('[custom]\nexclude_remarks=(?i)racknerd\n'
+               'custom_proxy_group=自建`select`racknerd\nruleset=自建,[]FINAL\n')
+        with patch.object(pipeline, 'fetch_subscription', AsyncMock(return_value=nodes)), \
+             patch.object(pipeline, 'fetch_text', AsyncMock(return_value=ini)), \
+             patch.object(pipeline.converter_mod, 'fetch_base', AsyncMock(return_value={})), \
+             patch.object(MihomoChecker, '_run_stage', side_effect=AssertionError('unexpected probe')), \
+             patch.object(pipeline, 'run_process', return_value=Mock(returncode=0)):
+            state = pipeline.ServiceState()
+            for task in (pipeline.run_pipeline, pipeline.reapply_rules):
+                report = await task(self.cfg, state)
+                self.assertTrue(report['ok'], report)
+                self.assertEqual(report['proxies_out'], 4)
+                self.assertEqual(report['racknerd_kept'], 4)
+                doc = yaml.safe_load(Path(self.cfg.output_path).read_text(encoding='utf-8'))
+                self.assertEqual(sorted(proxy['port'] for proxy in doc['proxies']), [443, 443, 444, 445])
+                names = {proxy['name'] for proxy in doc['proxies']}
+                self.assertEqual(len(names), 4)
+                self.assertEqual(set(doc['proxy-groups'][0]['proxies']), names)
+                self.assertNotIn('racknerd', str(report.get('rejections')).lower())
+
     def test_front_group_rejects_indirect_backend_loop(self):
         doc = {"proxies": [node("back", 400, "http")],
                "proxy-groups": [{"name": "前置", "proxies": ["地区"]},

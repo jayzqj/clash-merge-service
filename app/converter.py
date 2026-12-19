@@ -48,7 +48,7 @@ import httpx
 import yaml
 
 from app.fetcher import FetchError
-from app.names import EXIT_MARKER_RX, strip_front_marker, strip_score_prefix
+from app.names import EXIT_MARKER_RX, is_racknerd, strip_front_marker, strip_score_prefix
 
 log = logging.getLogger(__name__)
 
@@ -417,7 +417,9 @@ async def convert(proxies: list[dict], ini_text: str,
                   client: httpx.AsyncClient) -> tuple[dict, dict]:
     """Apply the ini to a proxy list; returns (clash_doc, stats)."""
     ini = parse_ini(ini_text)
-    kept, excluded = apply_exclude(proxies, ini)
+    kept, excluded = apply_exclude([proxy for proxy in proxies if not is_racknerd(proxy)], ini)
+    retained = {id(proxy) for proxy in kept}
+    kept = [proxy for proxy in proxies if is_racknerd(proxy) or id(proxy) in retained]
     base = await fetch_base(client, ini)
     doc = {k: v for k, v in base.items()
            if k not in ("proxies", "proxy-groups", "rules", "rule-providers",

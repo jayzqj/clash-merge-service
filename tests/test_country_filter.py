@@ -222,7 +222,7 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_exit_review_before_cf_and_front_selection_with_renamed_chain(self):
         self.cfg.data.update(check_front_enabled=True, check_front=node("美国入口", 443), purity_workers=1)
-        self.fetch.side_effect = [[node("JP RackNerd", 1), node("专线", 2), node("未命名", 3)],
+        self.fetch.side_effect = [[node("JP 普通线路", 1), node("专线", 2), node("未命名", 3)],
                                   [node("静态线路", 4, "http"), node("美国", 5)]]
         exits = {1: "US", 2: "", 3: "sg", 4: "JP", 443: "JP"}
         calls = []

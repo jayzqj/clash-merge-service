@@ -431,7 +431,8 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([call.args[0]["port"] for call in self.trace.call_args_list], [443, 444, 445])
         self.assertEqual(len(proxies), 4)
         self.assertTrue(any("【本轮前置-1】" in proxy["name"] and "racknerd" in proxy["name"] for proxy in proxies))
-        self.assertEqual(report["country_recovered"], 3)
+        self.assertEqual(report["country_recovered"], 2)
+        self.assertEqual(report["racknerd_kept"], 1)
         self.info.assert_not_called()
         self.cf.assert_not_called()
         self.ig.assert_not_called()
@@ -439,7 +440,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def test_missing_regions_require_valid_allowed_exit(self):
         self.cfg.data.update(purity_enabled=False, cloudflare_enabled=False, included_countries=["JP"])
         self.trace.side_effect = [(None, None), (self.ip, "US")]
-        _, proxies = await self.full_round([node("unknown"), node("racknerd", 444), node("JP01", 445)])
+        _, proxies = await self.full_round([node("unknown"), node("ordinary", 444), node("JP01", 445)])
         self.assertEqual(len(proxies), 1)
         self.assertIn("JP01", proxies[0]["name"])
 

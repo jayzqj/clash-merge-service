@@ -83,6 +83,10 @@ def mark_rotation(name, rotation):
     return ' '.join(filter(None, (name[:offset].rstrip(), marker, name[offset:].lstrip())))
 
 
+def is_racknerd(proxy):
+    return "racknerd" in str(proxy.get("name", "")).casefold()
+
+
 def strip_front_marker(name: str) -> str:
     """Remove this service's display marker before matching or rebuilding names."""
     return re.sub(FRONT_MARKER_RX.pattern + r"\s*", "", str(name or "")).strip()

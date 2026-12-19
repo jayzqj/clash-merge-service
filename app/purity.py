@@ -27,7 +27,7 @@ from app.ig import IGRiskClient
 from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
 from app.purity_diagnostics import InvalidScore, PurityCooldown, failure_detail
 from app.purity_history import apply_history, filter_by_purity
-from app.names import country_allowed, country_from_name, resolved_country, valid_country_code
+from app.names import country_allowed, country_from_name, is_racknerd, resolved_country, valid_country_code
 from app.score_cache import ScoreCache, normalized_ip
 
 import httpx
@@ -47,10 +47,6 @@ DELAY_URL = "https://cp.cloudflare.com/generate_204"
 MAX_EXIT_LANES = 4
 MAX_FRONT_CANDIDATES = 8
 RACKNERD_PROTOCOL_PRIORITY = {"tuic": 0, "anytls": 1, "hysteria2": 2, "vless": 3}
-
-
-def is_racknerd(proxy):
-    return "racknerd" in str(proxy.get("name", "")).casefold()
 
 
 def diversify_fronts(candidates, results):
