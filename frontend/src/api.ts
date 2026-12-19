@@ -219,6 +219,9 @@ export async function api<ResponseType = Result>(path: string, method = 'GET', d
     body: JSON.stringify(data)
   })
   const result = await response.json().catch(() => null)
+  if (response.status === 401 && location.origin === 'https://xiuyuan.9527653.xyz') {
+    location.replace('/admin')
+  }
   if (!response.ok || !result) {
     const reason = result?.errors?.join('，') || result?.detail
     const message = reason === 'subscription already exists' ? '该来源已存在，请检查后再保存。'

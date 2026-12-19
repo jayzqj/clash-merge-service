@@ -1,6 +1,6 @@
 """FastAPI app: admin UI + API.
 
-Auth: HTTP Basic. Username defaults to ``jayzqj`` (env ADMIN_USER);
+Auth: production browser SSO or HTTP Basic. Username defaults to ``jayzqj`` (env ADMIN_USER);
 password comes ONLY from env ADMIN_PASSWORD or a file named by
 ADMIN_PASSWORD_FILE — never from the repo, never from config.json.
 The API returns full subscription URLs (including tokens) to the
@@ -31,6 +31,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
+import httpx
 import uvicorn
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -56,6 +57,29 @@ log = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
 DESKTOP_EXIT = None
 SUBSCRIPTION_API_COOKIE = "clash_merge_source_auth"
+SSO_COOKIE = "__Host-clash-admin"
+CHECKIN = "https://autocheckin.9527653.xyz"
+
+
+def _shared_login() -> bool:
+    return not runtime.desktop_mode() and runtime.public_base() == "https://xiuyuan.9527653.xyz"
+
+
+def _session(value: str, *, exchange=False, logout=False):
+    if not _shared_login() or not re.fullmatch(r"[\w-]{43}", value, re.ASCII):
+        raise HTTPException(401, "请重新登录")
+    headers = {"X-Clash-Ticket" if exchange else "X-Clash-Session": value}
+    if logout:
+        headers["X-Clash-Logout"] = "1"
+    try:
+        response = httpx.post("http://127.0.0.1:8022/api/auth/clash/session",
+                              headers=headers, timeout=4, trust_env=False)
+        if response.status_code == 401:
+            raise HTTPException(401, "请重新登录")
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(503, "登录服务暂时不可用，请稍后重试") from None
 
 ADMIN_USER = os.environ.get("ADMIN_USER", "jayzqj")
 _admin_password = os.environ.get("ADMIN_PASSWORD", "")
@@ -73,6 +97,8 @@ def _check_auth(request: Request, credentials: HTTPBasicCredentials | None = Dep
         if token and secrets.compare_digest(request.cookies.get("clash_merge_session", ""), token):
             return "desktop"
         raise HTTPException(status_code=401, detail="请从系统托盘重新打开配置页面")
+    if credentials is None and _shared_login():
+        return _session(request.cookies.get(SSO_COOKIE, ""))["username"]
     if not _admin_password:
         raise HTTPException(status_code=503,
                             detail="admin password not configured on server")
@@ -278,6 +304,13 @@ async def csrf_guard(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and origin != runtime.desktop_url():
             return JSONResponse(status_code=403, content={"detail": "untrusted origin"})
+    if request.method == "POST" and request.url.path == "/api/sso":
+        if not _shared_login() or request.headers.get("origin") != CHECKIN:
+            return JSONResponse(status_code=403, content={"detail": "untrusted origin"})
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = CHECKIN
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        return response
     if (request.method in _MUTATING and request.url.path.startswith("/api/")
             and request.headers.get("x-requested-with") != "XMLHttpRequest"):
         return JSONResponse(status_code=403,
@@ -330,6 +363,8 @@ def _subscription_api_token() -> str:
 
 
 def _check_subscription_api_auth(request: Request) -> str:
+    if _shared_login() and SSO_COOKIE in request.cookies:
+        return _session(request.cookies[SSO_COOKIE])["username"]
     token = request.cookies.get(SUBSCRIPTION_API_COOKIE, "")
     if not runtime.valid_token(token) or not secrets.compare_digest(token, _subscription_api_token()):
         raise HTTPException(status_code=401, detail="缺少或无效的订阅源接口 Cookie")
@@ -337,11 +372,13 @@ def _check_subscription_api_auth(request: Request) -> str:
 
 
 def _set_subscription_api_cookie(response, request: Request, token: str) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    if _shared_login() and SSO_COOKIE in request.cookies:
+        return
     response.set_cookie(SUBSCRIPTION_API_COOKIE, token, path="/api/subscriptions",
                         httponly=True, samesite="strict",
                         secure=request.url.scheme == "https" or (
                             not runtime.desktop_mode() and bool(runtime.public_base())))
-    response.headers["Cache-Control"] = "no-store"
 
 
 @app.get("/health")
@@ -349,8 +386,40 @@ async def health():
     return {"ok": True, "running": _state().running}
 
 
+@app.post("/api/sso")
+async def exchange_session(request: Request):
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 43:
+            raise HTTPException(400, "无效登录票据")
+        body.extend(chunk)
+    ticket = body.decode("ascii", errors="replace")
+    result = await asyncio.to_thread(_session, ticket, exchange=True)
+    response = Response(status_code=204)
+    response.set_cookie(SSO_COOKIE, result["session"], max_age=604800, secure=True,
+                        httponly=True, samesite="lax")
+    response.delete_cookie(SUBSCRIPTION_API_COOKIE, path="/api/subscriptions")
+    return response
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    result = _session(request.cookies.get(SSO_COOKIE, ""), logout=True)
+    response = JSONResponse({"logout": result["logout"]})
+    response.delete_cookie(SSO_COOKIE, secure=True, httponly=True)
+    response.delete_cookie(SUBSCRIPTION_API_COOKIE, path="/api/subscriptions")
+    return response
+
+
 @app.get("/admin")
-async def admin_page(request: Request, _user: str = Depends(_check_auth)):
+def admin_page(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
+    try:
+        _check_auth(request, credentials)
+    except HTTPException as error:
+        if not _shared_login() or credentials or error.status_code != 401:
+            raise
+        return RedirectResponse(CHECKIN + "/login?site=clash", status_code=303,
+                                headers={"Cache-Control": "no-store"})
     nonce = getattr(request.state, "csp_nonce", "") or secrets.token_urlsafe(16)
     response = HTMLResponse(_admin_html(nonce))
     _set_subscription_api_cookie(response, request, _subscription_api_token())
