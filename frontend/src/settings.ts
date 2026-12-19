@@ -16,13 +16,14 @@ const groups = {
     'included_countries', 'excluded_protocols', 'connectivity_skip_keywords'],
   purity: ['purity_enabled', 'purity_filter_enabled', 'purity_threshold', 'purity_workers'],
   risk: ['cloudflare_enabled', 'cloudflare_ig_enabled'],
-  front: ['check_front_enabled', 'frontJson', 'clearFront'],
+  front: ['front_scope', 'front_countries', 'front_keywords', 'check_front_enabled', 'frontJson', 'clearFront'],
   rules: ['ini_url', 'subconverter_base', 'linuxdo_purity_threshold'],
   system: ['interval_seconds', 'execution_start', 'execution_end', 'notify_enabled',
     'wechat_webhook', 'fetch_proxy_url', 'fetch_direct_fallback', 'min_nodes_per_subscription']
 } as const
 type Field = typeof groups[keyof typeof groups][number]
-type Draft = Pick<Config, Exclude<Field, 'frontJson' | 'clearFront' | 'connectivity_skip_keywords'>> & {
+type Draft = Pick<Config, Exclude<Field, 'frontJson' | 'clearFront' | 'connectivity_skip_keywords' | 'front_keywords'>> & {
+  front_keywords: string
   frontJson: string
   clearFront: boolean
   connectivity_skip_keywords: string
@@ -45,6 +46,9 @@ export function updateSettings(config: Config, discard?: SettingsPage) {
     ...config,
     connectivity_enabled: config.connectivity_enabled ?? true,
     exit_policy: config.exit_policy ?? 'subnet',
+    front_scope: config.front_scope ?? 'all',
+    front_countries: [...(config.front_countries ?? [])],
+    front_keywords: (config.front_keywords ?? []).join('，'),
     connectivity_skip_keywords: (config.connectivity_skip_keywords ?? []).join('，'),
     included_countries: [...(config.included_countries ?? [])],
     excluded_protocols: [...(config.excluded_protocols ?? [])],
@@ -79,6 +83,17 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
     body[key] = typeof value === 'string' ? value.trim() : value
   }
   if (page === 'detection') {
+    const fronts = [...new Set(draft.front_keywords.split(/[,，]/).map(word => word.trim().toLowerCase()).filter(Boolean))]
+    if (draft.front_scope === 'keyword' && !fronts.length) {
+      throw new FieldError('front_keywords', '请填写至少一个前置关键字。')
+    }
+    if (fronts.length > 50 || fronts.some(word => word.length > 64)) {
+      throw new FieldError('front_keywords', '前置关键字最多 50 个，每个不超过 64 个字符。')
+    }
+    if ('front_keywords' in body) body.front_keywords = fronts
+    if (draft.front_scope === 'country' && !draft.front_countries.length) {
+      throw new FieldError('front_countries', '请选择至少一个前置国家或地区。')
+    }
     const keywords = draft.connectivity_skip_keywords.split(/[,，]/).map(word => word.trim()).filter(Boolean)
     if (keywords.length > 50 || keywords.some(word => word.length > 64)) {
       throw new FieldError('connectivity_skip_keywords', '最多 50 个关键字，每个不超过 64 个字符。')
@@ -142,6 +157,8 @@ export function errorField(page: SettingsPage, message: string) {
   const field = sections[page].find(key => message.startsWith(key))
   if (field) return field
   if (page === 'detection') {
+    if (/前置关键字/.test(message)) return 'front_keywords'
+    if (/前置国家/.test(message)) return 'front_countries'
     if (/check_front|前置/.test(message)) return 'frontJson'
     if (/保留国家/.test(message)) return 'included_countries'
     if (/排除协议/.test(message)) return 'excluded_protocols'

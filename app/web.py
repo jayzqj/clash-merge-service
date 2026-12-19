@@ -617,6 +617,9 @@ class SettingsIn(BaseModel):
     purity_workers: int | None = None
     purity_delay_screen: bool | None = None
     check_front_enabled: bool | None = None
+    front_scope: Literal["all", "country", "keyword"] | None = None
+    front_countries: list[str] | None = Field(default=None, max_length=len(CC_TO_CN))
+    front_keywords: list[str] | None = Field(default=None, max_length=MAX_SKIP_KEYWORDS)
     use_remote_subconverter: bool | None = None
     merged_public_url: str | None = Field(default=None, max_length=_MAX_URL)
     fetch_proxy_url: str | None = Field(default=None, max_length=_MAX_URL)
@@ -746,9 +749,13 @@ async def api_put_config(body: SettingsIn, request: Request,
         data["fetch_proxy_url"] = body.fetch_proxy_url.strip()
     for key in ("fetch_direct_fallback", "min_nodes_per_subscription", "linuxdo_purity_threshold",
                 "exit_policy", "connectivity_enabled", "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds",
-                "connectivity_batch_size", "excluded_protocols"):
+                "connectivity_batch_size", "excluded_protocols", "front_scope"):
         if getattr(body, key) is not None:
             data[key] = getattr(body, key)
+    if body.front_countries is not None:
+        data["front_countries"] = list(dict.fromkeys(code.strip().upper() for code in body.front_countries))
+    if body.front_keywords is not None:
+        data["front_keywords"] = list(dict.fromkeys(word.strip().casefold() for word in body.front_keywords))
     if body.included_countries is not None:
         data["included_countries"] = list(dict.fromkeys(code.strip().upper() for code in body.included_countries))
     if body.connectivity_skip_keywords is not None:

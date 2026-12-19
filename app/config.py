@@ -66,6 +66,9 @@ DEFAULTS: dict = {
     # Optional extra front candidate. It must pass the same tests as subscription nodes.
     "check_front": None,
     "check_front_enabled": False,
+    "front_scope": "all",
+    "front_countries": [],
+    "front_keywords": [],
     "mihomo_bin": "mihomo",
     "mihomo_workdir": "/opt/clash-merge-service/mihomo",
     "mihomo_mixed_port": 7890,
@@ -368,6 +371,19 @@ class Config:
             self.included_countries
         except ValueError as exc:
             errors.append(str(exc))
+        scope = self.data.get("front_scope", "all")
+        countries = self.data.get("front_countries", [])
+        keywords = self.data.get("front_keywords", [])
+        if scope not in ("all", "country", "keyword"):
+            errors.append("前置选择范围无效")
+        if (not isinstance(countries, list) or (scope == "country" and not countries)
+                or any(not isinstance(code, str) or code not in CC_TO_CN for code in countries)):
+            errors.append("前置国家或地区须选择有效地区")
+        if (not isinstance(keywords, list) or (scope == "keyword" and not keywords)
+                or len(keywords) > MAX_SKIP_KEYWORDS
+                or any(not isinstance(word, str) or not word.strip()
+                       or len(word) > MAX_SKIP_KEYWORD_LENGTH for word in keywords)):
+            errors.append("前置关键字须为非空字符串列表，最多 50 个，每个不超过 64 个字符")
         protocols = self.data.get("excluded_protocols", [])
         if not isinstance(protocols, list) or any(not isinstance(p, str) or not re.fullmatch(r"[a-z0-9-]{1,32}", p) for p in protocols):
             errors.append("排除协议须为协议名称列表")

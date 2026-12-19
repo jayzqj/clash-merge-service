@@ -37,6 +37,34 @@ class ConfigFixture:
 
 
 class FrontPriorityTests(ConfigFixture, unittest.TestCase):
+    def test_keyword_scope_never_falls_back_outside_matches(self):
+        self.cfg.data.update(front_scope="keyword", front_keywords=["RaCkNeRd", "自建"])
+        matched = [node("tu5-RACKNERD", 443, "tuic"), node("自建二", 444)]
+        ordinary = node("US", 1)
+        back = node("后置", 80, "http")
+        checker, records, calls = self.run_check(matched + [ordinary], [back], lambda proxy, front: False)
+        self.assertEqual([front for _, front in calls], [None, *matched])
+        self.assertFalse(records[dedup_key(back)]["connected"])
+        self.assertTrue(records[dedup_key(ordinary)]["connected"])
+        self.assertEqual(checker.summary["backend_fronts_tried"], 2)
+
+    def test_country_scope_uses_measured_country_and_fails_closed(self):
+        self.cfg.data.update(front_scope="country", front_countries=["JP"])
+        fronts = [node("JP RackNerd", 443), node("US", 444)]
+        back = node("后置", 80, "http")
+        checker, _, calls = self.run_check(fronts, [back], lambda proxy, front: True)
+        self.assertEqual(checker.summary["front_candidates"], [])
+        self.assertEqual(calls, [(fronts, None)])
+        checker, _, calls = self.run_check(fronts, [back], lambda proxy, front: True,
+            {dedup_key(fronts[1]): {"connected": True, "country": "JP"}})
+        self.assertEqual(checker.summary["front_candidates"], ["US"])
+        self.assertEqual(calls[-1], ([back], fronts[1]))
+
+    def test_front_scope_requires_nonempty_valid_selection(self):
+        for scope in ("country", "keyword", "invalid"):
+            self.cfg.data.update(front_scope=scope)
+            self.assertTrue(any("前置" in error for error in self.cfg.validate()))
+
     def run_check(self, fronts, backends, winner, direct_overrides=None):
         calls = []
 

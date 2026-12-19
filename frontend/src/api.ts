@@ -41,6 +41,9 @@ export interface Config {
   connectivity_skip_keywords: string[]
   available_countries: Record<string, string>
   included_countries: string[]
+  front_scope: 'all' | 'country' | 'keyword'
+  front_countries: string[]
+  front_keywords: string[]
   available_protocols: string[]
   exit_sites?: Record<string, string[]>
   excluded_protocols: string[]

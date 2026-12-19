@@ -4,6 +4,20 @@ import { fixture } from './fixtures'
 
 describe('独立保存与草稿', () => {
   const config = fixture()
+  it('前置范围拒绝空选择并单独保存关键字或地区', () => {
+    draft.front_scope = 'keyword'
+    expect(() => prepareSave('detection', false, config)).toThrow('前置关键字')
+    draft.front_keywords = ' RackNerd，racknerd, 自建 '
+    const save = prepareSave('detection', false, config)
+    expect(save.body).toEqual({ run_now: false, front_scope: 'keyword', front_keywords: ['racknerd', '自建'] })
+    save.accept()
+    draft.front_scope = 'country'
+    expect(() => prepareSave('detection', false, config)).toThrow('前置国家')
+    draft.front_countries = ['US', 'JP']
+    expect(prepareSave('detection', false, config).body).toEqual({
+      run_now: false, front_scope: 'country', front_countries: ['US', 'JP']
+    })
+  })
   beforeEach(() => {
     for (const page of ['detection', 'rules', 'system'] as const) updateSettings(config, page)
   })

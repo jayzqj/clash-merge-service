@@ -653,6 +653,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step_timer.start(step)
             report["purity_workers"] = cfg.purity_workers
             checker = MihomoChecker(cfg)
+            checker.custom_front_key = custom_front_key
             checker.exit_history = ExitHistory(cfg)
             checker.purity_cooldown = state.purity_cooldown
             checker.cf_cooldown = state.cf_cooldown

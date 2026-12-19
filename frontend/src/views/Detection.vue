@@ -156,8 +156,33 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
     </OptionRow>
   </section>
   <section v-show="tab === 'front'" class="panel block-panel">
-    <h2><Icon name="merge" />前置节点</h2>
-    <p class="hint mt-3">所有 HTTP 节点和静态 TCP 节点只通过前置检测。优先尝试名称含 RackNerd 的前置，按 TUIC、AnyTLS、Hysteria2、VLESS、其他协议的顺序验证。链路均失败时再尝试本轮已测通的普通节点。名称中的【本轮前置-300】表示本轮有 300 个已发布的后置节点通过该前置测通，使用时仍可切换前置。</p>
+    <h2><Icon name="merge" />后置检测的前置范围</h2>
+    <div class="fields">
+      <label class="field wide">选择方式
+        <select v-model="draft.front_scope" name="front_scope">
+          <option value="all">不限范围，优先 RackNerd</option>
+          <option value="country">仅使用指定国家或地区</option>
+          <option value="keyword">仅使用名称含指定关键字的节点</option>
+        </select>
+      </label>
+      <label v-if="draft.front_scope === 'keyword'" class="field wide">前置关键字
+        <input v-model="draft.front_keywords" name="front_keywords" placeholder="racknerd" spellcheck="false" />
+        <small>多个关键字用逗号分隔，原始名称包含任意一个即可，不区分大小写。</small>
+      </label>
+      <fieldset v-if="draft.front_scope === 'country'" class="field wide">
+        <legend>前置国家或地区（已选 {{ draft.front_countries.length }} 项）</legend>
+        <p class="hint">优先采用实测出口地区，未取得时按名称判断。仍须符合全局保留地区设置。</p>
+        <div class="flex flex-wrap gap-2 mt-3 max-h-64 overflow-y-auto">
+          <label v-for="(country, code) in config.available_countries" :key="code" class="protocol">
+            <input v-model="draft.front_countries" name="front_countries" type="checkbox" :value="code" />
+            {{ country }} <span class="hint">{{ code }}</span>
+          </label>
+        </div>
+      </fieldset>
+    </div>
+    <p class="info mt-4">所有 HTTP 和静态 TCP 后置只通过范围内的合格前置检测，包括下方加入的自定义候选。没有可用前置时跳过后置检测。链路全部失败时不会改用范围外节点或直连。</p>
+    <p class="hint mt-3">RackNerd 按 TUIC、AnyTLS、Hysteria2、VLESS、其他协议的顺序尝试。前置范围不影响普通节点独立发布，也不限制客户端手动切换。</p>
+    <h2 class="mt-6">自定义前置</h2>
     <div class="info mt-4">
       <template v-if="config.check_front?.configured">已配置 {{ config.check_front.name }} · {{ config.check_front.type }} · {{ config.check_front.server }}:{{ config.check_front.port }}</template>
       <template v-else>尚未配置自定义前置</template>

@@ -11,7 +11,7 @@ from app.config import DEFAULTS
 from app.ig import IG_ORIGIN
 from app.ippure import CF_SUMMARY_URL, CHROME_HEADERS
 from app.merge import dedup_key
-from app.names import country_from_name
+from app.names import country_from_name, is_racknerd
 from app.purity_history import _replace_history
 from app.schedule import now_cst
 
@@ -145,6 +145,8 @@ def sample_exit(checker, proxy):
             second.extend(collect(BACKUP_SITES))
         addresses.update(set(first + second) - {None, local})
         if repeated_sources(samples, local) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
+            return samples
+        if local and is_racknerd(proxy) and not addresses and repeated_sources(samples):
             return samples
         first6 = backup[len(BACKUP_SITES):]
         if any(first6):

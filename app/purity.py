@@ -257,6 +257,7 @@ class MihomoChecker:
         self.exit_policy = config.data.get('exit_policy', 'subnet')
         self.exit_history = None
         self.included_countries = frozenset(config.data.get("included_countries", []))
+        self.custom_front_key = None
         self.worker_id = worker_id
         self.proc: subprocess.Popen | None = None
         base_workdir = Path(config.data.get("mihomo_workdir",
@@ -501,7 +502,8 @@ class MihomoChecker:
             return None, None
         samples = {ip for row in record.get("exit_samples", []) for ip in row if ip}
         ipv6 = any(':' in ip for ip in samples)
-        ipv4 = not ipv6 and self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]
+        ipv4 = not ipv6 and (is_racknerd(proxy) or (
+            self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]))
         address, country, error = self._query_exit("trace", ipv4)
         add_site(record.setdefault('exit_ip_sites', {}), address, TRACE_SITES['trace'])
         if ipv6 and address and ':' not in address:
@@ -1104,6 +1106,17 @@ class MihomoChecker:
             self.score_cache.close()
             self.score_cache = None
 
+    def _front_allowed(self, proxy, country):
+        scope = self.cfg.data.get("front_scope", "all")
+        if scope == "country":
+            return country in self.cfg.data.get("front_countries", [])
+        if scope == "keyword":
+            source = self.cfg.check_front if dedup_key(proxy) == self.custom_front_key else proxy
+            name = source["name"].casefold()
+            return any(word.strip() and word.strip().casefold() in name
+                       for word in self.cfg.data.get("front_keywords", []))
+        return scope == "all"
+
     def _check_all(self, proxies):
         self.ig_client = IGRiskClient(self.ig_client.cooldown)
         score_units = self._score_units()
@@ -1142,7 +1155,8 @@ class MihomoChecker:
                 continue
             if self.exit_history is not None and not (record.get('fixed_exit') or record.get('dynamic_exit_passed')):
                 continue
-            if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
+            country = resolved_country(proxy["name"], record)
+            if not country_allowed(country, self.included_countries) or not self._front_allowed(proxy, country):
                 continue
             if is_racknerd(proxy) or not record.get("connectivity_skipped"):
                 candidates.append(proxy)
@@ -1152,7 +1166,8 @@ class MihomoChecker:
             eligible, _ = filter_by_purity(self.cfg, candidates, scored)
         eligible_keys = {dedup_key(p) for p in eligible}
         if self.exit_history is not None:
-            candidates = best_per_exit(eligible, results, [])
+            candidates = [proxy for proxy in eligible if is_racknerd(proxy)]
+            candidates.extend(best_per_exit([proxy for proxy in eligible if not is_racknerd(proxy)], results, []))
 
         def quality(p):
             record = results[dedup_key(p)]

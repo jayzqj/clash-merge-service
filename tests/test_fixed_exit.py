@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote
 
-from app.fixed_exit import CN_SITES, SITES, CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
+from app.fixed_exit import CN_SITES, IPV6_SITES, SITES, CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
 from app.merge import dedup_key
 from app.converter import exclude_match_name
 from app.output_names import append_ipv4_names
@@ -147,6 +147,18 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         result = self.verify([[local, remote, '1.1.1.1']])
         self.assertEqual(result['exit_rejection'], DYNAMIC)
         self.assertEqual(result['observed_ips'], ['1.1.1.1', remote])
+
+    @patch('app.fixed_exit.local_ipv4', return_value='23.238.2.198')
+    def test_dual_stack_racknerd_keeps_repeated_ipv4_for_front_only(self, route):
+        checker = MagicMock()
+        query = checker._score_session.return_value.__enter__.return_value.get
+        query.side_effect = lambda url: SimpleNamespace(status_code=200, text=(
+            '2606:4700:4700::1111' if url in IPV6_SITES else route.return_value))
+        proxy = dict(self.node, name='tu5-RackNerd')
+        samples = sample_exit(checker, proxy)
+        history = ExitHistory(self.cfg)
+        self.assertEqual(history.evaluate(proxy, dict(exit_samples=samples)), (None, [route.return_value]))
+        self.assertEqual(history.evaluate(proxy, dict(exit_samples=samples, front_key='front')), (UNKNOWN, []))
 
     @patch('app.fixed_exit.local_ipv4', return_value='23.238.2.198')
     def test_local_front_is_not_a_backend_exit(self, route):
