@@ -73,7 +73,8 @@ from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc
                        has_country_flag, normalize_name, strip_score_prefix)
 from app.notify import failure_text, send_wechat, success_text
 from app.purity import MihomoChecker
-from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, removed
+from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit
+from app.review import Review
 from app.purity_diagnostics import PurityCooldown, score_issues
 from app.purity_history import apply_history, filter_by_purity, published_scores
 from app.schedule import in_execution_window, next_execution, normalize_next_run, now_cst
@@ -477,6 +478,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     started = time.time()
     rounds = cfg.data.get("connectivity_rounds", 3) if cfg.connectivity_enabled else 0
     state.progress = RunProgress(state.last_run, rounds, cfg.purity_workers)
+    review = Review()
     report: dict = {"started_at": _now_cst(), "ok": False,
                     "connectivity_enabled": cfg.connectivity_enabled,
                     "purity_enabled": cfg.data.get("purity_enabled", True),
@@ -548,7 +550,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     trusted.add(s.get("id", "?"))
             source_ids = {}
             merged, mstats = merge_proxies(fetched, trusted=trusted, included_countries=included_countries,
-                                          source_ids=source_ids)
+                                          source_ids=source_ids, review=review)
             report.update(mstats)
             rejected = report['rejections'] = report.pop('initial_rejections')
             protocols_seen = {str(p.get("type", "")).lower() for p in merged}
@@ -565,10 +567,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 name_of=lambda p: normalize_name(str(p.get("name", "")), None))
             report["prefilter_excluded"] = pre_excluded
             report["prefilter_kept"] = len(to_test)
-            kept_ids = {id(p) for p in to_test}
-            report["prefilter_excluded_names"] = [
-                str(p.get("name", "")) for p in merged
-                if id(p) not in kept_ids]
+            report["prefilter_excluded_names"] = review.removed('关键词初筛', merged, to_test)
             log.info("prefilter: %d nodes in, %d excluded by "
                      "exclude_remarks, %d to test",
                      len(merged), pre_excluded, len(to_test))
@@ -593,7 +592,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report["protocol_input"] = len(to_test)
             rejected['关键词初筛'] = report['prefilter_excluded_names']
             eligible = [p for p in to_test if str(p.get("type", "")).lower() not in excluded_protocols]
-            rejected['协议过滤'] = removed(to_test, eligible)
+            rejected['协议过滤'] = review.removed('协议过滤', to_test, eligible)
             report["protocol_excluded"] = len(to_test) - len(eligible)
             report["protocol_kept"] = len(eligible)
             report["excluded_protocols"] = sorted(excluded_protocols)
@@ -617,8 +616,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     report.update(checker.summary)
             if state.progress.finish_requested.is_set():
                 total_nodes = len(to_test)
-                rejected['提前结束未检测'] = [proxy['name'] for proxy in to_test if dedup_key(proxy) not in purity]
-                to_test = [proxy for proxy in to_test if dedup_key(proxy) in purity]
+                tested = [proxy for proxy in to_test if dedup_key(proxy) in purity]
+                rejected['提前结束未检测'] = review.removed('提前结束未检测', to_test, tested)
+                to_test = tested
                 report.update(early_finish=True, total_nodes=total_nodes, completed_nodes=len(to_test),
                               skipped_nodes=total_nodes - len(to_test))
                 state.progress.update(phase="正在筛选已检测节点")
@@ -655,7 +655,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step_timer.start(step)
             candidates = [proxy for proxy in to_test if not purity[dedup_key(proxy)].get("exit_history_skipped")]
             if len(candidates) < len(to_test):
-                rejected['历史动态出口预排除'] = removed(to_test, candidates)
+                rejected['历史动态出口预排除'] = review.removed('历史动态出口预排除', to_test, candidates)
                 report["exit_history_kept"] = len(candidates)
             kept = candidates
             if cfg.connectivity_enabled:
@@ -673,7 +673,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 report["connectivity_skipped"] = [proxy["name"] for proxy in candidates
                                                   if purity[dedup_key(proxy)].get("connectivity_skipped")]
                 report["connectivity_skipped_count"] = len(report["connectivity_skipped"])
-                rejected['连通性失败'] = removed(candidates, kept)
+                rejected['连通性失败'] = review.removed('连通性失败', candidates, kept)
             else:
                 report["connectivity_samples"] = []
             rejected.update({DYNAMIC: [], CHANGED: [], UNKNOWN: []})
@@ -685,20 +685,21 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 else:
                     observed = '、'.join(record.get('observed_ips', [])) or record.get('connectivity_error') or '未获取有效公网 IP'
                     rejected[record.get('exit_rejection', UNKNOWN)].append(f"{proxy['name']} · {observed}")
+                    review.add(record.get('exit_rejection', UNKNOWN), proxy)
             report.update(fixed_exit_kept=len(verified), fixed_exit_excluded=len(kept) - len(verified))
             report['cn_exit_recovered'] = sum(bool(purity[dedup_key(proxy)].get('cn_exit_recovered'))
                                               for proxy in verified)
             step = "country-review"
             step_timer.start(step)
             kept, country_stats = filter_by_country(verified, purity, included_countries, custom_front_key)
-            rejected['地区复核'] = removed(verified, kept)
+            rejected['地区复核'] = review.removed('地区复核', verified, kept)
             report.update(country_stats)
 
             step = "purity-filter"
             step_timer.start(step)
             before = kept
             kept, filter_stats = filter_by_purity(cfg, kept, purity)
-            rejected['纯净度过滤'] = removed(before, kept)
+            rejected['纯净度过滤'] = review.removed('纯净度过滤', before, kept)
             report.update(filter_stats)
 
             step = "normalize-names"
@@ -710,18 +711,19 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step_timer.start(step)
             before = kept
             kept, report["renamed_keyword_excluded"] = apply_exclude(kept, ini)
-            rejected['改名后关键词'] = removed(before, kept)
+            rejected['改名后关键词'] = review.removed('改名后关键词', before, kept)
             report["renamed_keyword_kept"] = len(kept)
             step = "chain-filter"
             step_timer.start(step)
             before = kept
             kept, _ = retain_chain_dependencies(kept, purity)
-            rejected['前置失效'] = removed(before, kept)
+            rejected['前置失效'] = review.removed('前置失效', before, kept)
             rejected[DUPLICATE] = []
             winners = best_per_exit(kept, purity, rejected[DUPLICATE])
+            review.removed(DUPLICATE, kept, winners)
             report.update(exit_dedup_removed=len(rejected[DUPLICATE]), exit_dedup_kept=len(winners))
             kept, _ = retain_chain_dependencies(winners, purity)
-            rejected['前置失效'].extend(removed(winners, kept))
+            rejected['前置失效'].extend(review.removed('前置失效', winners, kept))
             report['chain_dependency_excluded'] = len(rejected['前置失效'])
             report["chain_dependency_kept"] = len(kept)
 
@@ -817,6 +819,11 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     finally:
         step_timer.finish()
         report["step_timings"] = step_timer.snapshot()
+        if report.get('rejections') and not state.progress.cancel_requested.is_set():
+            try:
+                report['review_id'] = await asyncio.to_thread(review.save, cfg, report['rejections'])
+            except Exception:
+                log.exception('Failed to save rejected nodes for review')
         state.running = False
         state.lock.release()
         if not state.progress.cancel_requested.is_set():

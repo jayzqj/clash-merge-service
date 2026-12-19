@@ -113,7 +113,7 @@ def expected_ip(proxy: dict) -> str | None:
 def merge_proxies(sources: list[tuple[str, list[dict]]],
                   trusted: frozenset[str] | set[str] = frozenset(),
                   included_countries: frozenset[str] | set[str] = frozenset(),
-                  source_ids: dict[str, list[str]] | None = None) -> tuple[list[dict], dict]:
+                  source_ids: dict[str, list[str]] | None = None, review=None) -> tuple[list[dict], dict]:
     """Merge proxies from ``[(source_id, proxies), ...]``.
 
     Keep unlabeled nodes pending an exit lookup. Prefer a matching label
@@ -140,10 +140,14 @@ def merge_proxies(sources: list[tuple[str, list[dict]]],
             elif included_countries and country not in included_countries:
                 stats["country_excluded"] += 1
                 stats["initial_rejections"]["地区初筛"].append(str(p.get('name', '')))
+                if review is not None:
+                    review.add('地区初筛', p)
                 continue
             if source_id not in trusted and internal_server(str(p.get("server", ""))):
                 stats["internal_server_excluded"] += 1
                 stats["initial_rejections"]["内网地址"].append(str(p.get('name', '')))
+                if review is not None:
+                    review.add('内网地址', p)
                 if len(stats["internal_server_names"]) < 50:
                     stats["internal_server_names"].append(str(p.get("name", ""))[:80])
                 continue
@@ -156,6 +160,8 @@ def merge_proxies(sources: list[tuple[str, list[dict]]],
                 stats["dedup_removed"] += 1
                 dropped = p if not country or candidates[key][1] else candidates[key][0]
                 stats["initial_rejections"]["配置重复"].append(str(dropped.get('name', '')))
+                if review is not None:
+                    review.add('配置重复', dropped)
                 if not country or candidates[key][1]:
                     continue
             candidates[key] = (p, country)

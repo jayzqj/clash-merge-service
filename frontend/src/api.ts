@@ -142,6 +142,7 @@ export interface Report {
   fixed_exit_kept?: number
   exit_dedup_kept?: number
   rejection_counts?: Record<string, number>
+  review_id?: string
   rejections?: Record<string, string[]>
   purity_delay_screen?: boolean
   connectivity_batch_size?: number

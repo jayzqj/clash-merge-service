@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { api, formatDuration, type Status } from '@/api'
+import { computed } from 'vue'
+import { formatDuration, type Status } from '@/api'
+import NodeReview from '@/components/NodeReview.vue'
 import ClearScoreCache from '@/components/ClearScoreCache.vue'
 import Icon from '@/components/icons/Icon.vue'
 import NodeCounts from '@/components/NodeCounts.vue'
@@ -8,21 +9,6 @@ import PurityErrors from '@/components/PurityErrors.vue'
 
 const props = defineProps<{ status: Status; countries: Record<string, string> }>()
 const last = computed(() => props.status.last_run)
-const rejected = ref<Record<string, string[]>>()
-const loading = ref(false)
-const failed = ref(false)
-watch(() => last.value?.started_at, () => { rejected.value = undefined; failed.value = false })
-async function loadRejected() {
-  if (loading.value || rejected.value) return
-  loading.value = true
-  failed.value = false
-  try {
-    const result = (await api<Status>('status')).last_run
-    if (!result?.rejections || result.started_at !== last.value?.started_at) throw new Error()
-    rejected.value = result.rejections
-  } catch { failed.value = true }
-  finally { loading.value = false }
-}
 const diagnosticMetrics = ['exit', 'purity', 'cf', 'ig'] as const
 const stepLabels: Record<string, string> = {
   'country-filter': '读取地区设置', fetch: '拉取订阅', merge: '地区初筛、内网过滤与去重',
@@ -155,17 +141,8 @@ const groups = computed(() => {
       <p v-else-if="last.sources_total != null" class="hint mt-3">本轮没有拉取失败的订阅源。</p>
     </section>
     <NodeCounts v-if="last.included_countries && last.total_in != null" :report="last" :countries="countries" />
-    <section v-if="last.rejection_counts" class="panel block-panel">
-      <h2>筛选排除明细 · {{ Object.values(last.rejection_counts).reduce((total, count) => total + count, 0) }} 个</h2>
-      <p class="hint mt-2">每个节点只计入首次排除原因。至少两个相同站点两轮均须返回公网 IPv4 或均返回公网 IPv6，出口变化按本轮策略判断。同出口同协议优先保留检测表现更好的节点。</p>
-      <details v-for="(count, reason) in last.rejection_counts" :key="`${last.started_at}-${reason}`" class="mt-3" @toggle="count && loadRejected()">
-        <summary>{{ reason }} · {{ count }} 个</summary>
-        <p v-if="!count" class="hint">无排除节点</p>
-        <button v-else-if="failed" class="btn btn-secondary" @click="loadRejected">加载失败，重试</button>
-        <p v-else-if="!rejected" class="hint">正在加载…</p>
-        <div v-else class="max-h-80 overflow-auto break-all"><p v-for="(name, index) in rejected[reason]" :key="index" class="mt-2">{{ index + 1 }}. {{ name }}</p></div>
-      </details>
-    </section>
+    <NodeReview v-if="last.rejection_counts" :key="last.review_id || last.started_at"
+      :counts="last.rejection_counts" :snapshot="last.review_id" :started="last.started_at" />
     <template v-for="metric in diagnosticMetrics" :key="`${last.started_at}-${metric}`">
       <PurityErrors v-if="last[`${metric}_error_groups`]" :metric="metric" :started-at="last.started_at"
         :groups="last[`${metric}_error_groups`] ?? []" :total="last[`${metric}_error_nodes`] ?? 0" />

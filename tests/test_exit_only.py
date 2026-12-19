@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
-from app import pipeline, web
+from app import pipeline, review, web
 from app.config import Config, DEFAULTS
 from app.fixed_exit import CN_SITES, CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, sample_exit
 from app.merge import dedup_key
@@ -206,6 +206,20 @@ class ExitOnlyTests(unittest.TestCase):
         report = self.run_pipeline([node(1)])
         self.assertTrue(report['ok'], report.get('error'))
         self.assertEqual(report['ipv6_named'], 1)
+
+    def test_review_snapshot_tracks_initial_and_late_rejections(self):
+        self.cfg.data['excluded_protocols'] = ['vmess']
+        self.cfg.data['included_countries'] = ['JP']
+        self.samples.side_effect = [stable('1.1.1.1'), stable('1.1.1.1'), [[None] * 3] * 2]
+        report = self.run_pipeline([dict(node(0), name='美国'), node(1), node(1), node(2),
+                                    node(3), node(4, 'vmess')])
+        self.assertTrue(report['ok'], report.get('error'))
+        rows = review.load(self.cfg, report['review_id'])
+        self.assertEqual(len(rows), sum(map(len, report['rejections'].values())))
+        self.assertEqual({row['reason'] for row in rows}, {'地区初筛', '配置重复', '协议过滤', UNKNOWN, '同出口同协议重复'})
+        for row in rows:
+            self.assertTrue(row['label'].startswith(row['proxy']['name']))
+            self.assertEqual(row['proxy']['password'], 'fixture')
 
     def test_listener_must_accept_the_lane_credentials_before_sampling(self):
         lane = ExitLane(self.checker, 12345)

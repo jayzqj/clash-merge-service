@@ -35,7 +35,7 @@ import uvicorn
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -48,7 +48,7 @@ from app.purity_diagnostics import issue_reasons, issue_summary
 from app.purity_history import change_score_cache, score_page
 from app.schedule import in_execution_window, now_cst
 from app.score_cache import CacheConflict, METRICS, normalized_ip, valid_score
-from app import mcii, runtime
+from app import mcii, review, runtime
 from app.mcii_manager import Manager, ReviewError
 from app.node_links import import_source, import_sources, is_node_source, normalize_links, source_identity, MAX_SOURCE_LENGTH, PROTOCOLS
 
@@ -489,6 +489,52 @@ def _subscription_output(token: str) -> Path:
     if not output.is_file():
         raise HTTPException(status_code=404, detail="尚未生成订阅，请添加订阅源并完成一轮检测")
     return output
+
+
+class ReviewSelection(BaseModel):
+    snapshot: str = Field(pattern=r'^[0-9a-f]{32}$')
+    ids: list[int] = Field(min_length=1, max_length=100000)
+
+
+def _review_rows(snapshot):
+    if not snapshot or (_state().last_run or {}).get('review_id') != snapshot:
+        raise HTTPException(409, '报告已更新，请刷新后重新选择')
+    try:
+        return review.load(_cfg(), snapshot)
+    except (OSError, ValueError):
+        raise HTTPException(409, '节点明细不可用，请刷新或等待下一轮检测') from None
+
+
+@app.get('/api/node-review')
+def review_nodes(snapshot: str, _user: str = Depends(_check_auth)):
+    return {'rows': list(review.describe(_review_rows(snapshot)))}
+
+
+@app.post('/api/node-review')
+def create_review(body: ReviewSelection, _user: str = Depends(_check_auth)):
+    base = runtime.desktop_url() if runtime.desktop_mode() else runtime.public_base()
+    try:
+        token, count = review.create(_cfg(), _review_rows(body.snapshot), body.ids)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    return {'url': f'{base}/subscription/{token}/review.yaml', 'count': count,
+            'id': review.link_id(token), 'expires': int(time.time()) + review.LIFETIME}
+
+
+@app.delete('/api/node-review/{link_id}')
+def revoke_review(link_id: str, _user: str = Depends(_check_auth)):
+    if not re.fullmatch('[0-9a-f]{64}', link_id):
+        raise HTTPException(404, 'not found')
+    (review.directory(_cfg()) / (link_id + '.yaml')).unlink(missing_ok=True)
+    return {'ok': True}
+
+
+@app.get('/subscription/{token}/review.yaml')
+def download_review(token: str):
+    content = review.download(_cfg(), token)
+    if content is None:
+        raise HTTPException(404, 'not found')
+    return Response(content, media_type='application/yaml', headers={'Cache-Control': 'no-store'})
 
 
 @app.get("/subscription/{token}/jay_filtered.yaml")
