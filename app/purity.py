@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
 from app.config import DEFAULTS
-from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, local_ipv4, sample_exit
+from app.fixed_exit import CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site, best_per_exit, local_ipv4, sample_exit
 from app.dialer import is_backend, is_http, is_udp
 from app.ig import IGRiskClient
 from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
@@ -474,7 +474,7 @@ class MihomoChecker:
 
     def _query_exit(self, provider, ipv4):
         primary = provider == "trace"
-        url = "https://www.cloudflare.com/cdn-cgi/trace" if primary else "https://api.ip.sb/geoip"
+        url = TRACE_SITES[provider]
         try:
             with self._score_session(5, CHROME_HEADERS, ipv4) as client:
                 response = client.get(url)
@@ -507,6 +507,7 @@ class MihomoChecker:
         ipv6 = any(':' in ip for ip in samples)
         ipv4 = not ipv6 and self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]
         address, country, error = self._query_exit("trace", ipv4)
+        add_site(record.setdefault('exit_ip_sites', {}), address, TRACE_SITES['trace'])
         if ipv6 and address and ':' not in address:
             address, country, error = None, None, '返回了 IPv4'
         local = local_ipv4() if samples else None
@@ -516,6 +517,7 @@ class MihomoChecker:
             record["exit_lookup"] = "trace"
             return address, country
         backup, country, backup_error = self._query_exit("ipsb", ipv4)
+        add_site(record['exit_ip_sites'], backup, TRACE_SITES['ipsb'])
         if ipv6 and backup and ':' not in backup:
             backup, country, backup_error = None, None, '返回了 IPv4'
         if local and backup == local and (samples - {local} or record.get("front_key")):
@@ -670,6 +672,8 @@ class MihomoChecker:
                 if type(score) not in (int, float) or not 0 <= score <= 100:
                     if country or observed:
                         empty.update(country=country, exit_ip=observed)
+                        if observed and self.info_url == DEFAULTS['purity_info_url']:
+                            empty['purity_observed_ip'] = observed
                     raise InvalidScore("评分接口没有返回有效分数")
                 self.purity_cooldown.success()
                 expected = expected_ip(proxy)
@@ -801,6 +805,11 @@ class MihomoChecker:
                 record["country"] = location
         else:
             record.update(checker.check_one(proxy, exit_ip=sampled_v6, verified_ipv6=True) if sampled_v6 else checker.check_one(proxy))
+        observed = record.pop('purity_observed_ip', None)
+        if record.get('measured') and self.info_url == DEFAULTS['purity_info_url']:
+            observed = record.get('exit_ip')
+        if observed:
+            add_site(record.setdefault('exit_ip_sites', {}), observed, DEFAULTS['purity_info_url'])
         if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
             record["country_rejected"] = True
             return
@@ -825,6 +834,9 @@ class MihomoChecker:
         stats = getattr(channel, "exit_site_stats", None)
         if isinstance(stats, dict) and stats:
             record["exit_site_stats"] = stats
+        sources = getattr(channel, 'exit_ip_sites', None)
+        if isinstance(sources, dict) and sources:
+            record['exit_ip_sites'] = sources
         record["exit_samples"] = samples
         if record.get("exit_only"):
             record["exit_elapsed_ms"] = round(elapsed * 1000, 3)

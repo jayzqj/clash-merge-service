@@ -167,6 +167,34 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
             query.side_effect = [(route.return_value, 'US', None)] * 2
             self.assertEqual(checker._exit_trace(self.node, record), (None, None))
 
+    def test_sites_follow_ip_across_restart_rotation_and_skipped_check(self):
+        checker = MagicMock(exit_policy='subnet')
+        query = checker._score_session.return_value.__enter__.return_value.get
+        responses = dict.fromkeys(SITES, '1.1.1.1')
+        query.side_effect = lambda url: SimpleNamespace(status_code=200, text=responses[url])
+        key = dedup_key(self.node)
+        for address in ('1.1.1.1', '1.1.1.2'):
+            responses[SITES[0]] = address
+            samples = sample_exit(checker, self.node)
+            record = dict(connected=True, exit_samples=samples, exit_ip_sites=checker.exit_ip_sites,
+                          cf_measured=False, cf_exit_ip=address)
+            ExitHistory(self.cfg).verify([self.node], {key: record})
+        ExitHistory(self.cfg).verify([self.node], {key: {'exit_history_skipped': True}})
+        row, = ExitHistory(self.cfg).page('', 1, 20)['items']
+        self.assertEqual(row['ip_sites'], {'1.1.1.1': list(SITES), '1.1.1.2': [SITES[0]]})
+
+    def test_ipv6_and_trace_sites_are_associated_with_actual_response(self):
+        checker = MihomoChecker(Config(dict(DEFAULTS), self.cfg.path))
+        first, second = '2606:4700::1', '2606:4700::2'
+        record = dict(connected=True, exit_samples=[[first, second]] * 2)
+        with patch.object(checker, '_select'), patch.object(checker, '_query_exit') as query:
+            query.side_effect = [(first, None, '缺少地区'), (second, 'JP', None)]
+            checker._exit_trace(self.node, record)
+        ExitHistory(self.cfg).verify([self.node], {dedup_key(self.node): record})
+        row, = ExitHistory(self.cfg).page('', 1, 20)['items']
+        self.assertEqual(row['ip_sites'], {first: ['https://www.cloudflare.com/cdn-cgi/trace'],
+                                           second: ['https://api.ip.sb/geoip']})
+
     def test_dynamic_page_legacy_and_clear(self):
         history = ExitHistory(self.cfg)
         identity = history.identity(self.node)

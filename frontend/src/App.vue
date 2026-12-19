@@ -48,7 +48,7 @@ onUnmounted(() => {
       <Sources v-else-if="current.id === 'sources'" :config="config" />
       <Mcii v-else-if="current.id === 'mcii'" />
       <ScoreCache v-else-if="current.id === 'score-cache'" :running="status.running" />
-      <DynamicExits v-else-if="current.id === 'dynamic-exits'" :running="status.running" />
+      <DynamicExits v-else-if="current.id === 'dynamic-exits'" :running="status.running" :sites="config.exit_sites" />
       <Report v-else-if="current.id === 'report'" :status="status" :countries="config.available_countries" />
       <Settings v-else :key="current.id" :page="current.id" :config="config" />
     </template>

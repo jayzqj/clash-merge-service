@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 from curl_cffi import requests as curl_requests
 
-from app.ippure import CHROME_HEADERS
+from app.config import DEFAULTS
+from app.ig import IG_ORIGIN
+from app.ippure import CF_SUMMARY_URL, CHROME_HEADERS
 from app.merge import dedup_key
 from app.names import country_from_name
 from app.purity_history import _replace_history
@@ -18,6 +20,9 @@ SITES = ('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipv4
 CN_SITES = ('https://ip.3322.net', 'https://ipv4.ddnspod.com')
 BACKUP_SITES = ('https://v4.ident.me', 'https://ipv4.ip.sb/ip')
 IPV6_SITES = ('https://api6.ipify.org', 'https://ipv6.icanhazip.com', 'https://ipv6.ip.sb/ip')
+TRACE_SITES = {'trace': 'https://www.cloudflare.com/cdn-cgi/trace', 'ipsb': 'https://api.ip.sb/geoip'}
+KNOWN_SITES = frozenset((*SITES, *CN_SITES, *BACKUP_SITES, *IPV6_SITES, *TRACE_SITES.values(),
+                         DEFAULTS['purity_info_url'], CF_SUMMARY_URL, IG_ORIGIN + '/cdn-cgi/trace'))
 DYNAMIC = '本轮出口变化'
 CHANGED = '历史出口变化'
 UNKNOWN = '出口验证不足'
@@ -73,8 +78,17 @@ def repeated_sources(samples, exclude=None):
                                      for first, second in zip(*samples)) >= 2
 
 
+def add_site(sites, address, url):
+    address = public_ip(address)
+    if address and url in KNOWN_SITES:
+        urls = sites.setdefault(address, [])
+        if url not in urls:
+            urls.append(url)
+
+
 def sample_exit(checker, proxy):
     stats = checker.exit_site_stats = {}
+    sources = checker.exit_ip_sites = {}
     local = local_ipv4()
 
     def query(url):
@@ -99,6 +113,7 @@ def sample_exit(checker, proxy):
         for url, (address, status) in zip(sites, pool.map(query, sites)):
             counts = stats.setdefault(url, {})
             counts[status] = counts.get(status, 0) + 1
+            add_site(sources, address, url)
             values.append(address)
         return values
 
@@ -179,7 +194,7 @@ class ExitHistory:
                 continue
             detail = entry if isinstance(entry, dict) else {}
             row = {field: detail.get(field, '') for field in ('name', 'protocol', 'server', 'seen', 'marked')}
-            row.update(id=identity, ips=detail.get('ips', []))
+            row.update(id=identity, ips=detail.get('ips', []), ip_sites=detail.get('ip_sites', {}))
             if not query or query in ' '.join((row['name'], row['protocol'], row['server'], identity, *row['ips'])).casefold():
                 rows.append(row)
         rows.sort(key=lambda row: (row['marked'], row['seen'], row['id']), reverse=True)
@@ -233,6 +248,7 @@ class ExitHistory:
             record = records.get(key, {})
             identity = self.identity(proxy)
             previous = self.entries.get(identity)
+            sources = previous.get('ip_sites', {}) if isinstance(previous, dict) else {}
             if self.dynamic(previous):
                 previous = 'changed'
             if previous == 'changed' and record:
@@ -240,6 +256,11 @@ class ExitHistory:
             if not record.get('connected') and not record.get('exit_only'):
                 continue
             reason, observed = self.evaluate(proxy, record)
+            current = record.pop('exit_ip_sites', {})
+            if record.get('cf_measured'):
+                add_site(current, record.get('cf_exit_ip'), CF_SUMMARY_URL)
+            if record.get('ig_measured'):
+                add_site(current, record.get('ig_exit_ip'), IG_ORIGIN + '/cdn-cgi/trace')
             samples = record.pop('exit_samples', [])
             record['observed_ips'] = observed
             if record.get('exit_only'):
@@ -263,6 +284,15 @@ class ExitHistory:
                     record['fixed_exit'] = True
             if reason in (CHANGED, DYNAMIC):
                 self.remember(identity, proxy, record['observed_ips'], stamp, legacy=previous == 'changed')
+            entry = self.entries.get(identity)
+            for address in self.history_ips(entry).intersection(observed):
+                for url in current.get(address, []):
+                    add_site(sources, address, url)
+            if sources:
+                if isinstance(entry, str) and public_ip(entry):
+                    entry = self.entries[identity] = {'status': 'fixed', 'ips': [entry]}
+                if isinstance(entry, dict):
+                    entry['ip_sites'] = sources
         self.save()
 
     def remember(self, identity, proxy, addresses, stamp, legacy):
@@ -273,6 +303,7 @@ class ExitHistory:
             'server': str(proxy.get('server', ''))[:256], 'protocol': str(proxy.get('type', '')),
             'marked': detail.get('marked', '' if legacy else stamp), 'seen': stamp,
             'ips': sorted(self.history_ips(old) | set(addresses)),
+            'ip_sites': detail.get('ip_sites', {}),
         }
 
 

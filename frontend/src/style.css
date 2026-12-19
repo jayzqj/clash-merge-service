@@ -310,7 +310,7 @@
   .data-table small { margin-top: 4px; }
   @media (min-width: 768px) {
     .dynamic-exits .data-table { overflow-x: auto; }
-    .dynamic-exits table { min-width: 820px; }
+    .dynamic-exits table { min-width: 1040px; }
     .dynamic-exits .data-table :is(td, th) { padding-inline: 10px; }
     .dynamic-exits .data-table th:nth-child(2) { width: 90px; }
     .dynamic-exits .data-table th:nth-child(5) { width: 210px; }
