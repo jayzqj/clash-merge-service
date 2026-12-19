@@ -117,7 +117,7 @@ def sample_exit(checker, proxy):
         addresses.update(set(second) - {None, local})
         if repeated_sources(samples, local) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
             return samples
-        if country_from_name(proxy['name']) == 'CN':
+        if country_from_name(proxy['name']) in ('CN', None):
             mainland = collect(CN_SITES)
             first.extend(mainland)
             second.extend(collect(CN_SITES) if any(mainland) else [None] * len(CN_SITES))

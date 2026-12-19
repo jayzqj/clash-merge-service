@@ -87,7 +87,7 @@ const groups = computed(() => {
       ['后置节点', result.backend_total == null ? null : `${result.backend_total} 个 · TCP 已注入 ${field('backend_tcp_injected')} · UDP 未注入 ${field('backend_udp_no_dialer')}`]
     ] },
     { title: '出口验证站点', icon: 'pulse', wide: true, rows: [
-      ['中国大陆补测', result.cn_exit_attempted == null ? null : `参与 ${result.cn_exit_attempted} 个节点 · 补测通过 ${result.cn_exit_recovered ?? '—'} 个`],
+      ['大陆站补测（含地区未知）', result.cn_exit_attempted == null ? null : `参与 ${result.cn_exit_attempted} 个节点 · 补测通过 ${result.cn_exit_recovered ?? '—'} 个`],
       ...Object.entries(result.exit_site_stats ?? {}).map(([url, counts]) => [
         url.replace('https://', ''), Object.entries(counts).map(([reason, count]) => `${reason} ${count}`).join(' · ')
       ])

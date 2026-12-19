@@ -71,6 +71,8 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.verify(samples)['exit_ip'], '1.1.1.1')
         self.assertEqual(checker.exit_site_stats[CN_SITES[1]], {'超时': 2})
         self.assertEqual(checker.exit_site_stats[SITES[0]], {'本机地址': 2})
+        self.node['name'] = '192.0.2.1:1080'
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_ip'], '1.1.1.1')
         replies.pop(SITES[1])
         self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_rejection'], UNKNOWN)
         replies[SITES[1]] = '9.9.9.9'
