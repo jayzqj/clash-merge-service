@@ -302,6 +302,24 @@ class PublishedAddressFamilyTests(unittest.TestCase):
 
 
 class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
+    def test_racknerd_display_prefers_confirmed_ipv4_and_keeps_unknown_exit(self):
+        proxy = dict(node('vl-reality-racknerd-060edc', 443, 'vless'), server='2606:4700::1')
+        offline = node('vm-ws-racknerd-060edc', 444, 'vmess')
+        worker = MihomoChecker(self.cfg)
+        worker.exit_ip_sites = {'8.8.8.8': ['site1', 'site2']}
+        record = {}
+        with patch('app.purity.sample_exit', return_value=[['2606:4700::1'] * 2] * 2), \
+             patch.object(MihomoChecker, '_query_exit', return_value=('8.8.8.8', 'US', None)), \
+             patch.object(worker, '_reject_before_scoring', return_value=None):
+            worker._precheck_exit(worker, proxy, record)
+        self.assertNotIn('exit_ip', record)
+        doc = {'proxies': [], 'proxy-groups': [{'name': '自建', 'type': 'select', 'proxies': ['REJECT']}]}
+        pipeline.include_racknerd(doc, [proxy, offline], {}, {dedup_key(proxy): record})
+        self.assertEqual(doc['proxy-groups'][0]['proxies'], [
+            '🇺🇸 美国 RackNerd · VLESS Reality 8.8.8.8', 'RackNerd · VMess WS'])
+        self.assertEqual(doc['proxies'][0]['server'], proxy['server'])
+        self.assertEqual([dedup_key(item) for item in doc['proxies']], [dedup_key(proxy), dedup_key(offline)])
+
     async def test_racknerd_bypasses_all_filters_and_reapply(self):
         self.cfg.data.update(included_countries=['JP'], excluded_protocols=['vmess', 'http'],
                              purity_filter_enabled=True, purity_threshold=0)

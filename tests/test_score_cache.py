@@ -430,7 +430,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
                                                  node("静态 relay", 445), node("JP01", 446)])
         self.assertCountEqual([call.args[0]["port"] for call in self.trace.call_args_list], [443, 444, 445])
         self.assertEqual(len(proxies), 4)
-        self.assertTrue(any("【本轮前置-1】" in proxy["name"] and "racknerd" in proxy["name"] for proxy in proxies))
+        self.assertTrue(any("【本轮前置-1】" in proxy["name"] and "RackNerd" in proxy["name"] for proxy in proxies))
         self.assertEqual(report["country_recovered"], 2)
         self.assertEqual(report["racknerd_kept"], 1)
         self.info.assert_not_called()

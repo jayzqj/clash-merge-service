@@ -70,10 +70,10 @@ from app.merge import (dedup_key, filter_by_country, internal_server, merge_prox
                        sort_by_purity, unique_name)
 from app.mihomo_yaml import dump_mihomo
 from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc,
-                       has_country_flag, is_racknerd, normalize_name, strip_front_marker, strip_score_prefix)
+                       has_country_flag, is_racknerd, normalize_name, racknerd_name, strip_score_prefix)
 from app.notify import failure_text, send_wechat, success_text
 from app.purity import MihomoChecker
-from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit
+from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ip
 from app.review import Review
 from app.purity_diagnostics import PurityCooldown, score_issues
 from app.purity_history import apply_history, filter_by_purity, published_scores
@@ -244,13 +244,20 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
             "keep the last good file; check the sources")
 
 
-def include_racknerd(doc, nodes, report):
+def include_racknerd(doc, nodes, report, records=None):
     groups = doc['proxy-groups']
     used = {item['name'] for item in doc['proxies'] + groups}
     for node in nodes:
         proxy = dict(node)
         proxy.pop('dialer-proxy', None)
-        proxy['name'] = unique_name(strip_front_marker(proxy['name']), used)
+        record = records.get(dedup_key(node), {}) if records else {}
+        address = public_ip(record.get('display_ipv4'))
+        if not address and (record.get('fixed_exit') or record.get('dynamic_exit_passed')):
+            address = public_ip(record.get('exit_ip'))
+        name = racknerd_name(proxy['name'], record.get('display_country') or record.get('country'))
+        if address and not name.endswith(' ' + address):
+            name += ' ' + address
+        proxy['name'] = unique_name(name, used)
         used.add(proxy['name'])
         doc['proxies'].append(proxy)
     names = [proxy['name'] for proxy in doc['proxies'] if is_racknerd(proxy)]
@@ -765,7 +772,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             active = [proxy for proxy in front_probes if dedup_key(proxy) in active_keys]
             for proxy in active:
                 record = purity[dedup_key(proxy)]
-                proxy['name'] = normalize_name(proxy['name'], record.get('country'))
+                proxy['name'] = normalize_name(racknerd_name(proxy['name'], record.get('country')), record.get('country'))
                 racknerd.remove(next(node for node in racknerd if dedup_key(node) == dedup_key(proxy)))
             before = kept
             kept, _ = retain_chain_dependencies(kept + active, purity)
@@ -839,7 +846,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report["backend_groups_filled"] = fill_backend_groups(doc, doc["proxies"])
             report.update(bind_front_group(doc, front_group, fronts))
             pin_tested_chains(doc['proxies'], purity)
-            include_racknerd(doc, racknerd, report)
+            include_racknerd(doc, racknerd, report, purity)
             report.update(ensure_ipv6_entries(doc))
             report["static_nodes_out"] = sum(is_static(p) for p in doc["proxies"])
             report["ordinary_nodes_out"] = report["front_or_ordinary"]

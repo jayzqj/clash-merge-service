@@ -87,6 +87,20 @@ def is_racknerd(proxy):
     return "racknerd" in str(proxy.get("name", "")).casefold()
 
 
+RACKNERD_LABELS = {
+    'vl-reality': 'VLESS Reality', 'vm-argo': 'VMess Argo', 'vm-ws': 'VMess WS',
+    'hy2': 'Hysteria2', 'tu5': 'TUIC v5', 'anytls': 'AnyTLS',
+}
+
+
+def racknerd_name(name, country=None):
+    base = strip_front_marker(name)
+    match = re.fullmatch(r'(.+)-racknerd-[0-9a-f]{6}', base, re.IGNORECASE)
+    if match and (label := RACKNERD_LABELS.get(match[1].lower())):
+        return normalize_name(f'RackNerd · {label}', country)
+    return re.sub('racknerd', 'RackNerd', base, flags=re.IGNORECASE)
+
+
 def strip_front_marker(name: str) -> str:
     """Remove this service's display marker before matching or rebuilding names."""
     return re.sub(FRONT_MARKER_RX.pattern + r"\s*", "", str(name or "")).strip()

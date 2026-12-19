@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
 from app.config import DEFAULTS
-from app.fixed_exit import CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site, best_per_exit, local_ipv4, sample_exit
+from app.fixed_exit import CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site, best_per_exit, local_ipv4, public_ipv4, sample_exit
 from app.dialer import is_backend, is_http, is_udp
 from app.ig import IGRiskClient
 from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
@@ -833,6 +833,12 @@ class MihomoChecker:
         sources = getattr(channel, 'exit_ip_sites', None)
         if isinstance(sources, dict) and sources:
             record['exit_ip_sites'] = sources
+            if is_racknerd(proxy) and any(ip and ':' in ip for row in samples for ip in row):
+                candidates = {ip for ip, sites in sources.items() if public_ipv4(ip) and len(sites) >= 2}
+                if len(candidates) == 1:
+                    address, country, _ = MihomoChecker._query_exit(channel, 'trace', True)
+                    if address in candidates:
+                        record.update(display_ipv4=address, display_country=country)
         record["exit_samples"] = samples
         if record.get("exit_only"):
             record["exit_elapsed_ms"] = round(elapsed * 1000, 3)
