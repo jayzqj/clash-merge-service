@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote
 
-from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
+from app.fixed_exit import CN_SITES, SITES, CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
 from app.merge import dedup_key
 from app.converter import exclude_match_name
 from app.output_names import append_ipv4_names
@@ -53,6 +53,28 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_ip'], '1.1.1.1')
         self.assertEqual(self.verify([['2606:4700::2'] * 2] * 2)['exit_rotation'], 'subnet')
         self.assertEqual(self.verify([['2606:4700:1::1'] * 2] * 2)['exit_rejection'], CHANGED)
+
+    @patch('app.fixed_exit.local_ipv4', return_value='8.8.8.8')
+    def test_mainland_retry_ignores_local_vote_and_requires_repeated_sites(self, local):
+        self.node['name'] = '中国 - 深圳 - 2'
+        checker = MagicMock(exit_policy='subnet')
+        query = checker._score_session.return_value.__enter__.return_value.get
+        replies = {SITES[0]: local.return_value, SITES[1]: '1.1.1.1', CN_SITES[0]: '1.1.1.1'}
+
+        def respond(url):
+            if url == CN_SITES[1]:
+                raise TimeoutError()
+            return SimpleNamespace(status_code=200, text=replies.get(url, 'bad'))
+
+        query.side_effect = respond
+        samples = sample_exit(checker, self.node)
+        self.assertEqual(self.verify(samples)['exit_ip'], '1.1.1.1')
+        self.assertEqual(checker.exit_site_stats[CN_SITES[1]], {'超时': 2})
+        self.assertEqual(checker.exit_site_stats[SITES[0]], {'本机地址': 2})
+        replies.pop(SITES[1])
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_rejection'], UNKNOWN)
+        replies[SITES[1]] = '9.9.9.9'
+        self.assertEqual(self.verify(sample_exit(checker, self.node))['exit_rejection'], DYNAMIC)
 
     def test_invalid_or_mixed_ipv6_never_passes(self):
         self.cfg.data = {'exit_policy': 'any'}

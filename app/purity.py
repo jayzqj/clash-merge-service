@@ -822,6 +822,9 @@ class MihomoChecker:
             started = time.monotonic()
             samples = sample_exit(channel, proxy)
             elapsed = time.monotonic() - started
+        stats = getattr(channel, "exit_site_stats", None)
+        if isinstance(stats, dict) and stats:
+            record["exit_site_stats"] = stats
         record["exit_samples"] = samples
         if record.get("exit_only"):
             record["exit_elapsed_ms"] = round(elapsed * 1000, 3)

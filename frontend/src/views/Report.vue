@@ -86,6 +86,12 @@ const groups = computed(() => {
       ['已固定链路', result.kind === 'reapply' ? null : result.tested_chains_count],
       ['后置节点', result.backend_total == null ? null : `${result.backend_total} 个 · TCP 已注入 ${field('backend_tcp_injected')} · UDP 未注入 ${field('backend_udp_no_dialer')}`]
     ] },
+    { title: '出口验证站点', icon: 'pulse', wide: true, rows: [
+      ['中国大陆补测', result.cn_exit_attempted == null ? null : `参与 ${result.cn_exit_attempted} 个节点 · 补测通过 ${result.cn_exit_recovered ?? '—'} 个`],
+      ...Object.entries(result.exit_site_stats ?? {}).map(([url, counts]) => [
+        url.replace('https://', ''), Object.entries(counts).map(([reason, count]) => `${reason} ${count}`).join(' · ')
+      ])
+    ], note: '各站按节点最后一次链路检测中的请求次数统计，包含两轮采样。补测通过仅表示通过出口验证，后续仍需地区复核和去重。' },
     { title: '出口 IP 与地区查询', icon: 'pulse', rows: [
       ['查询节点', result.exit_lookup_total],
       ['Cloudflare Trace 成功', result.exit_trace_success],

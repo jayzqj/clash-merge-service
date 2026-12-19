@@ -35,12 +35,12 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
           <option value="subnet">允许同网段动态出口（IPv4 /24、IPv6 /64，默认）</option>
           <option value="any">不限制动态出口</option>
         </select>
-        <small>优先查询 3 个 IPv4 站点，采样不足时补查备用站和 IPv6。至少 2 个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
+        <small>先查询 3 个 IPv4 主站。采样不足时，名称识别为中国大陆的节点先用两个大陆站补测，仍不足再查通用备用站和 IPv6。至少 2 个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
         <small v-if="draft.exit_policy !== 'any'">同一地址族内同时检查本轮和历史出口。{{ draft.exit_policy === 'fixed' ? '所有 IP 必须一致。' : 'IPv4 须在同一 /24 内，IPv6 须在同一 /64 内。' }}</small>
       </label>
       <div v-if="config.exit_sites" class="info my-4">
         <strong>出口 IP 查询站点</strong>
-        <div class="grid gap-3 mt-2 lg:grid-cols-3">
+        <div class="grid gap-3 mt-2 sm:grid-cols-2 xl:grid-cols-4">
           <div v-for="(sites, label) in config.exit_sites" :key="label" class="min-w-0">
             <div class="font-medium mb-1">{{ label }}</div>
             <a v-for="site in sites" :key="site" :href="site" target="_blank" rel="noopener noreferrer"

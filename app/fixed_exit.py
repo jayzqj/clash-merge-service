@@ -9,11 +9,13 @@ from curl_cffi import requests as curl_requests
 
 from app.ippure import CHROME_HEADERS
 from app.merge import dedup_key
+from app.names import country_from_name
 from app.purity_history import _replace_history
 from app.schedule import now_cst
 
 
 SITES = ('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipv4.icanhazip.com')
+CN_SITES = ('https://ip.3322.net', 'https://ipv4.ddnspod.com')
 BACKUP_SITES = ('https://v4.ident.me', 'https://ipv4.ip.sb/ip')
 IPV6_SITES = ('https://api6.ipify.org', 'https://ipv6.icanhazip.com', 'https://ipv6.ip.sb/ip')
 DYNAMIC = '本轮出口变化'
@@ -66,49 +68,72 @@ def allows_rotation(policy, addresses):
                     if (':' in ip) == ipv6}) <= 1 for ipv6, prefix in ((False, 24), (True, 64)))
 
 
-def repeated_sources(samples):
-    return len(samples) == 2 and sum(bool(first and second) for first, second in zip(*samples)) >= 2
+def repeated_sources(samples, exclude=None):
+    return len(samples) == 2 and sum(bool(first and second and exclude not in (first, second))
+                                     for first, second in zip(*samples)) >= 2
 
 
 def sample_exit(checker, proxy):
+    stats = checker.exit_site_stats = {}
+    local = local_ipv4()
+
     def query(url):
         try:
             ipv6 = url in IPV6_SITES
             with checker._score_session(5, CHROME_HEADERS, not ipv6) as client:
                 response = client.get(url)
-                if response.status_code == 200:
-                    address = public_ip(response.text)
-                    if address and (':' in address) == ipv6:
-                        return address
-        except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError, ValueError):
-            return None
+                if response.status_code != 200:
+                    return None, f'HTTP {response.status_code}'
+                address = public_ip(response.text)
+                if not address or (':' in address) != ipv6:
+                    return None, '无效地址'
+                return address, '本机地址' if address == local else '有效'
+        except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError, ValueError) as error:
+            if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                return None, '超时'
+            return None, {6: '解析失败', 28: '超时', 35: 'TLS 握手失败', 60: '证书错误'}.get(
+                getattr(error, 'code', None), '请求失败')
+
+    def collect(sites):
+        values = []
+        for url, (address, status) in zip(sites, pool.map(query, sites)):
+            counts = stats.setdefault(url, {})
+            counts[status] = counts.get(status, 0) + 1
+            values.append(address)
+        return values
 
     try:
         checker._select(proxy['name'])
     except (httpx.HTTPError, OSError, ValueError):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
-        first = list(pool.map(query, SITES))
-        local = local_ipv4()
+        first = collect(SITES)
         policy = getattr(checker, 'exit_policy', 'subnet')
         addresses = set(first) - {None, local}
         if len(addresses) > 1 and not allows_rotation(policy, addresses):
             return [first]
-        second = list(pool.map(query, SITES)) if any(first) else [None] * len(SITES)
+        second = collect(SITES) if any(first) else [None] * len(SITES)
         samples = [first, second]
         addresses.update(set(second) - {None, local})
-        if repeated_sources(samples) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
+        if repeated_sources(samples, local) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
             return samples
-        backup = list(pool.map(query, BACKUP_SITES + IPV6_SITES))
+        if country_from_name(proxy['name']) == 'CN':
+            mainland = collect(CN_SITES)
+            first.extend(mainland)
+            second.extend(collect(CN_SITES) if any(mainland) else [None] * len(CN_SITES))
+            addresses.update(set(first + second) - {None, local})
+            if repeated_sources(samples, local) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
+                return samples
+        backup = collect(BACKUP_SITES + IPV6_SITES)
         first.extend(backup[:len(BACKUP_SITES)])
         if any(backup[:len(BACKUP_SITES)]):
-            second.extend(pool.map(query, BACKUP_SITES))
+            second.extend(collect(BACKUP_SITES))
         addresses.update(set(first + second) - {None, local})
-        if repeated_sources(samples) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
+        if repeated_sources(samples, local) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
             return samples
         first6 = backup[len(BACKUP_SITES):]
         if any(first6):
-            samples6 = [first6, list(pool.map(query, IPV6_SITES))]
+            samples6 = [first6, collect(IPV6_SITES)]
             if repeated_sources(samples6) or not any(first + second):
                 return samples6
         return samples
@@ -215,13 +240,16 @@ class ExitHistory:
             if not record.get('connected') and not record.get('exit_only'):
                 continue
             reason, observed = self.evaluate(proxy, record)
-            record.pop('exit_samples', None)
+            samples = record.pop('exit_samples', [])
             record['observed_ips'] = observed
             if record.get('exit_only'):
                 record['connected'] = reason is None
             if reason:
                 record['exit_rejection'] = reason
             else:
+                if CN_SITES[0] in record.get('exit_site_stats', {}) and repeated_sources(
+                        [row[:len(SITES) + len(CN_SITES)] for row in samples], self.local_ip) and ':' not in observed[0]:
+                    record['cn_exit_recovered'] = True
                 if record.get('exit_ip') not in observed:
                     record['exit_ip'] = observed[0]
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)

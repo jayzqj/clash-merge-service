@@ -40,7 +40,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
-from app.fixed_exit import BACKUP_SITES, IPV6_SITES, SITES, ExitHistory
+from app.fixed_exit import BACKUP_SITES, CN_SITES, IPV6_SITES, SITES, ExitHistory
 from app.names import CC_TO_CN
 from app.pipeline import ServiceState, load_state, persist_state, reschedule, run_pipeline, scheduler_loop
 from app.fetcher import FetchError, fetch_subscription, make_client
@@ -382,7 +382,7 @@ async def api_status(summary: bool = False, _user: str = Depends(_check_auth)):
             compact["included_countries"] = last["included_countries"]
         if "connectivity_direct_successes" in last:
             compact["connectivity_direct_successes"] = last["connectivity_direct_successes"]
-        for key in ("step_timings", "check_timings"):
+        for key in ("step_timings", "check_timings", "exit_site_stats"):
             if key in last:
                 compact[key] = last[key]
         compact["source_routes"] = last.get("source_routes", [])[:30]
@@ -444,7 +444,8 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
             source['source_kind'] = 'nodes' if is_node_source(value) else 'subscription'
             source['url'] = value[:160] + ('…' if len(value) > 160 else '')
     view["available_countries"] = CC_TO_CN
-    view['exit_sites'] = {'IPv4 主站': SITES, 'IPv4 备用站': BACKUP_SITES, 'IPv6 站点': IPV6_SITES}
+    view['exit_sites'] = {'IPv4 主站': SITES, '中国大陆补测': CN_SITES,
+                          'IPv4 备用站': BACKUP_SITES, 'IPv6 站点': IPV6_SITES}
     view["available_protocols"] = sorted(set(((_state().last_run or {}).get("protocols_seen", [])))
         | set(view.get("excluded_protocols", []))
         | PROTOCOLS)

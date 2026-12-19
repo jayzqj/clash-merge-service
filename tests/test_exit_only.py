@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import pipeline, web
 from app.config import Config, DEFAULTS
-from app.fixed_exit import CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, sample_exit
+from app.fixed_exit import CN_SITES, CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, sample_exit
 from app.merge import dedup_key
 from app.notify import success_text
 from app.progress import RunProgress
@@ -188,6 +188,18 @@ class ExitOnlyTests(unittest.TestCase):
             session.get.reset_mock()
             self.assertFalse(any(ip for row in sample_exit(worker, node(1)) for ip in row))
             self.assertEqual(session.get.call_count, 8)
+
+    def test_mainland_recovery_report(self):
+        def sample(worker, proxy):
+            worker.exit_site_stats = {url: {'有效': 2} for url in CN_SITES}
+            return [[None] * 3 + ['1.1.1.1'] * 2] * 2
+
+        self.samples.side_effect = sample
+        report = self.run_pipeline([dict(node(1), name='中国 - 深圳')])
+        self.assertTrue(report['ok'], report.get('error'))
+        self.assertEqual(report['cn_exit_attempted'], 1)
+        self.assertEqual(report['cn_exit_recovered'], 1)
+        self.assertEqual(report['exit_site_stats'][CN_SITES[0]], {'有效': 2})
 
     def test_ipv6_only_exit_can_be_published(self):
         self.samples.return_value = stable('2606:4700:4700::1111')

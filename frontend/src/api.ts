@@ -109,6 +109,9 @@ export interface Report {
   exit_error_groups?: { reason: string; count: number }[]
   exit_error_nodes?: number
   exit_lookup_total?: number
+  exit_site_stats?: Record<string, Record<string, number>>
+  cn_exit_attempted?: number
+  cn_exit_recovered?: number
   exit_trace_success?: number
   exit_ipsb_success?: number
   exit_lookup_failed?: number

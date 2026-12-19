@@ -73,7 +73,7 @@ from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc
                        has_country_flag, normalize_name, strip_score_prefix)
 from app.notify import failure_text, send_wechat, success_text
 from app.purity import MihomoChecker
-from app.fixed_exit import CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, removed
+from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, removed
 from app.purity_diagnostics import PurityCooldown, score_issues
 from app.purity_history import apply_history, filter_by_purity, published_scores
 from app.schedule import in_execution_window, next_execution, normalize_next_run, now_cst
@@ -622,6 +622,17 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 report.update(early_finish=True, total_nodes=total_nodes, completed_nodes=len(to_test),
                               skipped_nodes=total_nodes - len(to_test))
                 state.progress.update(phase="正在筛选已检测节点")
+            site_stats = {}
+            cn_attempted = 0
+            for record in purity.values():
+                stats = record.pop('exit_site_stats', {})
+                cn_attempted += CN_SITES[0] in stats
+                for url, counts in stats.items():
+                    totals = site_stats.setdefault(url, {})
+                    for status, count in counts.items():
+                        totals[status] = totals.get(status, 0) + count
+            report['exit_site_stats'] = site_stats
+            report['cn_exit_attempted'] = cn_attempted
             step = "score-history"
             step_timer.start(step)
             purity = apply_history(cfg, to_test, purity, source_ids)
@@ -675,6 +686,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     observed = '、'.join(record.get('observed_ips', [])) or record.get('connectivity_error') or '未获取有效公网 IP'
                     rejected[record.get('exit_rejection', UNKNOWN)].append(f"{proxy['name']} · {observed}")
             report.update(fixed_exit_kept=len(verified), fixed_exit_excluded=len(kept) - len(verified))
+            report['cn_exit_recovered'] = sum(bool(purity[dedup_key(proxy)].get('cn_exit_recovered'))
+                                              for proxy in verified)
             step = "country-review"
             step_timer.start(step)
             kept, country_stats = filter_by_country(verified, purity, included_countries, custom_front_key)
