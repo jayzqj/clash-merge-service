@@ -20,6 +20,8 @@ export function fixture(): Config {
     front_keywords: [],
     connectivity_enabled: true,
     exit_policy: 'subnet',
+    exit_verification: 'strict',
+    exit_dedup_enabled: true,
     exit_sites: { 'IPv6 站点': ['https://api6.ipify.org'] },
     connectivity_url: 'https://example.org/test',
     connectivity_timeout_ms: 10000,

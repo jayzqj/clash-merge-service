@@ -61,6 +61,8 @@ DEFAULTS: dict = {
     "purity_workers": 1,
     "connectivity_enabled": True,
     "exit_policy": "subnet",
+    "exit_verification": "strict",
+    "exit_dedup_enabled": True,
     "purity_delay_screen": True,
     "purity_delay_url": "https://cp.cloudflare.com/generate_204",  # legacy field
     # Optional extra front candidate. It must pass the same tests as subscription nodes.
@@ -353,6 +355,13 @@ class Config:
             errors.append("ini_url must be an https URL")
         errors.extend(self.output_path_errors())
         proxy = self.data.get("fetch_proxy_url", "")
+        verification = self.data.get("exit_verification", "strict")
+        if verification not in ("strict", "relaxed", "optional"):
+            errors.append("出口验证方式无效")
+        if verification == "optional" and not self.connectivity_enabled:
+            errors.append("不强制出口验证时必须开启独立连通性检测")
+        if type(self.data.get("exit_dedup_enabled", True)) is not bool:
+            errors.append("exit_dedup_enabled 必须是布尔值")
         if self.data.get('exit_policy', 'subnet') not in ('fixed', 'subnet', 'any'):
             errors.append('出口策略必须是 fixed、subnet 或 any')
         if type(self.data.get("connectivity_enabled", True)) is not bool:

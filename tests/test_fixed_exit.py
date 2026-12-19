@@ -28,6 +28,40 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         ExitHistory(self.cfg).verify([self.node], {dedup_key(self.node): record})
         return record
 
+    def test_relaxed_requires_current_public_evidence(self):
+        self.cfg.data = {'exit_verification': 'relaxed', 'exit_policy': 'any'}
+        history = ExitHistory(self.cfg)
+        for record in (dict(exit_samples=[['8.8.8.8']]), dict(trace_ip='8.8.8.8'),
+                       dict(exit_ip_sites={'8.8.8.8': [SITES[0]]}),
+                       dict(cf_measured=True, cf_exit_ip='8.8.8.8')):
+            self.assertEqual(history.evaluate(self.node, record), (None, ['8.8.8.8']))
+        for record in (dict(exit_ip='8.8.8.8', score_source='daily'), dict(trace_ip='127.0.0.1'),
+                       dict(exit_ip_sites={'8.8.8.8': ['https://example.invalid']}),
+                       dict(ig_exit_ip='8.8.8.8', ig_measured=False)):
+            self.assertEqual(history.evaluate(self.node, record), (UNKNOWN, []))
+        self.assertEqual(self.verify([['2606:4700:4700::1111']])['exit_ip'], '2606:4700:4700::1111')
+
+    def test_relaxed_still_applies_rotation_policy_and_local_guard(self):
+        self.cfg.data = {'exit_verification': 'relaxed', 'exit_policy': 'fixed'}
+        history = ExitHistory(self.cfg)
+        history.local_ip = '8.8.8.8'
+        self.assertEqual(history.evaluate(self.node, dict(front_key='front', trace_ip='8.8.8.8'))[0], UNKNOWN)
+        self.assertEqual(history.evaluate(self.node, dict(exit_samples=[['1.1.1.1', '1.1.1.2']]))[0], DYNAMIC)
+        history.policy = 'any'
+        self.assertIsNone(history.evaluate(self.node, dict(exit_samples=[['1.1.1.1', '1.1.1.2']]))[0])
+
+    def test_optional_never_admits_skipped_or_failed_checks(self):
+        self.cfg.data = {'exit_verification': 'optional'}
+        history = ExitHistory(self.cfg)
+        for record in (dict(connected=True, connectivity_skipped=True), dict(connected=False),
+                       dict(connected=True, exit_only=True)):
+            history.verify([self.node], {dedup_key(self.node): record})
+            self.assertFalse(record.get('exit_unverified'))
+        self.assertTrue(self.verify([])['exit_unverified'])
+        self.assertFalse(history.entries)
+        cfg = Config(data={**DEFAULTS, 'exit_verification': 'optional', 'connectivity_enabled': False})
+        self.assertTrue(any('独立连通性' in error for error in cfg.validate()))
+
     def test_independent_sessions_and_public_addresses(self):
         checker = MagicMock()
         response = checker._score_session.return_value.__enter__.return_value.get.return_value

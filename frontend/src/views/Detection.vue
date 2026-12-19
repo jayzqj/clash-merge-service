@@ -29,15 +29,30 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
   <div v-show="tab === 'connectivity'" class="space-y-5">
     <section class="panel block-panel">
       <h2><Icon name="pulse" />连通性检测</h2>
-      <label class="field wide">出口策略
+      <label class="field wide">出口验证
+        <select v-model="draft.exit_verification" name="exit_verification">
+          <option value="strict">严格验证 · 至少两个站点连续两轮成功</option>
+          <option value="relaxed">宽松验证 · 一个可信渠道返回公网 IP 即可</option>
+          <option value="optional">不强制验证 · 允许已测通的节点缺少出口 IP</option>
+        </select>
+        <small v-if="draft.exit_verification === 'strict'">至少两个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
+        <small v-else>接受本轮查询站、出口地区查询或可信评分接口实测的公网 IPv4 或 IPv6。历史缓存和入口地址不计入。</small>
+        <small v-if="draft.exit_verification === 'optional'" :class="{ 'error-text': !draft.connectivity_enabled }">
+          必须开启独立连通性检测。无出口 IP 时，只有实际测通的节点可继续地区和评分筛选，豁免测速的节点仍需获取出口 IP。
+        </small>
+      </label>
+      <label class="field wide mt-4">动态出口策略
         <select v-model="draft.exit_policy" name="exit_policy">
           <option value="fixed">严格固定 IP</option>
           <option value="subnet">允许同网段动态出口（IPv4 /24、IPv6 /64，默认）</option>
           <option value="any">不限制动态出口</option>
         </select>
-        <small>先查询 3 个 IPv4 主站。采样不足时，名称标注中国大陆或无法识别地区的节点先用两个大陆站补测，仍不足再查通用备用站和 IPv6。至少 2 个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
+        <small>只控制是否允许出口 IP 变化。选择「不限制动态出口」仍按上方出口验证方式判断。</small>
         <small v-if="draft.exit_policy !== 'any'">同一地址族内同时检查本轮和历史出口。{{ draft.exit_policy === 'fixed' ? '所有 IP 必须一致。' : 'IPv4 须在同一 /24 内，IPv6 须在同一 /64 内。' }}</small>
       </label>
+      <OptionRow v-model="draft.exit_dedup_enabled" name="exit_dedup_enabled" label="同出口同协议去重">
+        同一出口 IP 和协议只保留一个节点。无出口 IP 的节点不参与，关闭后仍会移除完全重复的配置。
+      </OptionRow>
       <div v-if="config.exit_sites" class="info my-4">
         <strong>出口 IP 查询站点</strong>
         <div class="grid gap-3 mt-2 sm:grid-cols-2 xl:grid-cols-4">
@@ -50,11 +65,11 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
         <p class="mt-2">点击链接将使用当前浏览器的网络访问站点。节点检测由服务器通过所选代理执行。</p>
       </div>
       <OptionRow v-model="draft.connectivity_enabled" name="connectivity_enabled" label="独立检测连通性">
-        开启后先访问指定测试地址。无论是否开启，普通节点和后置链路都须通过出口验证。
+        开启后先访问指定测试地址，再按出口验证设置筛选。关闭时须选择严格或宽松验证。
       </OptionRow>
       <div v-if="!draft.connectivity_enabled" class="info mt-4">
         <strong>仅验证出口可用性</strong>
-        <p class="mt-1">不测指定地址的成功率和延迟。同出口同协议优先保留有效响应更多、复核更快的节点。失效节点多时可能更慢。</p>
+        <p class="mt-1">不测指定地址的成功率和延迟。开启去重时优先保留有效响应更多、复核更快的节点。</p>
       </div>
       <OptionRow v-if="draft.connectivity_enabled" v-model="draft.purity_delay_screen" name="purity_delay_screen" label="批量检测连通性">
         开启后每个检测进程分批采样，关闭后逐个检测。两种方式都要求多数采样通过。

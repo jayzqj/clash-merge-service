@@ -526,6 +526,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     step_timer.start(step)
     try:
         report["included_countries"] = cfg.included_countries
+        report["exit_verification"] = cfg.data.get("exit_verification", "strict")
+        report["exit_policy"] = cfg.data.get("exit_policy", "subnet")
+        report["exit_dedup_enabled"] = cfg.data.get("exit_dedup_enabled", True)
         included_countries = set(report["included_countries"])
         step = "fetch"
         step_timer.start(step)
@@ -734,13 +737,14 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             verified = []
             for proxy in kept:
                 record = purity[dedup_key(proxy)]
-                if record.get('fixed_exit') or record.get('dynamic_exit_passed'):
+                if record.get('fixed_exit') or record.get('dynamic_exit_passed') or record.get('exit_unverified'):
                     verified.append(proxy)
                 else:
                     observed = '、'.join(record.get('observed_ips', [])) or record.get('connectivity_error') or '未获取有效公网 IP'
                     rejected[record.get('exit_rejection', UNKNOWN)].append(f"{proxy['name']} · {observed}")
                     review.add(record.get('exit_rejection', UNKNOWN), proxy)
             report.update(fixed_exit_kept=len(verified), fixed_exit_excluded=len(kept) - len(verified))
+            report['exit_unverified_count'] = sum(bool(purity[dedup_key(proxy)].get('exit_unverified')) for proxy in verified)
             report['cn_exit_recovered'] = sum(bool(purity[dedup_key(proxy)].get('cn_exit_recovered'))
                                               for proxy in verified)
             step = "country-review"
@@ -779,7 +783,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             kept, _ = retain_chain_dependencies(kept + active, purity)
             rejected['前置失效'] = review.removed('前置失效', before, kept)
             rejected[DUPLICATE] = []
-            winners = best_per_exit([proxy for proxy in kept if not is_racknerd(proxy)], purity, rejected[DUPLICATE]) + active
+            winners = kept
+            if report['exit_dedup_enabled']:
+                winners = best_per_exit([proxy for proxy in kept if not is_racknerd(proxy)], purity, rejected[DUPLICATE]) + active
             review.removed(DUPLICATE, kept, winners)
             report.update(exit_dedup_removed=len(rejected[DUPLICATE]), exit_dedup_kept=len(winners))
             kept, _ = retain_chain_dependencies(winners, purity)
@@ -839,6 +845,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report.update(await state.progress.run_step(append_ipv4_names(doc, purity)))
             for proxy in doc['proxies']:
                 record = purity.get(dedup_key(proxy), {})
+                if report['exit_verification'] == 'optional' and record.get('exit_unverified'):
+                    continue
                 if not (record.get('fixed_exit') or record.get('dynamic_exit_passed')) or not proxy['name'].endswith(' ' + record['exit_ip']):
                     raise FetchError('output-names', '节点名称缺少本轮验证的出口 IP，已保留原订阅')
             report["tested_chains"] = pin_tested_chains(doc["proxies"], purity)

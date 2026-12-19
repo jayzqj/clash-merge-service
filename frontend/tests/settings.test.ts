@@ -4,6 +4,17 @@ import { fixture } from './fixtures'
 
 describe('独立保存与草稿', () => {
   const config = fixture()
+  it('独立保存出口验证、动态策略和去重，不允许同时跳过两项检测', () => {
+    draft.exit_verification = 'relaxed'
+    draft.exit_policy = 'any'
+    draft.exit_dedup_enabled = false
+    expect(prepareSave('detection', false, config).body).toEqual({
+      run_now: false, exit_verification: 'relaxed', exit_policy: 'any', exit_dedup_enabled: false
+    })
+    draft.exit_verification = 'optional'
+    draft.connectivity_enabled = false
+    expect(() => prepareSave('detection', false, config)).toThrow('独立连通性')
+  })
   it('前置范围拒绝空选择并单独保存关键字或地区', () => {
     draft.front_scope = 'keyword'
     expect(() => prepareSave('detection', false, config)).toThrow('前置关键字')

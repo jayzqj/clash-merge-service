@@ -777,12 +777,12 @@ class MihomoChecker:
         if sampled_v6:
             record['exit_ip'] = sampled_v6
         needs_location = not country_from_name(proxy["name"])
-        if needs_location and not self._score_units():
+        if (needs_location or self.cfg.data.get('exit_verification', 'strict') != 'strict') and not self._score_units():
             self.progress(add_total=1, phase="查询出口地区")
             with self.timings.measure("exit"):
                 address, location = checker._exit_trace(proxy, record)
             if address:
-                record.update(exit_ip=address, country=location)
+                record.update(exit_ip=address, trace_ip=address, country=location)
             self.progress(units=1)
         elif self.score_cache and self._score_units():
             with self.timings.measure("exit"):
@@ -852,7 +852,8 @@ class MihomoChecker:
 
     def _reject_before_scoring(self, proxy, record):
         reason, _ = self.exit_history.evaluate(proxy, record)
-        if reason in (DYNAMIC, CHANGED) or (record.get("exit_only") and reason == UNKNOWN):
+        if reason in (DYNAMIC, CHANGED) or (record.get("exit_only") and reason == UNKNOWN
+                                            and self.cfg.data.get('exit_verification', 'strict') == 'strict'):
             record["exit_precheck_rejected"] = True
             return reason
         return None
@@ -1153,7 +1154,8 @@ class MihomoChecker:
             record = results.get(dedup_key(proxy), {})
             if is_backend(proxy) or not record.get("connected"):
                 continue
-            if self.exit_history is not None and not (record.get('fixed_exit') or record.get('dynamic_exit_passed')):
+            if self.exit_history is not None and not (
+                    record.get('fixed_exit') or record.get('dynamic_exit_passed') or record.get('exit_unverified')):
                 continue
             country = resolved_country(proxy["name"], record)
             if not country_allowed(country, self.included_countries) or not self._front_allowed(proxy, country):
@@ -1165,9 +1167,11 @@ class MihomoChecker:
             scored = apply_history(self.cfg, candidates, results)
             eligible, _ = filter_by_purity(self.cfg, candidates, scored)
         eligible_keys = {dedup_key(p) for p in eligible}
-        if self.exit_history is not None:
+        if self.exit_history is not None and self.cfg.data.get('exit_dedup_enabled', True):
             candidates = [proxy for proxy in eligible if is_racknerd(proxy)]
             candidates.extend(best_per_exit([proxy for proxy in eligible if not is_racknerd(proxy)], results, []))
+        elif self.exit_history is not None:
+            candidates = eligible
 
         def quality(p):
             record = results[dedup_key(p)]

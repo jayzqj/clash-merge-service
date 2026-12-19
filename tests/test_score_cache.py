@@ -422,6 +422,28 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((record["exit_ip"], record["exit_lookup"]), (self.ip, "ipsb"))
         self.assertTrue(record["measured"])
 
+    async def test_optional_preserves_distinct_unverified_nodes_without_entry_suffix(self):
+        self.cfg.data.update(exit_verification='optional', purity_enabled=False, cloudflare_enabled=False,
+                             purity_filter_enabled=False, connectivity_enabled=True)
+        self.samples.side_effect = lambda worker, proxy: []
+        self.trace.return_value = (None, None)
+        report, proxies = await self.full_round([node(), node('JP02', 444)])
+        self.assertEqual(report['exit_unverified_count'], 2)
+        self.assertEqual(len(proxies), 2)
+        self.assertFalse(any('8.8.8.8' in proxy['name'] for proxy in proxies))
+
+    async def test_relaxed_trace_only_obeys_exit_dedup_switch(self):
+        self.cfg.data.update(exit_verification='relaxed', purity_enabled=False, cloudflare_enabled=False,
+                             purity_filter_enabled=False, connectivity_enabled=True)
+        self.samples.side_effect = lambda worker, proxy: []
+        self.trace.return_value = ('1.1.1.1', 'JP')
+        for enabled in (False, True):
+            self.cfg.data['exit_dedup_enabled'] = enabled
+            report, proxies = await self.full_round([node(), node('JP02', 444)])
+            self.assertEqual(report['fixed_exit_kept'], 2)
+            self.assertEqual(report['exit_dedup_removed'], int(enabled))
+            self.assertEqual(len(proxies), 2 - int(enabled))
+
     async def test_missing_regions_use_exit_without_scores(self):
         self.trace.side_effect = lambda proxy, record: (f"8.8.4.{proxy['port'] % 250}", 'JP')
         self.cfg.data.update(purity_enabled=False, cloudflare_enabled=False, cloudflare_ig_enabled=False,

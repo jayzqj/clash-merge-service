@@ -161,6 +161,7 @@ class ExitHistory:
         self.local_ip = local_ipv4()
         self.local_v6 = local_ipv6()
         self.policy = getattr(cfg, 'data', {}).get('exit_policy', 'subnet')
+        self.verification = getattr(cfg, 'data', {}).get('exit_verification', 'strict')
         self.path = cfg.path.parent / 'fixed_exits.json'
         self.entries = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
         if not isinstance(self.entries, dict):
@@ -215,12 +216,33 @@ class ExitHistory:
     def evaluate(self, proxy, record):
         samples = [[public_ip(ip) for ip in row] for row in record.get('exit_samples', [])]
         addresses = {address for row in samples for address in row if address}
+        relaxed = self.verification in ('relaxed', 'optional')
+        if relaxed:
+            for value, urls in record.get('exit_ip_sites', {}).items():
+                if (address := public_ip(value)) and KNOWN_SITES.intersection(urls):
+                    addresses.add(address)
+            if address := public_ip(record.get('trace_ip')):
+                addresses.add(address)
+            for metric in ('cf', 'ig'):
+                if record.get(metric + '_measured') and (address := public_ip(record.get(metric + '_exit_ip'))):
+                    addresses.add(address)
+            if not addresses:
+                return UNKNOWN, []
+            if not is_racknerd(proxy) or record.get('front_key'):
+                addresses.difference_update((self.local_ip, self.local_v6))
+                if not addresses:
+                    return UNKNOWN, []
+            ipv4 = {ip for ip in addresses if ':' not in ip}
+            addresses = ipv4 or addresses
         is_v6 = any(':' in ip for ip in addresses)
         if is_v6 and (self.local_v6 in addresses or any(':' not in ip for ip in addresses)):
             return UNKNOWN, sorted(addresses)
         probes = {address for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip')
                   if (address := public_ip(record.get(field))) and (':' in address) == is_v6}
-        addresses.update(probes)
+        if relaxed:
+            probes.intersection_update(addresses)
+        else:
+            addresses.update(probes)
         previous = self.entries.get(self.identity(proxy))
         local = self.local_ip
         if local in addresses and (len(addresses) > 1 or record.get('front_key')):
@@ -237,7 +259,8 @@ class ExitHistory:
             return CHANGED, observed
         if history and addresses - history and (local in history or local in addresses):
             return UNKNOWN, observed
-        if len(samples) != 2 or sum(first in addresses and second in addresses for first, second in zip(*samples)) < 2:
+        if not relaxed and (len(samples) != 2 or sum(
+                first in addresses and second in addresses for first, second in zip(*samples)) < 2):
             return UNKNOWN, observed
         if history and addresses - history and not allows_rotation(self.policy, history | addresses):
             return CHANGED, sorted(history | addresses)
@@ -267,6 +290,13 @@ class ExitHistory:
             record['observed_ips'] = observed
             if record.get('exit_only'):
                 record['connected'] = reason is None
+            if (reason == UNKNOWN and self.verification == 'optional' and not observed
+                    and record.get('connected') and not record.get('connectivity_skipped')
+                    and not record.get('exit_only') and not any(ip for row in samples for ip in row)
+                    and not current and not record.get('trace_ip')):
+                record['exit_unverified'] = True
+                record.pop('exit_ip', None)
+                continue
             if reason:
                 record['exit_rejection'] = reason
             else:
@@ -319,7 +349,8 @@ def quality(record):
 
 def best_per_exit(proxies, records, rejected):
     def group(proxy):
-        return records[dedup_key(proxy)]['exit_ip'], proxy['type'].lower()
+        key = dedup_key(proxy)
+        return records[key].get('exit_ip') or key, proxy['type'].lower()
 
     winners = {}
     for proxy in proxies:

@@ -12,7 +12,7 @@ export type SettingsPage = 'detection' | 'rules' | 'system'
 
 const samplingFields = ['connectivity_url', 'connectivity_timeout_ms', 'connectivity_rounds', 'purity_delay_screen', 'connectivity_batch_size'] as const
 const groups = {
-  connectivity: ['connectivity_enabled', 'exit_policy', ...samplingFields,
+  connectivity: ['connectivity_enabled', 'exit_verification', 'exit_policy', 'exit_dedup_enabled', ...samplingFields,
     'included_countries', 'excluded_protocols', 'connectivity_skip_keywords'],
   purity: ['purity_enabled', 'purity_filter_enabled', 'purity_threshold', 'purity_workers'],
   risk: ['cloudflare_enabled', 'cloudflare_ig_enabled'],
@@ -46,6 +46,8 @@ export function updateSettings(config: Config, discard?: SettingsPage) {
     ...config,
     connectivity_enabled: config.connectivity_enabled ?? true,
     exit_policy: config.exit_policy ?? 'subnet',
+    exit_verification: config.exit_verification ?? 'strict',
+    exit_dedup_enabled: config.exit_dedup_enabled ?? true,
     front_scope: config.front_scope ?? 'all',
     front_countries: [...(config.front_countries ?? [])],
     front_keywords: (config.front_keywords ?? []).join('，'),
@@ -83,6 +85,9 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
     body[key] = typeof value === 'string' ? value.trim() : value
   }
   if (page === 'detection') {
+    if (draft.exit_verification === 'optional' && !draft.connectivity_enabled) {
+      throw new FieldError('connectivity_enabled', '不强制出口验证时必须开启独立连通性检测。')
+    }
     const fronts = [...new Set(draft.front_keywords.split(/[,，]/).map(word => word.trim().toLowerCase()).filter(Boolean))]
     if (draft.front_scope === 'keyword' && !fronts.length) {
       throw new FieldError('front_keywords', '请填写至少一个前置关键字。')

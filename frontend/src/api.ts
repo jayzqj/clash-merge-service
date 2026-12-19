@@ -34,6 +34,8 @@ export interface Config {
   check_front_enabled: boolean
   connectivity_enabled: boolean
   exit_policy: 'fixed' | 'subnet' | 'any'
+  exit_verification: 'strict' | 'relaxed' | 'optional'
+  exit_dedup_enabled: boolean
   connectivity_url: string
   connectivity_timeout_ms: number
   connectivity_rounds: number
@@ -143,6 +145,10 @@ export interface Report {
   connectivity_passed?: number
   exit_history_kept?: number
   fixed_exit_kept?: number
+  exit_verification?: Config['exit_verification']
+  exit_policy?: Config['exit_policy']
+  exit_dedup_enabled?: boolean
+  exit_unverified_count?: number
   exit_dedup_kept?: number
   rejection_counts?: Record<string, number>
   review_id?: string

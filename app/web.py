@@ -697,6 +697,8 @@ class SettingsIn(BaseModel):
     linuxdo_purity_threshold: float | None = Field(default=None, ge=0, le=100, strict=True)
     connectivity_enabled: bool | None = Field(default=None, strict=True)
     exit_policy: Literal['fixed', 'subnet', 'any'] | None = None
+    exit_verification: Literal['strict', 'relaxed', 'optional'] | None = None
+    exit_dedup_enabled: bool | None = Field(default=None, strict=True)
     connectivity_url: str | None = Field(default=None, max_length=_MAX_URL)
     connectivity_timeout_ms: int | None = None
     connectivity_rounds: int | None = Field(default=None, strict=True)
@@ -817,7 +819,8 @@ async def api_put_config(body: SettingsIn, request: Request,
     if body.fetch_proxy_url is not None:
         data["fetch_proxy_url"] = body.fetch_proxy_url.strip()
     for key in ("fetch_direct_fallback", "min_nodes_per_subscription", "linuxdo_purity_threshold",
-                "exit_policy", "connectivity_enabled", "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds",
+                "exit_policy", "exit_verification", "exit_dedup_enabled", "connectivity_enabled",
+                "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds",
                 "connectivity_batch_size", "excluded_protocols", "front_scope"):
         if getattr(body, key) is not None:
             data[key] = getattr(body, key)

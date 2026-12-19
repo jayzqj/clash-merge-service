@@ -40,6 +40,8 @@ async def append_ipv4_names(doc, records):
 
     async def address(p):
         rec = records.get(dedup_key(p), {})
+        if rec.get('exit_unverified'):
+            return None
         # A current measured exit is more informative than a CDN entry address.
         value = public_ip(rec.get('exit_ip')) or ipv4(rec.get('exit_ip'))
         value = value or ipv4(expected_ip(p)) or ipv4(p.get("server"))
