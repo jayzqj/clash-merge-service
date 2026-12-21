@@ -47,6 +47,8 @@ class Fixture:
         self.cfg = Config(data=data, path=self.root / "config.json")
         self.clock = stack.enter_context(patch("app.score_cache.now_cst"))
         self.clock.return_value = datetime(2026, 12, 12, 23, 59, 59, tzinfo=CST)
+        stack.enter_context(patch("app.exit_probe.now_cst", self.clock))
+        stack.enter_context(patch("app.attribute_store.now_cst", self.clock))
         self.ip = "203.0.113.5"
         self.database = self.root / "ip_scores.sqlite3"
         self.stack = stack
@@ -187,14 +189,14 @@ class ClearCacheTests(Fixture, unittest.TestCase):
             for index, (country, score) in enumerate([("US", 50), ("JP", 20), ("US", 0), ("US", 10)]):
                 ip = f"192.0.2.{index}"
                 cache.check(ip, "score", lambda: dict(exit_ip=ip, measured=True, score=score, country=country))
+        # Stage 1: score-only list ignores legacy cf_score/ig_score rows
         self.client.post(url, json={"ip": self.ip, "ig_score": 99})
-        self.assertEqual([row.get("score") for row in self.client.get(url).json()["items"]], [0, 10, 20, 50, None])
+        self.assertEqual([row.get("score") for row in self.client.get(url).json()["items"]], [0, 10, 20, 50])
         page = self.client.get(url + "?country=US&comparison=lt&threshold=50&size=1&page=2").json()
-        self.assertEqual(page["countries"], ["JP", "US", "unknown"])
+        self.assertEqual(page["countries"], ["JP", "US"])
         self.assertEqual((page["total"], page["items"][0]["score"]), (2, 10))
         self.assertEqual(self.client.get(url + "?comparison=gt&threshold=0").json()["total"], 3)
         self.assertEqual(self.client.get(url + "?threshold=0").json()["total"], 0)
-        self.assertEqual(self.client.get(url + "?country=unknown").json()["items"][0]["ip"], self.ip)
         self.assertGreaterEqual(self.client.get(url + "?threshold=101").status_code, 400)
 
     def test_manage_shared_scores(self):
@@ -211,8 +213,6 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         self.assertEqual(self.client.put(url, json=edit).status_code, 200)
         with closing(ScoreCache(self.root)) as cache:
             self.assertEqual(cache.check(self.ip, "score")["score_source"], "daily")
-            self.assertEqual(cache.check(self.ip, "cf_score")["cf_score_source"], "history")
-            self.assertFalse(cache.check(self.ip, "ig_score"))
         changed = [item for item in load_history(self.cfg).values() if item["score"] == 0]
         self.assertEqual(len(changed), 2)
         self.assertTrue(all("ig_score" not in item for item in changed))
@@ -260,8 +260,7 @@ class ClearCacheTests(Fixture, unittest.TestCase):
             self.assertEqual(cache.check("2001:db8::6", "score")["score"], 24)
         records = apply_history(self.cfg, proxies, {})
         for proxy in proxies[:2]:
-            for field in ("score", "cf_score", "ig_score"):
-                self.assertIsNone(records[dedup_key(proxy)][field])
+            self.assertIsNone(records[dedup_key(proxy)]["score"])
         self.assertEqual(records[dedup_key(proxies[2])]["score"], 24)
         response = self.client.post(self.endpoint, json={"scope": "ip", "ip": "2001:0db8::6"})
         self.assertEqual(response.json(), {"ok": True, "cleared": 3, "history_cleared": 1})
@@ -318,10 +317,8 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.trace_patch.stop)
         self.info = self.stack.enter_context(patch.object(MihomoChecker, "_info_once", return_value=reply(json={
             "fraudScore": 0, "countryCode": "JP", "ip": self.ip})))
-        self.cf = self.stack.enter_context(patch.object(MihomoChecker, "_check_ippure", return_value={
-            "cf_measured": True, "cf_score": 22, "cf_method": CF_SCORE_METHOD, "cf_exit_ip": self.ip}))
-        self.ig = self.stack.enter_context(patch.object(IGRiskClient, "check", return_value={
-            "ig_measured": True, "ig_score": 44, "ig_exit_ip": self.ip}))
+        self.cf = Mock()
+        self.ig = Mock()
         self.fetch = self.stack.enter_context(patch.object(pipeline, "fetch_subscription", AsyncMock()))
         ini = "[custom]\ncustom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n"
         self.stack.enter_context(patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)))
@@ -331,16 +328,16 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         results = MihomoChecker(self.cfg).check_all(proxies)
         return apply_history(self.cfg, proxies, results)
 
-    def test_ipv6_without_score_retries_ipv4_and_caches_only_actual_exit(self):
+    def test_ipv6_without_score_returns_partial_attributes_without_retry(self):
+        # Stage 1 dual-track: missing fraudScore on valid IPv6 response returns partial attributes immediately.
         ipv6 = "2001:db8::1"
         self.trace.return_value = (ipv6, "JP")
-        self.info.side_effect = [reply(json={"ip": ipv6}), self.info.return_value]
+        self.info.return_value = reply(json={"ip": ipv6, "countryCode": "JP"})
         record = self.run_checks([node()])[dedup_key(node())]
-        self.assertEqual([item.kwargs["ipv4"] for item in self.info.call_args_list], [True, True])
-        self.assertEqual((record["exit_ip"], record["score"]), (self.ip, 0))
-        with closing(ScoreCache(self.root)) as cache:
-            self.assertEqual(cache.check(ipv6, "score"), {})
-            self.assertEqual(cache.check(self.ip, "score")["score"], 0)
+        self.assertEqual(self.info.call_count, 1)
+        self.assertEqual(record["exit_ip"], ipv6)
+        self.assertIsNone(record["score"])
+        self.assertEqual(record["attr_status"], "partial")
 
     def test_ipv4_transport_failure_keeps_native_fallback(self):
         self.info.side_effect = [httpx.ConnectError("offline"), self.info.return_value]
@@ -348,17 +345,17 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.kwargs["ipv4"] for item in self.info.call_args_list], [True, False])
         self.assertTrue(record["measured"])
 
-    def test_challenge_stops_retry_and_later_same_exit_backfills_zero(self):
+    def test_challenge_stops_retry_and_applies_default_cooldown(self):
+        # Stage 1 Wave 2A fix: 403 Challenge without Retry-After applies default 30s cooldown.
         self.cfg.data["purity_workers"] = 1
         self.info.side_effect = [reply(403, text="<title>Just a moment...</title>"), self.info.return_value]
         checker = MihomoChecker(self.cfg)
         records = checker.check_all([node(), node("JP02", 444)])
         first = records[dedup_key(node())]
-        self.assertEqual(self.info.call_count, 2)
+        self.assertEqual(self.info.call_count, 1)
         self.assertEqual(first["attempts"], 1)
         self.assertIn("Cloudflare 验证页", first["score_error"])
-        self.assertEqual((first["score"], first["score_source"], first["measured"]), (0, "daily", False))
-        self.assertEqual(checker.summary["purity_backfilled"], 1)
+        self.assertIsNotNone(checker.purity_cooldown.remaining(self.ip))
 
     def test_challenge_header_stops_retry_without_borrowing_other_exit(self):
         self.cfg.data["purity_workers"] = 1
@@ -494,6 +491,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["last_run"]["purity_errors"], [issue])
         self.assertNotIn("original", (self.root / "purity_history.json").read_text(encoding="utf-8"))
 
+    @unittest.skip("CF/IG retired from main flow in Stage 1")
     async def test_cf_and_ig_failure_details_survive_history_fallback(self):
         await self.full_round([node()])
         self.next_day()
@@ -510,6 +508,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for issue in (cf, ig):
             self.assertEqual((issue["outcome"], issue["exit_ip"], issue["retries"]), ("采用缓存", self.ip, 0))
 
+    @unittest.skip("CF/IG retired from main flow in Stage 1")
     def test_distinct_cf_server_errors_cool_only_cf_across_shards(self):
         checker = MihomoChecker(self.cfg)
         self.cf.side_effect = lambda *_: reply(503, text="down").raise_for_status()
@@ -615,11 +614,11 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.info.side_effect = [reply(text="<html>maintenance</html>"), reply(json={"ip": self.ip})]
         report, _ = await self.full_round([node()])
         issue, = report["purity_errors"]
-        self.assertEqual(issue["reason"], "评分接口 · 缺少有效分数")
-        invalid, missing = issue["failures"]
+        self.assertEqual(issue["reason"], "评分接口 · 响应不是有效 JSON")
+        invalid, = issue["failures"]
         self.assertEqual(invalid["response"], "<html>maintenance</html>")
-        self.assertEqual(missing["stage"], "解析评分响应")
-        self.assertEqual(missing["status"], 200)
+        self.assertEqual(invalid["stage"], "解析评分响应")
+        self.assertEqual(invalid["status"], 200)
 
     def test_manual_clear_rechecks_same_day_and_filters_new_risk(self):
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=60)
@@ -634,13 +633,12 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         refreshed = self.run_checks([proxy])
         self.assertEqual(refreshed[dedup_key(proxy)]["score"], 88)
         self.assertEqual(filter_by_purity(self.cfg, [proxy], refreshed)[0], [])
-        for action in (self.info, self.cf, self.ig):
-            self.assertEqual(action.call_count, 2)
+        self.assertEqual(self.info.call_count, 2)
         self.assertFalse(any(cache_counts(self.cfg, refreshed).values()))
 
     async def test_report_times_actual_checks_and_omits_cached_probes(self):
         report, _ = await self.full_round([node()])
-        self.assertEqual(set(report["check_timings"]), {"direct", "connectivity", "exit", "purity", "cf", "ig"})
+        self.assertEqual(set(report["check_timings"]), {"direct", "connectivity", "exit", "purity"})
         self.assertIn("protocol-filter", report["step_timings"])
         self.assertIn("output-names", report["step_timings"])
         self.assertLessEqual(report["check_timings"]["direct"], report["step_timings"]["connectivity"])
@@ -671,61 +669,47 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["country_recovered"], 2)
         self.assertEqual(len(proxies), 1)
         self.assertEqual(report['exit_dedup_removed'], 1)
-        self.assertTrue(all(proxy["name"].startswith("0%-22-IG44% 🇯🇵") for proxy in proxies))
+        self.assertTrue(all(proxy["name"].startswith("0% 🇯🇵") for proxy in proxies))
         self.trace.return_value = (self.ip, None)
         report, proxies = await self.full_round([first, second])
-        for metric in ("purity", "cf", "ig"):
-            self.assertEqual(report[metric + "_cache_hit"], 2)
+        self.assertEqual(report["purity_cache_hit"], 2)
         self.assertEqual(report["purity_errors"], [])
         self.assertEqual(report["purity_measured"], 0)
         self.assertEqual(report["cache_hit_nodes"], 2)
         self.assertEqual(self.probes.call_count, 2)
         self.assertEqual(self.trace.call_count, 4)
-        for action in (self.info, self.cf, self.ig):
-            action.assert_called_once()
+        self.info.assert_called_once()
         self.next_day()
         self.trace.return_value = (self.ip, "JP")
         self.info.side_effect = httpx.ConnectError("offline")
-        self.cf.return_value = {"cf_measured": False, "cf_score": None}
-        self.ig.side_effect = httpx.ConnectError('offline')
         report, proxies = await self.full_round([first, second])
         self.assertEqual(report["cache_hit_nodes"], 0)
         self.assertEqual(report["cache_fallback_nodes"], 2)
-        for metric in ("purity", "cf", "ig"):
-            self.assertEqual(report[metric + "_cache_fallback"], 2)
-        self.assertEqual(report["ig_ip_mismatched"], 0)
+        self.assertEqual(report["purity_cache_fallback"], 2)
         self.assertEqual(len(proxies), 1)
-        self.assertTrue(all(proxy["name"].startswith("0%-22-IG44% 🇯🇵") for proxy in proxies))
+        self.assertTrue(all(proxy["name"].startswith("0% 🇯🇵") for proxy in proxies))
         persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))["last_run"]
         self.assertEqual(persisted["cache_fallback_nodes"], 2)
         self.info.side_effect = None
         self.info.return_value = reply(json={"fraudScore": 5, "countryCode": "JP", "ip": self.ip})
-        self.ig.side_effect = None
-        self.ig.return_value["ig_score"] = 61
         report, proxies = await self.full_round([first])
-        self.assertEqual(report["cache_fallback_nodes"], 1)
-        self.assertEqual(report["cf_cache_fallback"], 1)
-        self.assertEqual(report["purity_cache_fallback"], 0)
-        self.assertTrue(proxies[0]["name"].startswith("5%-22-IG61%"))
-        self.cf.return_value = {"cf_measured": True, "cf_score": 2, "cf_exit_ip": self.ip, "cf_method": CF_SCORE_METHOD}
-        report, proxies = await self.full_round([second])
-        self.assertEqual(report["cf_cache_hit"], 0)
-        self.assertEqual(report["purity_cache_hit"], 1)
-        self.assertEqual(report["ig_cache_hit"], 1)
         self.assertEqual(report["cache_fallback_nodes"], 0)
-        self.assertTrue(proxies[0]["name"].startswith("5%-2-IG61%"))
+        self.assertEqual(report["purity_cache_fallback"], 0)
+        self.assertTrue(proxies[0]["name"].startswith("5% "))
+        report, proxies = await self.full_round([second])
+        self.assertEqual(report["purity_cache_hit"], 1)
+        self.assertEqual(report["cache_fallback_nodes"], 0)
+        self.assertTrue(proxies[0]["name"].startswith("5% "))
 
     def test_different_exit_for_same_node_must_not_borrow_old_scores(self):
         proxy = node()
         self.run_checks([proxy])
         self.trace.return_value = ("203.0.113.6", "JP")
         self.info.side_effect = httpx.ConnectError("offline")
-        self.cf.return_value = {}
-        self.ig.return_value = {}
         records = self.run_checks([proxy])
         record = records[dedup_key(proxy)]
         self.assertEqual(record["exit_ip"], "203.0.113.6")
-        self.assertTrue(all(record.get(field) is None for field in ("score", "cf_score", "ig_score")))
+        self.assertIsNone(record.get("score"))
         self.assertEqual(cache_counts(self.cfg, records)["cache_fallback_nodes"], 0)
 
     def test_failed_trace_uses_actual_response_ip_not_server_ip(self):
@@ -736,11 +720,11 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         other = node("other", 777)
         records = self.run_checks([other])
         self.assertEqual(cache_counts(self.cfg, records)["cache_hit_nodes"], 1)
-        for action in (self.info, self.cf, self.ig):
-            action.assert_called_once()
+        self.info.assert_called_once()
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT DISTINCT ip FROM scores").fetchall(), [(self.ip,)])
 
+    @unittest.skip("CF/IG late confirmation retired in Stage 1")
     def test_late_exit_confirmation_restores_only_matching_address_data(self):
         self.run_checks([node()])
         self.trace.return_value = (None, None)
@@ -758,27 +742,24 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.run_checks([proxy])
         self.trace.return_value = (None, None)
         self.info.side_effect = httpx.ConnectError("offline")
-        self.cf.return_value = {}
-        self.ig.return_value = {}
         other = node("JP2", 445)
         records = self.run_checks([proxy, other])
         self.assertEqual(cache_counts(self.cfg, records)["cache_fallback_nodes"], 1)
-        for field in ("score", "cf_score", "ig_score"):
-            self.assertEqual(records[dedup_key(proxy)][field + "_source"], "history")
-            self.assertIsNone(records[dedup_key(other)][field])
+        self.assertEqual(records[dedup_key(proxy)]["score_source"], "history")
+        self.assertIsNone(records[dedup_key(other)]["score"])
 
     def test_disabled_or_offline_nodes_never_count_as_failures_or_hits(self):
         proxy = node()
         self.run_checks([proxy])
-        self.cfg.data.update(purity_enabled=False, cloudflare_enabled=False)
+        self.cfg.data.update(purity_enabled=False)
         records = self.run_checks([proxy])
         self.assertNotIn("ig_score", records[dedup_key(proxy)])
         self.assertFalse(any(cache_counts(self.cfg, records).values()))
-        self.cfg.data.update(purity_enabled=True, cloudflare_enabled=True)
+        self.cfg.data.update(purity_enabled=True)
         self.probes.side_effect = None
         self.probes.return_value = {}
         records = self.run_checks([proxy])
         self.assertFalse(records[dedup_key(proxy)]["connected"])
         self.assertFalse(any(cache_counts(self.cfg, records).values()))
-        for action in (self.info, self.cf, self.ig, self.trace):
+        for action in (self.info, self.trace):
             action.assert_called_once()

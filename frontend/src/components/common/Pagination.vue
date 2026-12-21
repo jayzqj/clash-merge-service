@@ -6,7 +6,7 @@ defineEmits<{ 'update:page': [value: number] }>()
 const pages = computed(() => Math.max(1, Math.ceil(props.total / props.pageSize)))
 </script>
 <template>
-  <div class="flex items-center justify-between gap-3 text-sm text-gray-500">
+  <div class="flex items-center justify-between gap-3 text-sm tabular text-[var(--muted)]">
     <span>共 {{ total }} 条</span>
     <div class="flex items-center gap-3">
       <button

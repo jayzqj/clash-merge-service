@@ -10,7 +10,6 @@ def test_shared_login():
     origin = "https://xiuyuan.9527653.xyz"
     client = TestClient(web.app, base_url=origin, follow_redirects=False)
     with patch.object(web.runtime, "public_base", return_value=origin), \
-            patch.object(web.runtime, "desktop_mode", return_value=False), \
             patch.object(web.httpx, "post") as post, \
             patch.object(web, "_subscription_api_token", return_value="private"):
         assert client.get("/admin").headers["location"] == web.CHECKIN + "/login?site=clash"

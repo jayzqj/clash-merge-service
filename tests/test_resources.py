@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import patch
 
 from app.resources import GIB, recommend_workers
-from app.runtime import desktop_data_dir
 
 
 class ResourceTests(unittest.TestCase):
@@ -23,12 +22,6 @@ class ResourceTests(unittest.TestCase):
     def test_bounds_and_single_cpu(self):
         self.assertEqual(recommend_workers(64 * GIB, 128 * GIB, 64, 0)["recommended_workers"], 8)
         self.assertEqual(recommend_workers(4 * GIB, 8 * GIB, 1, 100)["recommended_workers"], 1)
-
-    def test_default_data_directory_is_on_d_drive(self):
-        with patch.dict(os.environ):
-            os.environ.pop("CLASH_MERGE_DATA_DIR", None)
-            self.assertEqual(str(desktop_data_dir()).replace("\\", "/"), "D:/ClashMerge")
-
 
 if __name__ == "__main__":
     unittest.main()

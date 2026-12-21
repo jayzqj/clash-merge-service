@@ -56,17 +56,18 @@ from pathlib import Path
 import yaml
 
 from app import converter as converter_mod
+from app.attribute_filter import add_attribute_group, filter_by_attributes
 from app.availability import load_availability, update_availability
 from app.connectivity import (ensure_ipv6_entries, filter_connected,
                               retain_chain_dependencies, pin_tested_chains)
 from app.config import Config
 from app.converter import apply_exclude, parse_ini
+from app.decision_store import DecisionRecorder
 from app.dialer import (CURRENT_FRONT_KEYWORD, fill_backend_groups, front_group_from_ini,
                         inject_dialer, is_backend, is_http, is_static, is_udp)
 from app.fetcher import FetchError, fetch_subscription, fetch_text, make_client
-from app.groups import (add_low_purity_group, fill_current_front_groups,
-                        fill_linuxdo_group, tested_fronts)
-from app.merge import (dedup_key, filter_by_country, internal_server, merge_proxies, prefix_purity_names,
+from app.groups import add_low_purity_group, tested_fronts, fill_current_front_groups
+from app.merge import (config_id, dedup_key, filter_by_country, internal_server, merge_proxies, prefix_purity_names,
                        sort_by_purity, unique_name)
 from app.mihomo_yaml import dump_mihomo
 from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc,
@@ -106,6 +107,45 @@ def _wake_event() -> asyncio.Event:
     if _wake is None:
         _wake = asyncio.Event()
     return _wake
+
+
+_STAGE_MAP = {
+    "地区初筛": "country_initial",
+    "内网地址": "internal_server",
+    "配置重复": "dedup",
+    "关键词初筛": "prefilter",
+    "协议过滤": "protocol_filter",
+    "提前结束未检测": "early_finish",
+    "历史动态出口预排除": "exit_history",
+    "连通性失败": "connectivity",
+    DYNAMIC: "fixed_exit",
+    CHANGED: "fixed_exit",
+    UNKNOWN: "fixed_exit",
+    "地区复核": "country_review",
+    "纯净度过滤": "purity_filter",
+    "出口属性筛选": "attribute_filter",
+    "改名后关键词": "renamed_filter",
+    "前置失效": "chain_filter",
+    DUPLICATE: "exit_dedup",
+}
+
+
+def _publish_version(out_path: Path) -> str | None:
+    try:
+        if out_path.exists():
+            return hashlib.sha256(out_path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
+    return None
+
+
+def _assigned_groups_by_name(doc: dict) -> dict[str, list[str]]:
+    mapping: dict[str, list[str]] = {}
+    for group in doc.get("proxy-groups") or []:
+        gname = str(group.get("name", ""))
+        for member in group.get("proxies") or []:
+            mapping.setdefault(str(member), []).append(gname)
+    return mapping
 
 
 def _now_cst() -> str:
@@ -226,7 +266,7 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
     report["guard_previous_proxies"] = prev
     intentional = sum(report.get(key, 0) for key in (
         "country_excluded", "protocol_excluded", "connectivity_excluded", "country_review_excluded",
-        "purity_filter_excluded", "renamed_keyword_excluded", "chain_dependency_excluded",
+        "purity_filter_excluded", "attribute_filter_excluded", "renamed_keyword_excluded", "chain_dependency_excluded",
         "exit_history_skipped", "fixed_exit_excluded", "exit_dedup_removed"))
     if not new and (report.get('fixed_exit_excluded') or report.get('exit_history_skipped')):
         raise FetchError('guard', '出口筛选后无可发布节点，已保留原订阅')
@@ -242,6 +282,23 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
             "guard", f"new output has {new} proxies vs {prev} published "
             f"(< {int(GUARD_MIN_RATIO * 100)}%), not publishing — "
             "keep the last good file; check the sources")
+    # Protect non-empty previous 🎯 纯净优选 group from unexpectedly collapsing to REJECT.
+    if (cfg.data.get("purity_enabled", True)
+            and cfg.purity_attr_mode != "exit_only"
+            and not report.get("purity_filter_excluded")
+            and not report.get("attribute_filter_excluded")
+            and Path(cfg.output_path).exists()):
+        try:
+            prev_doc = yaml.safe_load(Path(cfg.output_path).read_text(encoding="utf-8")) or {}
+            prev_lp = next((g for g in prev_doc.get("proxy-groups") or [] if g.get("name") == "🎯 纯净优选"), None)
+            new_lp = next((g for g in doc.get("proxy-groups") or [] if g.get("name") == "🎯 纯净优选"), None)
+            prev_members = [m for m in (prev_lp or {}).get("proxies") or [] if m != "REJECT"]
+            new_members = [m for m in (new_lp or {}).get("proxies") or [] if m != "REJECT"]
+            if prev_members and new_lp is not None and not new_members and new > 0:
+                report["low_purity_group_collapsed_warning"] = True
+                log.warning("guard: 🎯 纯净优选 collapsed from %d members to REJECT", len(prev_members))
+        except Exception:  # noqa: BLE001 - advisory check on old file
+            pass
 
 
 def include_racknerd(doc, nodes, report, records=None):
@@ -349,9 +406,6 @@ async def _write_output(cfg: Config, doc: dict) -> None:
         try:
             res = await asyncio.to_thread(_validate)
         except FileNotFoundError:
-            from app.runtime import desktop_mode
-            if desktop_mode():
-                raise FetchError("validate", "检测内核缺失，请重新完整解压 Windows 发布包")
             log.warning("pipeline: mihomo binary %r not found, "
                         "skipping -t validation", mihomo_bin)
         except subprocess.TimeoutExpired as exc:
@@ -402,6 +456,8 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
     state.progress = RunProgress()
     state.progress.update(phase="重新应用规则")
     step_timer = StepTimer()
+    recorder = DecisionRecorder(cfg, kind="reapply")
+    publish_ver: str | None = None
     step = "load"
     step_timer.start(step)
     try:
@@ -427,7 +483,11 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
             ini = parse_ini(ini_text)
             records = published_scores(cfg, proxies)
             stripped = [dict(proxy, name=strip_score_prefix(proxy["name"])) for proxy in proxies]
-            renamed, stats = prefix_purity_names(stripped, records, settings=cfg.data,
+            prefix_settings = (
+                {**cfg.data, "purity_enabled": False}
+                if cfg.purity_attr_mode == "exit_only" else cfg.data
+            )
+            renamed, stats = prefix_purity_names(stripped, records, settings=prefix_settings,
                                                   reserved={group.name for group in ini.groups})
             report.update(stats)
             mapping = {old["name"]: new["name"] for old, new in zip(proxies, renamed)}
@@ -449,10 +509,23 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
 
         step = "low-purity-group"
         step_timer.start(step)
-        scores = {proxy["name"]: records[dedup_key(proxy)].get("score") for proxy in doc["proxies"]}
+        scores = (
+            {} if cfg.purity_attr_mode == "exit_only"
+            else {proxy["name"]: records[dedup_key(proxy)].get("score") for proxy in doc["proxies"]}
+        )
         report.update(add_low_purity_group(doc, doc["proxies"], scores))
-        report.update(fill_linuxdo_group(doc, doc["proxies"], scores,
-                                         cfg.linuxdo_purity_threshold))
+        if cfg.purity_attr_mode == "dual_track" and cfg.data.get("attribute_group_enabled", False):
+            from app.attribute_store import get_attributes_for_ip
+            attr_by_name: dict[str, dict] = {}
+            for proxy in doc["proxies"]:
+                rec = records.get(dedup_key(proxy), {})
+                name = str(proxy.get("name", ""))
+                tail = name.rsplit(" ", 1)[-1] if " " in name else ""
+                exact_ip = public_ip(rec.get("exit_ip")) or public_ip(tail)
+                saved_attr = get_attributes_for_ip(cfg.path.parent, exact_ip) if exact_ip else None
+                if saved_attr and saved_attr.get("status") in ("valid", "partial"):
+                    attr_by_name[name] = saved_attr
+            report.update(add_attribute_group(doc, doc["proxies"], attr_by_name, cfg))
         report.update(fill_current_front_groups(doc, ini, fronts))
         report["backend_groups_filled"] = fill_backend_groups(doc, doc["proxies"])
         report.update(bind_front_group(doc, front_group, fronts))
@@ -472,6 +545,11 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         report["ok"] = True
         report["duration_seconds"] = round(time.time() - started, 1)
         report["finished_at"] = _now_cst()
+        publish_ver = _publish_version(out_path)
+        groups_by_name = _assigned_groups_by_name(doc)
+        for p in doc.get("proxies", []):
+            rec = records.get(dedup_key(p), {})
+            recorder.record_winner(p, rec, assigned_groups=groups_by_name.get(str(p.get("name", "")), []))
     except FetchError as e:
         report.update({"ok": False, "failed_step": e.step,
                        "error": e.reason, "finished_at": _now_cst(),
@@ -485,6 +563,7 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
     finally:
         step_timer.finish()
         report["step_timings"] = step_timer.snapshot()
+        recorder.flush(report, ok=bool(report.get("ok")), publish_version=publish_ver)
         state.running = False
         state.lock.release()
         state.last_run = report
@@ -522,6 +601,13 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     "purity_filter_enabled": cfg.data.get("purity_filter_enabled", False),
                     "purity_threshold": cfg.data.get("purity_threshold", 15)}
     step_timer = StepTimer()
+    run_kind = "exit_only" if cfg.purity_attr_mode == "exit_only" else "full"
+    recorder = DecisionRecorder(cfg, kind=run_kind, mode=cfg.purity_attr_mode)
+    publish_ver: str | None = None
+    exit_decisions: dict[str, dict] = {}
+    precheck_chain_cids: set[str] = set()
+    purity_ref: dict = {}
+    prev_winners = recorder.previous_winners()
     step = "country-filter"
     step_timer.start(step)
     try:
@@ -577,19 +663,29 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             # URL, may legitimately point at this box (e.g. a local proxy on
             # Windows); only remote providers' nodes are checked.
             from app.fetcher import internal_host
+            from app.mcii import fingerprint as mcii_fingerprint
             from app.node_links import is_node_source
             import httpx as _httpx
             trusted = set()
+            source_meta: dict[str, dict] = {}
             for s in subs:
+                sid = s.get("id", "?")
                 url = s.get("url", "")
+                if mcii_fingerprint(url):
+                    source_meta[sid] = {"source_type": "mcii", "source_origin": "upstream_mcii"}
+                elif is_node_source(url):
+                    source_meta[sid] = {"source_type": "nodes", "source_origin": "local_measured"}
+                else:
+                    source_meta[sid] = {"source_type": "subscription", "source_origin": "local_measured"}
                 try:
                     local = is_node_source(url) or internal_host(_httpx.URL(url).host)
                 except Exception:  # noqa: BLE001 - unparsable: treat as remote
                     local = False
                 if local:
-                    trusted.add(s.get("id", "?"))
+                    trusted.add(sid)
             source_ids = {}
             racknerd = [proxy for _, nodes in fetched for proxy in nodes if is_racknerd(proxy)]
+            recorder.record_source_refs(fetched, source_meta=source_meta)
             fetched = [(source, [proxy for proxy in nodes if not is_racknerd(proxy)]) for source, nodes in fetched]
             merged, mstats = merge_proxies(fetched, trusted=trusted, included_countries=included_countries,
                                           source_ids=source_ids, review=review)
@@ -659,8 +755,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             checker.custom_front_key = custom_front_key
             checker.exit_history = ExitHistory(cfg)
             checker.purity_cooldown = state.purity_cooldown
-            checker.cf_cooldown = state.cf_cooldown
-            checker.ig_client.cooldown = state.ig_cooldown
+            checker.prev_winners = prev_winners
             checker.progress = state.progress.update
             checker.finish_requested = state.progress.finish_requested
             try:
@@ -693,18 +788,20 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step_timer.start(step)
             purity = apply_history(cfg, to_test + [proxy for proxy in front_probes if dedup_key(proxy) in purity],
                                    purity, source_ids)
+            purity_ref = purity
+            for p in to_test + [proxy for proxy in front_probes if dedup_key(proxy) in purity]:
+                rec = purity.get(dedup_key(p))
+                if rec:
+                    fk = rec.get("front_key")
+                    front_chain = [hashlib.sha256(fk.encode("utf-8")).hexdigest()] if isinstance(fk, str) and fk else []
+                    recorder.record_probe(p, rec, front_chain_cids=front_chain)
             report.update(cache_counts(cfg, purity))
             measured = sum(1 for r in purity.values() if r.get("measured"))
             report["purity_measured"] = measured
             report["purity_unscored_connected"] = sum(1 for r in purity.values()
                                                       if r.get("connected") and r.get("score") is None)
-            for metric in ("purity", "cf", "ig"):
-                report[metric + "_errors"] = score_issues(to_test, purity, metric)
+            report["purity_errors"] = score_issues(to_test, purity, "purity")
             report["purity_unmeasured"] = sum(record.get("score") is None for record in purity.values())
-            for metric, field in (("cloudflare", "cf_score"), ("ig", "ig_score")):
-                report[metric + "_unmeasured"] = sum(
-                    bool(record.get("connected")) and not record.get("country_rejected") and record.get(field) is None
-                    for record in purity.values())
             report["purity_mismatched_exit_ip"] = sum(
                 1 for r in purity.values()
                 if r.get("measured") and r.get("match") is False)
@@ -713,7 +810,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             candidates = [proxy for proxy in to_test if not purity[dedup_key(proxy)].get("exit_history_skipped")]
             if len(candidates) < len(to_test):
                 rejected['历史动态出口预排除'] = review.removed('历史动态出口预排除', to_test, candidates)
-                report["exit_history_kept"] = len(candidates)
+            report["exit_history_kept"] = len(candidates)
             kept = candidates
             if cfg.connectivity_enabled:
                 records = load_availability(cfg)
@@ -760,6 +857,14 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             rejected['纯净度过滤'] = review.removed('纯净度过滤', before, kept)
             report.update(filter_stats)
 
+            step = "attribute-filter"
+            step_timer.start(step)
+            before = kept
+            kept, attr_filter_stats = filter_by_attributes(cfg, kept, purity)
+            if attr_filter_stats.get("attribute_filter_active"):
+                rejected['出口属性筛选'] = review.removed('出口属性筛选', before, kept)
+            report.update(attr_filter_stats)
+
             step = "normalize-names"
             step_timer.start(step)
             for proxy in kept:
@@ -779,17 +884,31 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 record = purity[dedup_key(proxy)]
                 proxy['name'] = normalize_name(racknerd_name(proxy['name'], record.get('country')), record.get('country'))
                 racknerd.remove(next(node for node in racknerd if dedup_key(node) == dedup_key(proxy)))
-            before = kept
-            kept, _ = retain_chain_dependencies(kept + active, purity)
-            rejected['前置失效'] = review.removed('前置失效', before, kept)
+            candidates_with_active = kept + active
+            report['chain_precheck_input'] = len(candidates_with_active)
+            kept, _ = retain_chain_dependencies(candidates_with_active, purity)
+            precheck_removed = review.removed('前置失效', candidates_with_active, kept)
+            precheck_chain_cids = {config_id(p) for p in review.groups.get('前置失效', [])}
+            rejected['前置失效'] = list(precheck_removed)
+            precheck_excluded = len(rejected['前置失效'])
+            report['chain_precheck_excluded'] = precheck_excluded
+            report['chain_precheck_kept'] = len(kept)
             rejected[DUPLICATE] = []
             winners = kept
             if report['exit_dedup_enabled']:
-                winners = best_per_exit([proxy for proxy in kept if not is_racknerd(proxy)], purity, rejected[DUPLICATE]) + active
+                winners = best_per_exit(
+                    [proxy for proxy in kept if not is_racknerd(proxy)],
+                    purity,
+                    rejected[DUPLICATE],
+                    prev_winners=prev_winners,
+                    decisions_out=exit_decisions,
+                ) + active
             review.removed(DUPLICATE, kept, winners)
             report.update(exit_dedup_removed=len(rejected[DUPLICATE]), exit_dedup_kept=len(winners))
             kept, _ = retain_chain_dependencies(winners, purity)
-            rejected['前置失效'].extend(review.removed('前置失效', winners, kept))
+            final_chain_removed = review.removed('前置失效', winners, kept)
+            rejected['前置失效'].extend(final_chain_removed)
+            report['chain_final_excluded'] = len(final_chain_removed)
             report['chain_dependency_excluded'] = len(rejected['前置失效'])
             report["chain_dependency_kept"] = len(kept)
 
@@ -828,16 +947,18 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             # display name (dedup keys exclude names, so the lookup
             # survives renaming).
             scores_by_name = {}
+            records_by_name = {}
             for p in ordered:
                 rec = purity.get(dedup_key(p))
-                if rec and rec.get("score") is not None:
-                    scores_by_name[str(p.get("name", ""))] = int(rec["score"])
+                name = str(p.get("name", ""))
+                if rec:
+                    records_by_name[name] = rec
+                    if rec.get("score") is not None:
+                        scores_by_name[name] = int(rec["score"])
             report.update(add_low_purity_group(doc, doc["proxies"],
                                                scores_by_name))
-            # linux.do url-test group from the ini: same member rule,
-            # its own threshold (docs/adr/0006, 0011).
-            report.update(fill_linuxdo_group(doc, doc["proxies"], scores_by_name,
-                                             cfg.linuxdo_purity_threshold))
+            report.update(add_attribute_group(doc, doc["proxies"],
+                                              records_by_name, cfg))
 
             step = "output-names"
             step_timer.start(step)
@@ -868,6 +989,20 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step_timer.start(step)
             await _write_output(cfg, doc)
             report["output_path"] = str(Path(cfg.output_path))
+            publish_ver = _publish_version(Path(cfg.output_path))
+            groups_by_name = _assigned_groups_by_name(doc)
+            for p in doc.get("proxies", []):
+                pk = dedup_key(p)
+                pcid = config_id(p)
+                rec = purity.get(pk, {})
+                fk = rec.get("front_key")
+                front_cid = hashlib.sha256(fk.encode("utf-8")).hexdigest() if isinstance(fk, str) and fk else None
+                recorder.record_winner(
+                    p, rec,
+                    assigned_groups=groups_by_name.get(str(p.get("name", "")), []),
+                    tie_meta=exit_decisions.get(pcid),
+                    front_config_id=front_cid,
+                )
 
         report["ok"] = True
         report["duration_seconds"] = round(time.time() - started, 1)
@@ -888,6 +1023,34 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     finally:
         step_timer.finish()
         report["step_timings"] = step_timer.snapshot()
+        if not state.progress.cancel_requested.is_set():
+            # Iterate in reverse insertion order so downstream rejections overwrite
+            # early duplicates (e.g. "配置重复" from a second subscription) while
+            # winners recorded above are never overwritten.
+            for reason_label, proxies_list in reversed(list(review.groups.items())):
+                base_stage_code = _STAGE_MAP.get(reason_label, "other")
+                for p in proxies_list:
+                    pk = dedup_key(p)
+                    pcid = config_id(p)
+                    rec = purity_ref.get(pk)
+                    stage_code = (
+                        "chain_precheck"
+                        if base_stage_code == "chain_filter" and pcid in precheck_chain_cids
+                        else base_stage_code
+                    )
+                    if stage_code == "exit_dedup" and pcid in exit_decisions:
+                        dm = exit_decisions[pcid]
+                        recorder.record_rejection(
+                            p, stage_code, reason_label, record=rec,
+                            exit_group_key=dm.get("exit_group_key"),
+                            standby_rank=dm.get("standby_rank"),
+                            winner_config_id=dm.get("winner_config_id"),
+                            tie_break_basis=dm.get("tie_break_basis"),
+                        )
+                    elif pcid not in recorder._decisions:
+                        reason_text = (rec or {}).get("exit_rejection") if stage_code == "fixed_exit" else reason_label
+                        recorder.record_rejection(p, stage_code, reason_text or reason_label, record=rec)
+            recorder.flush(report, ok=bool(report.get("ok")), publish_version=publish_ver)
         if report.get('rejections') and not state.progress.cancel_requested.is_set():
             try:
                 report['review_id'] = await asyncio.to_thread(review.save, cfg, report['rejections'])

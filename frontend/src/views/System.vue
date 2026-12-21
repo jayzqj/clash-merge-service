@@ -1,33 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { api, type Config } from '@/api'
+import { computed } from 'vue'
+import type { Config } from '@/api'
 import { draft } from '@/settings'
-import { autorunDraft, errorText, notify, refresh } from '@/state'
 import OptionRow from '@/components/OptionRow.vue'
 import Icon from '@/components/icons/Icon.vue'
 
-const props = defineProps<{ config: Config }>()
-const starting = ref(false)
+defineProps<{ config: Config }>()
 const intervalHours = computed({
   get: () => Number(draft.interval_seconds || 0) / 3600,
   set: value => { draft.interval_seconds = Math.round(Number(value || 0) * 3600) }
 })
-const autorun = computed({
-  get: () => autorunDraft.value ?? props.config.desktop.autorun,
-  set: value => { autorunDraft.value = value === props.config.desktop.autorun ? undefined : value }
-})
-async function saveAutorun() {
-  starting.value = true
-  try {
-    const result = await api<{enabled: boolean}>('desktop/autorun', 'PUT', { enabled: autorun.value })
-    notify(result.enabled ? '已启用开机启动' : '已关闭开机启动')
-    await refresh()
-  } catch (error) {
-    notify(errorText(error), 'error')
-  } finally {
-    starting.value = false
-  }
-}
 </script>
 <template>
   <section class="panel block-panel">
@@ -55,7 +37,7 @@ async function saveAutorun() {
     <div class="fields">
       <label class="field">下载代理
         <input v-model="draft.fetch_proxy_url" name="fetch_proxy_url" type="url" maxlength="2048" pattern="https?://.+" placeholder="http://127.0.0.1:7897" />
-        <small>{{ config.desktop.enabled ? '留空使用直连' : '留空使用服务环境代理' }}，不影响节点检测链路。</small>
+        <small>留空使用服务环境代理，不影响节点检测链路。</small>
       </label>
       <label class="field">订阅地址最少节点数
         <input v-model="draft.min_nodes_per_subscription" name="min_nodes_per_subscription" type="number" required min="0" max="5000" />
@@ -64,15 +46,13 @@ async function saveAutorun() {
     </div>
     <OptionRow v-model="draft.fetch_direct_fallback" name="fetch_direct_fallback" label="代理失败后直连重试">仅用于下载订阅和规则。</OptionRow>
   </section>
-  <section v-if="config.desktop.enabled" class="panel block-panel">
-    <h2><Icon name="monitor" />本机运行</h2>
-    <p class="hint mt-3">数据目录 {{ config.desktop.data_dir }} · 检测内核{{ config.desktop.core_available ? '已就绪' : '缺失' }}</p>
-    <OptionRow v-model="autorun" name="autorun" :disabled="starting" label="开机启动">
-      当前用户登录后启动到系统托盘。关闭浏览器不会停止任务，从托盘退出才会停止程序。
-    </OptionRow>
-    <div class="split mt-3">
-      <span class="hint">本机检测可能受 TUN 影响，建议为检测内核设置直连。</span>
-      <button type="button" class="btn btn-secondary" :disabled="starting || autorun === config.desktop.autorun" @click="saveAutorun">保存开机启动设置</button>
+  <section class="panel block-panel">
+    <h2><Icon name="report" />决策记录保留</h2>
+    <div class="fields">
+      <label class="field">保留历史决策批次数
+        <input v-model.number="draft.decision_retention_runs" name="decision_retention_runs" type="number" min="5" max="200" step="1" required />
+        <small>范围 5–200 轮（默认 30 轮）。超出保留数量的历史观测与决策快照会在批次完成后自动裁剪。</small>
+      </label>
     </div>
   </section>
 </template>

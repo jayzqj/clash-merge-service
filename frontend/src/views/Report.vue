@@ -9,12 +9,13 @@ import PurityErrors from '@/components/PurityErrors.vue'
 
 const props = defineProps<{ status: Status; countries: Record<string, string> }>()
 const last = computed(() => props.status.last_run)
-const diagnosticMetrics = ['exit', 'purity', 'cf', 'ig'] as const
+const diagnosticMetrics = ['exit', 'purity'] as const
 const stepLabels: Record<string, string> = {
   'country-filter': '读取地区设置', fetch: '拉取订阅', merge: '地区初筛、内网过滤与去重',
   'fetch-ini': '拉取规则', prefilter: '关键词预过滤', 'protocol-filter': '协议过滤',
   connectivity: '节点检测合计', 'score-history': '汇总评分与缓存结果',
   availability: '更新可用性记录', 'country-review': '地区复核', 'purity-filter': '纯净度过滤',
+  'attribute-filter': '出口属性筛选',
   'normalize-names': '规范化节点名称', 'renamed-filter': '改名后再次过滤关键词',
   'chain-filter': '移除失效链路', sort: '排序与添加评分',
   convert: '生成分组与规则', 'dialer-proxy': '固定已验证的前置链路',
@@ -24,8 +25,7 @@ const stepLabels: Record<string, string> = {
 }
 const checkLabels = {
   direct: '独立检测（含静态 UDP）', chain: '前置到后置链路（含重试）',
-  connectivity: '连通性采样', exit: '查询出口 IP 和地区', purity: '纯净度实测',
-  cf: 'CF（IPPure）实测', ig: 'IG Systems 实测'
+  connectivity: '连通性采样', exit: '查询出口 IP 和地区', purity: 'IPPure 双轨实测'
 }
 function stepDuration(seconds: number) {
   if (seconds < 0.001) return '不足 1 毫秒'
@@ -103,23 +103,19 @@ const groups = computed(() => {
       ['跳过连通性', result.connectivity_skipped_count],
       ['纯净度检测', result.purity_measured == null ? null : result.purity_enabled === false ? '已关闭' : `已测 ${result.purity_measured} · 连通但未评分 ${result.purity_unscored_connected ?? field('purity_unmeasured')}`],
       ['沿用历史分数', hasCache ? null : result.purity_reused], ['出口 IP 不符', result.purity_mismatched_exit_ip],
-      ['纯净度过滤', result.purity_filter_enabled == null ? null : result.purity_filter_enabled ? `≤ ${field('purity_threshold')}% · 保留 ${field('purity_filter_kept')} · 排除 ${field('purity_filter_excluded')}` : '已关闭'],
-      ['IPPure 风险', result.cloudflare_enabled == null ? null : result.cloudflare_enabled ? `实测 ${field('cloudflare_measured')} · 无分数 ${field('cloudflare_unmeasured')}${hasCache ? '' : ' · 沿用 ' + field('cf_reused')} · IP 不符 ${field('cloudflare_ip_mismatched')}` : '已关闭'],
-      ['IG Systems 风险', result.cloudflare_ig_enabled == null ? null : result.cloudflare_ig_enabled ? `实测 ${field('ig_measured')} · 无分数 ${field('ig_unmeasured')} · IP 不符 ${field('ig_ip_mismatched')}${result.ig_paused ? ' · 站点限流，已暂停' : ''}` : '已关闭']
+      ['纯净度过滤', result.purity_filter_enabled == null ? null : result.purity_filter_enabled ? `≤ ${field('purity_threshold')}% · 保留 ${field('purity_filter_kept')} · 排除 ${field('purity_filter_excluded')}` : '已关闭']
     ] },
     { title: '出口 IP 评分缓存', icon: 'clock', cache: true, rows: [
       ['缓存状态', result.score_cache_failed ? '数据库不可用，已转为实时检测' : null],
       ['当日命中节点', hasCache ? `${field('cache_hit_nodes')} 个（北京时间）` : null],
       ['失败回退节点', hasCache ? `${field('cache_fallback_nodes')} 个（按节点去重）` : null],
-      ['纯净度', cacheDetail('purity', result.purity_enabled)],
-      ['CF 风险', cacheDetail('cf', result.cloudflare_enabled)],
-      ['IG 风险', cacheDetail('ig', result.cloudflare_ig_enabled)],
+      ['IPPure 纯净度', cacheDetail('purity', result.purity_enabled)],
       ['统计范围', hasCache ? '仅统计已连通或获豁免的节点。失败回退包含检测暂停后沿用旧分数的节点。' : null]
     ] },
     { title: '分组与规则', icon: 'sliders', rows: [
       ['分组数', result.groups], ['规则数', result.rules], ['规则集', result.rule_providers],
-      ['优选分组', result.low_purity_group ? `${result.low_purity_group} · ${field('low_purity_members')} 个节点` : null],
-      ['LinuxDo 分组', result.linuxdo_group ? `${result.linuxdo_group} · ≤ ${field('linuxdo_threshold')}% · ${field('linuxdo_members')} 个节点${result.linuxdo_members ? '' : '（REJECT，请手动切换）'}` : null]
+      ['纯净优选组', result.low_purity_group ? `${result.low_purity_group} · ${field('low_purity_members')} 个节点` : null],
+      ['属性优选组', result.attribute_group ? `${result.attribute_group} · ${field('attribute_group_members')} 个节点` : null]
     ] }
   ]
   return sections.map(group => ({ ...group, rows: group.rows.filter(row => row[1] != null) })).filter(group => group.rows.length)

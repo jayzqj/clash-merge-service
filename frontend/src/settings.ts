@@ -2,9 +2,9 @@ import { reactive } from 'vue'
 import type { Config } from './api'
 
 export const tabs = {
-  connectivity: '连通性检测',
-  purity: '纯净度检测',
-  risk: '风险检测',
+  connectivity: '连通与出口验证',
+  purity: 'IPPure 纯净度',
+  attributes: '出口属性与模式',
   front: '前置节点'
 }
 export type Tab = keyof typeof tabs
@@ -15,14 +15,22 @@ const groups = {
   connectivity: ['connectivity_enabled', 'exit_verification', 'exit_policy', 'exit_dedup_enabled', ...samplingFields,
     'included_countries', 'excluded_protocols', 'connectivity_skip_keywords'],
   purity: ['purity_enabled', 'purity_filter_enabled', 'purity_threshold', 'purity_workers'],
-  risk: ['cloudflare_enabled', 'cloudflare_ig_enabled'],
+  attributes: ['purity_attr_mode', 'attribute_ttl_hours', 'attribute_filter_enabled', 'attribute_require_residential', 'attribute_forbid_broadcast'],
   front: ['front_scope', 'front_countries', 'front_keywords', 'check_front_enabled', 'frontJson', 'clearFront'],
-  rules: ['ini_url', 'subconverter_base', 'linuxdo_purity_threshold'],
+  rules: ['ini_url', 'subconverter_base', 'attribute_group_enabled'],
   system: ['interval_seconds', 'execution_start', 'execution_end', 'notify_enabled',
-    'wechat_webhook', 'fetch_proxy_url', 'fetch_direct_fallback', 'min_nodes_per_subscription']
+    'wechat_webhook', 'fetch_proxy_url', 'fetch_direct_fallback', 'min_nodes_per_subscription', 'decision_retention_runs']
 } as const
 type Field = typeof groups[keyof typeof groups][number]
-type Draft = Pick<Config, Exclude<Field, 'frontJson' | 'clearFront' | 'connectivity_skip_keywords' | 'front_keywords'>> & {
+type Draft = Omit<Pick<Config, Exclude<Field, 'frontJson' | 'clearFront' | 'connectivity_skip_keywords' | 'front_keywords'>>,
+  'purity_attr_mode' | 'attribute_ttl_hours' | 'attribute_filter_enabled' | 'attribute_require_residential' | 'attribute_forbid_broadcast' | 'attribute_group_enabled' | 'decision_retention_runs'> & {
+  purity_attr_mode: 'shadow' | 'dual_track' | 'exit_only'
+  attribute_ttl_hours: number
+  attribute_filter_enabled: boolean
+  attribute_require_residential: boolean
+  attribute_forbid_broadcast: boolean
+  attribute_group_enabled: boolean
+  decision_retention_runs: number
   front_keywords: string
   frontJson: string
   clearFront: boolean
@@ -30,7 +38,7 @@ type Draft = Pick<Config, Exclude<Field, 'frontJson' | 'clearFront' | 'connectiv
 }
 const sections = {
   ...groups,
-  detection: [...groups.connectivity, ...groups.purity, ...groups.risk, ...groups.front]
+  detection: [...groups.connectivity, ...groups.purity, ...groups.attributes, ...groups.front]
 }
 
 export const draft = reactive({} as Draft)
@@ -48,6 +56,13 @@ export function updateSettings(config: Config, discard?: SettingsPage) {
     exit_policy: config.exit_policy ?? 'subnet',
     exit_verification: config.exit_verification ?? 'strict',
     exit_dedup_enabled: config.exit_dedup_enabled ?? true,
+    purity_attr_mode: config.purity_attr_mode ?? 'shadow',
+    attribute_ttl_hours: config.attribute_ttl_hours ?? 24,
+    attribute_filter_enabled: config.attribute_filter_enabled ?? false,
+    attribute_require_residential: config.attribute_require_residential ?? false,
+    attribute_forbid_broadcast: config.attribute_forbid_broadcast ?? false,
+    attribute_group_enabled: config.attribute_group_enabled ?? false,
+    decision_retention_runs: config.decision_retention_runs ?? 30,
     front_scope: config.front_scope ?? 'all',
     front_countries: [...(config.front_countries ?? [])],
     front_keywords: (config.front_keywords ?? []).join('，'),
@@ -88,6 +103,10 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
     if (draft.exit_verification === 'optional' && !draft.connectivity_enabled) {
       throw new FieldError('connectivity_enabled', '不强制出口验证时必须开启独立连通性检测。')
     }
+    const ttl = Number(draft.attribute_ttl_hours)
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 720) {
+      throw new FieldError('attribute_ttl_hours', '属性缓存有效期须为 1–720 之间的整数小时。')
+    }
     const fronts = [...new Set(draft.front_keywords.split(/[,，]/).map(word => word.trim().toLowerCase()).filter(Boolean))]
     if (draft.front_scope === 'keyword' && !fronts.length) {
       throw new FieldError('front_keywords', '请填写至少一个前置关键字。')
@@ -106,6 +125,9 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
     if ('connectivity_skip_keywords' in body) body.connectivity_skip_keywords = keywords
     if (!draft.purity_enabled && draft.purity_filter_enabled) {
       throw new FieldError('purity_enabled', '启用纯净度过滤时需要同时启用纯净度检测。')
+    }
+    if (draft.purity_attr_mode === 'dual_track' && draft.attribute_filter_enabled && !draft.purity_enabled) {
+      throw new FieldError('attribute_filter_enabled', '启用出口属性筛选时需要同时开启 IPPure 纯净度检测。')
     }
     if (!draft.purity_filter_enabled) delete body.purity_threshold
     if (!draft.connectivity_enabled) {
@@ -133,6 +155,10 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
   if (page === 'system') {
     if (draft.execution_start === draft.execution_end) {
       throw new FieldError('execution_end', '开始和结束时间不能相同，全天执行请设为 00:00 至 23:59。')
+    }
+    const retention = Number(draft.decision_retention_runs)
+    if (!Number.isInteger(retention) || retention < 5 || retention > 200) {
+      throw new FieldError('decision_retention_runs', '历史决策保留批次数须为 5–200 之间的整数。')
     }
     if (draft.notify_enabled && !config.wechat_webhook && !draft.wechat_webhook.trim()) {
       throw new FieldError('wechat_webhook', '请填写企业微信 Webhook 地址。')
@@ -174,9 +200,12 @@ export function errorField(page: SettingsPage, message: string) {
     if (/连通性测试地址/.test(message)) return 'connectivity_url'
     if (/纯净度预留/.test(message)) return 'purity_threshold'
     if (/纯净度过滤/.test(message)) return 'purity_enabled'
+    if (/出口属性|attribute_filter/.test(message)) return 'attribute_filter_enabled'
+    if (/属性缓存|TTL|ttl/i.test(message)) return 'attribute_ttl_hours'
+    if (/运行模式|purity_attr_mode/.test(message)) return 'purity_attr_mode'
   }
-  if (page === 'rules' && /LinuxDo/.test(message)) return 'linuxdo_purity_threshold'
   if (page === 'system' && /拉取代理/.test(message)) return 'fetch_proxy_url'
   if (page === 'system' && /最少节点数/.test(message)) return 'min_nodes_per_subscription'
   if (page === 'system' && /interval_seconds|执行间隔/.test(message)) return 'interval_hours'
+  if (page === 'system' && /保留批次|decision_retention/.test(message)) return 'decision_retention_runs'
 }

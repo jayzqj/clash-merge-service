@@ -7,7 +7,6 @@ import OptionRow from '@/components/OptionRow.vue'
 
 const props = defineProps<{ config: Config }>()
 const tab = defineModel<Tab>('tab', { required: true })
-const resources = computed(() => props.config.desktop.resources)
 const commonCountries = ['US', 'KR', 'JP', 'SG', 'HK', 'TW', 'CN']
 const expanded = ref(false)
 const countries = computed(() => {
@@ -19,6 +18,24 @@ function selectCommon() {
   draft.included_countries = [...new Set([...draft.included_countries, ...commonCountries])]
 }
 const protocols = computed(() => [...new Set([...(props.config.available_protocols ?? []), ...draft.excluded_protocols])])
+
+const modes = [
+  {
+    value: 'shadow' as const,
+    title: '旁路对照（shadow）',
+    desc: '正常采集 IPPure 纯净度与出口属性并写入决策记录，属性筛选仅用于差异预览，不改变当前正式发布。'
+  },
+  {
+    value: 'dual_track' as const,
+    title: '双轨正式生效（dual_track）',
+    desc: '轨道 A（纯净度）与轨道 B（出口属性）并行生效，下方属性筛选及规则页属性优选组正式参与发布。'
+  },
+  {
+    value: 'exit_only' as const,
+    title: '最小采集 · 仅出口（exit_only）',
+    desc: '完全关闭 IPPure 请求，仅执行连通性与多站两轮出口验证，节点页属性栏明确显示「未启用」。'
+  }
+]
 </script>
 <template>
   <div class="tab-strip" role="group" aria-label="检测策略分组">
@@ -26,9 +43,11 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
       {{ title }}<i v-if="dirty(key)" class="dirty-dot" aria-label="有未保存修改"></i>
     </button>
   </div>
+
+  <!-- 1. 连通与出口验证 -->
   <div v-show="tab === 'connectivity'" class="space-y-5">
     <section class="panel block-panel">
-      <h2><Icon name="pulse" />连通性检测</h2>
+      <h2><Icon name="pulse" />连通与出口验证</h2>
       <label class="field wide">出口验证
         <select v-model="draft.exit_verification" name="exit_verification">
           <option value="strict">严格验证 · 至少两个站点连续两轮成功</option>
@@ -36,7 +55,7 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
           <option value="optional">不强制验证 · 允许已测通的节点缺少出口 IP</option>
         </select>
         <small v-if="draft.exit_verification === 'strict'">至少两个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
-        <small v-else>接受本轮查询站、出口地区查询或可信评分接口实测的公网 IPv4 或 IPv6。历史缓存和入口地址不计入。</small>
+        <small v-else>接受本轮查询站、出口地区查询或 IPPure 实测返回的公网 IPv4 或 IPv6。历史缓存和入口地址不计入。</small>
         <small v-if="draft.exit_verification === 'optional'" :class="{ 'error-text': !draft.connectivity_enabled }">
           必须开启独立连通性检测。无出口 IP 时，只有实际测通的节点可继续地区和评分筛选，豁免测速的节点仍需获取出口 IP。
         </small>
@@ -91,7 +110,7 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
           <input v-model="draft.connectivity_batch_size" name="connectivity_batch_size" type="number" min="1" max="500" step="1" required />
           <small>范围 1–500，建议从 50 开始。批量越大，越容易因资源竞争而超时。</small>
           <small v-if="draft.purity_workers > 0 && draft.connectivity_batch_size > 0 && draft.connectivity_batch_size <= 500">
-            按「纯净度检测」中的 {{ draft.purity_workers }} 个并行进程计算，每次合计最多检测 {{ draft.purity_workers * draft.connectivity_batch_size }} 个节点。
+            按「IPPure 纯净度」中的 {{ draft.purity_workers }} 个并行进程计算，每次合计最多检测 {{ draft.purity_workers * draft.connectivity_batch_size }} 个节点。
           </small>
           <small v-if="draft.purity_workers * draft.connectivity_batch_size > 400" class="error-text">
             同时检测超过 400 个节点，低配服务器可能出现整批超时。建议减小批量或并行数。
@@ -134,10 +153,12 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
       </div>
     </section>
   </div>
+
+  <!-- 2. IPPure 纯净度（轨道 A） -->
   <section v-show="tab === 'purity'" class="panel block-panel">
-    <h2><Icon name="shield" />纯净度检测</h2>
+    <h2><Icon name="shield" />IPPure 纯净度（轨道 A）</h2>
     <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="启用纯净度检测">
-      评分越低越纯净。同一出口 IP 当天复用评分，北京时间零点后重新检测。关闭后仍验证出口，保留缓存并隐藏名称中的纯净度。保存后可重新应用规则更新名称。
+      使用 IPPure 风险分（0–100，越低越纯净），默认阈值 15 挂载「🎯 纯净优选」。同一精确出口 IP 当天复用评分，北京时间零点后重新检测。
     </OptionRow>
     <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="纯净度过滤">
       对通过出口验证的节点按本轮或历史评分筛选。无评分的节点会被排除，豁免节点除外。
@@ -152,24 +173,69 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
         <small>范围 1–8，每个并行任务使用一个独立内核。2 GB 服务器建议不超过 4。</small>
       </label>
     </div>
-    <div v-if="config.desktop.enabled" class="info mt-4">
-      <template v-if="resources?.available">
-        推荐并行数 {{ resources.recommended_workers }} · 可用内存 {{ resources.available_memory_gib }} / {{ resources.total_memory_gib }} GiB · CPU {{ resources.cpu_percent }}%（{{ resources.logical_cpus }} 核）
-        <p v-if="resources.memory_tight">当前内存紧张，建议关闭空闲程序后再检测。</p>
-        <button type="button" class="text-link" @click="draft.purity_workers = resources.recommended_workers">采用当前推荐值</button>
-      </template>
-      <template v-else>{{ resources?.reason || '暂时无法读取本机资源' }}</template>
-    </div>
   </section>
-  <section v-show="tab === 'risk'" class="panel block-panel">
-    <h2><Icon name="shield" />Cloudflare 风险检测</h2>
-    <OptionRow v-model="draft.cloudflare_enabled" name="cloudflare_enabled" label="启用 IPPure 风险检测">
-      同一出口 IP 的 CF 和 IG 分开缓存，当天只测缺失项。关闭后暂停两项检测并隐藏名称中的 CF 和 IG 分数，保留缓存。
-    </OptionRow>
-    <OptionRow v-model="draft.cloudflare_ig_enabled" name="cloudflare_ig_enabled" :disabled="!draft.cloudflare_enabled" label="同时检测 IG Systems">
-      遇到站点限流会暂停本轮 IG 请求，已有缓存仍可使用。关闭时不显示 IG 分数。
-    </OptionRow>
-  </section>
+
+  <!-- 3. 出口属性与运行模式（轨道 B） -->
+  <div v-show="tab === 'attributes'" class="space-y-5">
+    <section class="panel block-panel">
+      <h2><Icon name="nodes" />运行模式与缓存周期</h2>
+      <fieldset class="mt-4 space-y-2.5" aria-label="双轨运行模式">
+        <legend class="text-sm font-medium text-[var(--ink-soft)] mb-2">选择运行模式</legend>
+        <label
+          v-for="item in modes"
+          :key="item.value"
+          class="mode-card"
+          :class="{ selected: draft.purity_attr_mode === item.value }"
+        >
+          <input v-model="draft.purity_attr_mode" type="radio" name="purity_attr_mode" :value="item.value" />
+          <div class="min-w-0">
+            <strong class="block text-sm">{{ item.title }}</strong>
+            <small class="mt-0.5">{{ item.desc }}</small>
+          </div>
+        </label>
+      </fieldset>
+      <div class="fields mt-5">
+        <label class="field">出口属性缓存有效期（小时）
+          <input v-model.number="draft.attribute_ttl_hours" name="attribute_ttl_hours" type="number" min="1" max="720" step="1" required />
+          <small>范围 1–720 小时（默认 24 小时）。按精确出口 IP 与地址族独立缓存，同网段不同 IP 绝不互借。</small>
+        </label>
+      </div>
+    </section>
+
+    <section class="panel block-panel">
+      <h2><Icon name="filter" />出口属性筛选（IPPure 轨道 B）</h2>
+      <p class="hint mt-2">
+        基于 IPPure 单次响应白名单解析的住宅与广播属性，与纯净度（轨道 A）独立筛选；字段缺失保持「未知」，绝不自动推断为「非住宅」或「非广播」。
+      </p>
+      <div v-if="draft.purity_attr_mode !== 'dual_track'" class="info mt-4">
+        当前处于「{{ draft.purity_attr_mode === 'shadow' ? '旁路对照' : '仅出口' }}」模式：下方开关已可保存并前往「规则与转换」执行策略差异预览，切换为「双轨正式生效」后参与正式发布。
+      </div>
+      <div v-if="draft.purity_attr_mode === 'dual_track' && draft.attribute_filter_enabled && !draft.purity_enabled" class="alert mt-4" role="alert">
+        当前在「IPPure 纯净度」中关闭了纯净度检测；双轨正式生效模式下启用出口属性筛选时，必须同时开启 IPPure 纯净度检测。
+      </div>
+      <OptionRow v-model="draft.attribute_filter_enabled" name="attribute_filter_enabled" label="启用独立出口属性筛选">
+        在同出口择优之前执行资格过滤（先筛选、再择优）。豁免节点沿用连通性豁免规则。
+      </OptionRow>
+      <OptionRow
+        v-model="draft.attribute_require_residential"
+        name="attribute_require_residential"
+        :disabled="!draft.attribute_filter_enabled"
+        label="仅保留住宅 IP"
+      >
+        仅允许 IPPure 明确标注为住宅的出口进入候选；非住宅或住宅属性未知的节点会被过滤。
+      </OptionRow>
+      <OptionRow
+        v-model="draft.attribute_forbid_broadcast"
+        name="attribute_forbid_broadcast"
+        :disabled="!draft.attribute_filter_enabled"
+        label="排除广播 IP"
+      >
+        仅允许明确标注为非广播的出口进入候选；广播 IP 或广播属性未知的节点会被过滤。
+      </OptionRow>
+    </section>
+  </div>
+
+  <!-- 4. 前置节点 -->
   <section v-show="tab === 'front'" class="panel block-panel">
     <h2><Icon name="merge" />后置检测的前置范围</h2>
     <div class="fields">
@@ -214,3 +280,28 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
     </label>
   </section>
 </template>
+
+<style scoped>
+.mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  cursor: pointer;
+  transition: border-color .14s, background-color .14s;
+}
+.mode-card input {
+  margin-top: 3px;
+  flex: none;
+}
+.mode-card:hover {
+  border-color: var(--green-border);
+}
+.mode-card.selected {
+  border-color: var(--green);
+  background: var(--green-soft);
+}
+</style>

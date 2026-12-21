@@ -21,10 +21,13 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
 from app.config import DEFAULTS
+from app.attribute_filter import filter_by_attributes
+from app.attribute_store import ExitAttributeStore
+from app.exit_probe import ExitProbeCoordinator
 from app.fixed_exit import CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site, best_per_exit, local_ipv4, public_ipv4, sample_exit
 from app.dialer import is_backend, is_http, is_udp
-from app.ig import IGRiskClient
-from app.ippure import CHROME_HEADERS, INFO_HEADERS, CloudflareIPMismatch, CloudflareRiskClient
+from app.ippure import CHROME_HEADERS, INFO_HEADERS
+from app.ippure_parser import parse_ippure_dual
 from app.purity_diagnostics import InvalidScore, PurityCooldown, failure_detail
 from app.purity_history import apply_history, filter_by_purity
 from app.names import country_allowed, country_from_name, is_racknerd, resolved_country, valid_country_code
@@ -275,10 +278,10 @@ class MihomoChecker:
         self._stage_barrier: threading.Barrier | None = None
         self.front_internal_name = "__merge_front_" + secrets.token_hex(8)
         self.purity_cooldown = PurityCooldown()
-        self.cf_cooldown = PurityCooldown()
-        self.cf_client = None
-        self.ig_client = IGRiskClient()
         self.score_cache: ScoreCache | None = None
+        self.attr_store: ExitAttributeStore | None = None
+        self.probe_coordinator: ExitProbeCoordinator | None = None
+        self.prev_winners: set[str] = set()
         self.summary = {}
         self.connection_samples = {}
         self.batch_stats = BatchStats()
@@ -624,13 +627,23 @@ class MihomoChecker:
                 if p["name"] in http_ok and type(data.get(p["name"])) is int and data[p["name"]] > 0}
 
     def check_one(self, proxy, attempts=2, timeout=10, exit_ip=None, *, verified_ipv6=False):
-        """Read exit location and score independently. Neither changes connectivity."""
-        empty = {"measured": False, "score": None, "attempts": 0}
-        if not self.cfg.data.get("purity_enabled", True):
-            return {**empty, "score_error": "纯净度检测已关闭"}
+        """Dual-track IPPure lookup. Missing fraudScore does NOT drop valid exit attributes."""
+        empty = {
+            "measured": False,
+            "score": None,
+            "attempts": 0,
+            "attr_status": "disabled" if self.cfg.purity_attr_mode == "exit_only" else "failed",
+            "is_residential": None,
+            "is_broadcast": None,
+            "asn": None,
+            "as_organization": None,
+        }
+        if not self.cfg.data.get("purity_enabled", True) or self.cfg.purity_attr_mode == "exit_only":
+            return {**empty, "attr_status": "disabled", "score_error": "纯净度检测已关闭"}
         failures = []
         address = exit_ip
         prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"] and not verified_ipv6
+        rate_limited = False
         for attempt in range(1, attempts + 1):
             if STOPPING.is_set() or self._stage_aborted():
                 break
@@ -647,43 +660,69 @@ class MihomoChecker:
                     self._select(str(proxy["name"]))
                     stage = "请求评分"
                     response = self._info_once(timeout, ipv4=prefer_ipv4)
+                    if response.status_code == 429:
+                        rate_limited = True
                     challenge = (response.headers.get("cf-mitigated", "").lower() == "challenge"
                                  or (response.status_code == 403 and
                                      "<title>just a moment..." in response.text.lower()))
                     if challenge:
+                        rate_limited = True
                         raise ValueError("Cloudflare 验证页")
                     response.raise_for_status()
                     if response.status_code >= 300:
                         raise ValueError("纯净度接口重定向超限或目标不受支持")
                     stage = "解析评分响应"
                     data = response.json()
-                if not isinstance(data, dict):
-                    raise InvalidScore("评分响应不是 JSON 对象")
-                country = valid_country_code(data.get("countryCode"))
-                observed = normalized_ip(data.get("ip"))
-                if verified_ipv6 and (not observed or ':' not in observed):
-                    raise InvalidScore('评分接口未返回 IPv6')
-                address = observed or exit_ip
-                if not country and observed and observed == empty.get("exit_ip"):
-                    country = empty.get("country")
-                score = data.get("fraudScore")
-                if type(score) not in (int, float) or not 0 <= score <= 100:
-                    if country or observed:
-                        empty.update(country=country, exit_ip=observed)
-                        if observed and self.info_url == DEFAULTS['purity_info_url']:
-                            empty['purity_observed_ip'] = observed
-                    raise InvalidScore("评分接口没有返回有效分数")
+                dual = parse_ippure_dual(data, expected_ip=exit_ip, verified_ipv6=verified_ipv6)
+                if dual.status == "ip_mismatch":
+                    return {
+                        **empty,
+                        "exit_ip": dual.observed_ip,
+                        "ip_family": dual.ip_family,
+                        "attr_status": "ip_mismatch",
+                        "attr_error_reason": dual.error_reason,
+                        "purity_ip_mismatch": True,
+                        "score_error": dual.error_reason,
+                        "score_failures": failures,
+                        "rate_limited": rate_limited,
+                        "_dual_result": dual,
+                    }
+                if dual.status != "ok":
+                    raise InvalidScore(dual.error_reason or "评分响应无效")
                 self.purity_cooldown.success()
                 expected = expected_ip(proxy)
-                return {"measured": True, "score": int(score), "exit_ip": observed,
-                        "country": country, "expected_ip": expected,
-                        "match": observed == expected if expected else None,
-                        "ippure_url": ippure_url(observed), "attempts": attempt,
-                        "score_failures": failures}
+                observed = dual.observed_ip
+                country = dual.attributes.country_code
+                result = {
+                    "measured": bool(dual.purity.score_valid),
+                    "score": dual.purity.score,
+                    "exit_ip": observed,
+                    "ip_family": dual.ip_family,
+                    "country": country,
+                    "attr_status": dual.attributes.status,
+                    "is_residential": dual.attributes.is_residential,
+                    "is_broadcast": dual.attributes.is_broadcast,
+                    "asn": dual.attributes.asn,
+                    "as_organization": dual.attributes.as_organization,
+                    "expected_ip": expected,
+                    "match": observed == expected if expected else None,
+                    "ippure_url": ippure_url(observed),
+                    "attempts": attempt,
+                    "score_failures": failures,
+                    "rate_limited": rate_limited,
+                    "_dual_result": dual,
+                }
+                if not dual.purity.score_valid:
+                    result["score_error"] = "评分接口没有返回有效分数"
+                    if observed:
+                        result["purity_observed_ip"] = observed
+                return result
             except Exception as exc:
                 failure = failure_detail(stage, exc, response, attempt, address)
                 if challenge:
                     failure["reason"] = f"评分接口 · HTTP {response.status_code} Cloudflare 验证页"
+                    if not failure.get("retry_after"):
+                        failure["retry_after"] = "30"
                 failures.append(failure)
                 self.purity_cooldown.failed(address, failure)
                 if challenge:
@@ -692,117 +731,87 @@ class MihomoChecker:
                     prefer_ipv4 = False
                 elif isinstance(exc, InvalidScore) and address and ":" in address and not verified_ipv6:
                     prefer_ipv4 = self.info_url == DEFAULTS["purity_info_url"]
-        return {**empty, "score_failures": failures,
+        return {**empty, "score_failures": failures, "rate_limited": rate_limited,
                 "score_error": failures[-1]["reason"] if failures else
                 empty.get("score_cooldown", {}).get("reason", "评分中止")}
 
-    @property
-    def ig_enabled(self):
-        return bool(self.cfg.data.get("cloudflare_enabled", True)
-                    and self.cfg.data.get("cloudflare_ig_enabled", True))
-
-    def check_cloudflare(self, proxy, exit_ip=None):
-        """Refresh missing risk scores separately, using only the verified exit."""
-        empty = {"cf_measured": False, "cf_score": None}
-        enabled = self.cfg.data.get("cloudflare_enabled", True)
-        if not enabled and not self.score_cache:
-            return {**empty, "cf_error": "Cloudflare 检测已关闭"}
-        proxy_url = f"http://127.0.0.1:{self.mixed_port}"
-        selected = False
-
-        def select():
-            nonlocal selected
-            if not selected:
-                self._select(str(proxy["name"]))
-                selected = True
-
-        def probe(metric, address, cooldown, check):
-            if STOPPING.is_set() or self._stage_aborted():
-                return {}
-            remaining = cooldown.remaining(address)
-            if remaining:
-                return {metric + "_score_cooldown": remaining}
-            stage = "切换节点"
-            try:
-                with self.timings.measure(metric):
-                    select()
-                    stage = "请求评分"
-                    measured = check(proxy_url, address)
-                if measured.get(metric + "_measured"):
-                    cooldown.success()
-                return measured
-            except Exception as exc:
-                failure = failure_detail(stage, exc, None, 1, address)
-                failure["exit_ip"] = failure["exit_ip"] or address
-                cooldown.failed(failure["exit_ip"], failure, shared_limit=failure.get("gateway", False))
-                failed = {metric + "_error": failure["reason"],
-                          metric + "_attempts": 1, metric + "_score_failures": [failure]}
-                if isinstance(exc, CloudflareIPMismatch) or isinstance(exc.__cause__, CloudflareIPMismatch):
-                    failed[metric + "_ip_mismatch"] = True
-                if metric == "ig" and failure["exit_ip"] and not address:
-                    failed["ig_exit_ip"] = failure["exit_ip"]
-                return failed
-
-        def check_cf():
-            return probe("cf", exit_ip, self.cf_cooldown, self._check_ippure)
-
-        result = dict(empty)
-        if self.score_cache:
-            result.update(self.score_cache.check(exit_ip, "cf_score", check_cf, enabled=enabled))
-        else:
-            result.update(check_cf())
-        if not self.ig_enabled:
-            return result
-        address = exit_ip or result.get("cf_exit_ip")
-
-        def check_ig():
-            return probe("ig", address, self.ig_client.cooldown, self.ig_client.check)
-
-        result.update(self.score_cache.check(address, "ig_score", check_ig) if self.score_cache else check_ig())
-        return result
-
-    def _check_ippure(self, proxy_url, exit_ip):
-        if self.cf_client is None:
-            self.cf_client = CloudflareRiskClient()
-        return self.cf_client.check(proxy_url, expected_ip=exit_ip)
-
     def _score_units(self):
-        return (int(bool(self.cfg.data.get("purity_enabled", True)))
-                + int(bool(self.cfg.data.get("cloudflare_enabled", True)))
-                + int(self.ig_enabled))
+        return int(bool(self.cfg.data.get("purity_enabled", True)) and self.cfg.purity_attr_mode != "exit_only")
 
     def _score_connected(self, checker, proxy, record):
-        enabled = self.cfg.data.get("purity_enabled", True)
+        mode = self.cfg.purity_attr_mode
+        enabled = bool(self.cfg.data.get("purity_enabled", True)) and mode != "exit_only"
         sampled_v6 = next((ip for row in record.get('exit_samples', []) for ip in row if ip and ':' in ip), None)
-        if sampled_v6:
-            record['exit_ip'] = sampled_v6
+        sampled_v4 = next((ip for row in record.get('exit_samples', []) for ip in row if ip and ':' not in ip), None)
+        is_relaxed = self.cfg.data.get('exit_verification', 'strict') in ('relaxed', 'optional')
+        relaxed_v4 = None
+        if is_relaxed:
+            local_ip = local_ipv4()
+            for value, urls in (record.get('exit_ip_sites') or {}).items():
+                cand = public_ipv4(value)
+                if cand and (is_racknerd(proxy) and not record.get('front_key') or cand != local_ip):
+                    relaxed_v4 = cand
+                    break
+        preferred_v4 = relaxed_v4 or (sampled_v4 if not sampled_v6 else None)
+        target_v6 = None if preferred_v4 else sampled_v6
+        if target_v6:
+            record['exit_ip'] = target_v6
+        elif preferred_v4:
+            record['exit_ip'] = preferred_v4
         needs_location = not country_from_name(proxy["name"])
-        if (needs_location or self.cfg.data.get('exit_verification', 'strict') != 'strict') and not self._score_units():
+        if (needs_location or is_relaxed) and not enabled:
             self.progress(add_total=1, phase="查询出口地区")
             with self.timings.measure("exit"):
                 address, location = checker._exit_trace(proxy, record)
             if address:
-                record.update(exit_ip=address, trace_ip=address, country=location)
+                record["trace_ip"] = address
+                if not (relaxed_v4 and ":" in address):
+                    record.update(exit_ip=address, country=location)
+            if mode == "exit_only":
+                record["attr_status"] = "disabled"
             self.progress(units=1)
-        elif self.score_cache and self._score_units():
+        elif (self.probe_coordinator or self.score_cache) and enabled:
             with self.timings.measure("exit"):
-                address, location = checker._exit_trace(proxy, record)
-            record['trace_ip'] = address
-            address = address or sampled_v6
+                trace_ip, location = checker._exit_trace(proxy, record)
+            record['trace_ip'] = trace_ip
+            if preferred_v4:
+                address = preferred_v4 if (not trace_ip or ':' in trace_ip) else trace_ip
+            elif not is_relaxed and target_v6:
+                address = target_v6 if (not trace_ip or ':' not in trace_ip) else trace_ip
+            else:
+                address = trace_ip or target_v6 or sampled_v4
+            if address:
+                record['exit_ip'] = address
             if address and self.exit_history is not None and self._reject_before_scoring(proxy, record):
                 return
+
+            use_v6 = bool(address and ':' in address and target_v6)
+
             def query_score():
-                if sampled_v6:
+                if use_v6:
                     return checker.check_one(proxy, exit_ip=address, verified_ipv6=True)
                 return checker.check_one(proxy, exit_ip=address)
 
-            record.update(self.score_cache.check(address, "score", query_score, enabled=enabled))
+            if self.probe_coordinator is not None:
+                record.update(self.probe_coordinator.probe_dual(
+                    address, query_score, enabled=enabled, verified_ipv6=use_v6,
+                ))
+            else:
+                record.update(self.score_cache.check(address, "score", query_score, enabled=enabled))
             if address and not record.get("exit_ip"):
                 record["exit_ip"] = address
-            if (enabled or needs_location) and address and address == record.get("exit_ip") and not record.get("country"):
+            if trace_ip and trace_ip == record.get("exit_ip") and not record.get("country"):
                 record["country"] = location
+        elif enabled:
+            if target_v6:
+                record.update(checker.check_one(proxy, exit_ip=target_v6, verified_ipv6=True))
+            elif relaxed_v4 or sampled_v4:
+                record.update(checker.check_one(proxy, exit_ip=relaxed_v4 or sampled_v4))
+            else:
+                record.update(checker.check_one(proxy))
         else:
-            record.update(checker.check_one(proxy, exit_ip=sampled_v6, verified_ipv6=True) if sampled_v6 else checker.check_one(proxy))
+            if mode == "exit_only":
+                record["attr_status"] = "disabled"
         observed = record.pop('purity_observed_ip', None)
         if record.get('measured') and self.info_url == DEFAULTS['purity_info_url']:
             observed = record.get('exit_ip')
@@ -811,17 +820,6 @@ class MihomoChecker:
         if not country_allowed(resolved_country(proxy["name"], record), self.included_countries):
             record["country_rejected"] = True
             return
-        check_cf = getattr(type(checker), "check_cloudflare", None)
-        if check_cf:
-            record.update(check_cf(checker, proxy, record.get("exit_ip")))
-        if self.score_cache and not record.get("exit_ip"):
-            address = normalized_ip(record.get("cf_exit_ip") or record.get("ig_exit_ip"))
-            if address:
-                record["exit_ip"] = address
-                if record.get("score") is None:
-                    record.update(self.score_cache.check(address, "score", enabled=enabled))
-                if record.get("cf_score") is None:
-                    record.update(self.score_cache.check(address, "cf_score"))
 
     def _precheck_exit(self, channel, proxy, record):
         self.progress(phase="跨站复核出口 IP")
@@ -841,6 +839,9 @@ class MihomoChecker:
                     address, country, _ = MihomoChecker._query_exit(channel, 'trace', True)
                     if address in candidates:
                         record.update(display_ipv4=address, display_country=country)
+        round_obs = getattr(channel, 'exit_round_observations', None)
+        if isinstance(round_obs, list) and round_obs:
+            record['exit_round_observations'] = list(round_obs)
         record["exit_samples"] = samples
         if record.get("exit_only"):
             record["exit_elapsed_ms"] = round(elapsed * 1000, 3)
@@ -911,9 +912,9 @@ class MihomoChecker:
     def _check_shard(self, shard, worker_id, front=None, stage=None, *, synchronize=True):
         checker = MihomoChecker(self.cfg, worker_id=worker_id)
         checker.purity_cooldown = self.purity_cooldown
-        checker.cf_cooldown = self.cf_cooldown
-        checker.ig_client = self.ig_client
         checker.score_cache = self.score_cache
+        checker.attr_store = self.attr_store
+        checker.probe_coordinator = self.probe_coordinator
         checker.batch_stats = self.batch_stats
         checker.timings = self.timings
         checker.check_front = front
@@ -1010,9 +1011,6 @@ class MihomoChecker:
             with self._workers_lock:
                 self._workers.pop(worker_id, None)
             checker.stop()
-            cf_client = getattr(checker, "cf_client", None)
-            if cf_client is not None:
-                cf_client.close()
 
     def _run_stage(self, proxies, front=None):
         if not proxies:
@@ -1093,6 +1091,13 @@ class MihomoChecker:
             self.exit_history = ExitHistory(self.cfg)
         batch_size = self.cfg.connectivity_batch_size
         self.score_cache = ScoreCache(self.cfg.path.parent)
+        self.attr_store = ExitAttributeStore(self.cfg.path.parent)
+        self.probe_coordinator = ExitProbeCoordinator(
+            self.score_cache,
+            self.attr_store,
+            ttl_hours=self.cfg.data.get("attribute_ttl_hours", 24),
+            cooldown=self.purity_cooldown,
+        )
         try:
             return self._check_all(proxies)
         finally:
@@ -1103,7 +1108,13 @@ class MihomoChecker:
                                  "connectivity_batches": self.batch_stats.count,
                                  "connectivity_batch_max": self.batch_stats.largest,
                                  "connectivity_batch_errors": self.batch_stats.errors})
+            if self.probe_coordinator is not None:
+                self.summary.update(self.probe_coordinator.metrics())
             self.summary["score_cache_failed"] = self.score_cache.failed
+            self.probe_coordinator = None
+            if self.attr_store is not None:
+                self.attr_store.close()
+                self.attr_store = None
             self.score_cache.close()
             self.score_cache = None
 
@@ -1119,7 +1130,6 @@ class MihomoChecker:
         return scope == "all"
 
     def _check_all(self, proxies):
-        self.ig_client = IGRiskClient(self.ig_client.cooldown)
         score_units = self._score_units()
         rounds = 0 if self.exit_only else int(self.cfg.data.get("connectivity_rounds", 3))
         units = (rounds or 1) + score_units
@@ -1163,13 +1173,20 @@ class MihomoChecker:
             if is_racknerd(proxy) or not record.get("connectivity_skipped"):
                 candidates.append(proxy)
         eligible = candidates
-        if backends and candidates and self.cfg.data.get("purity_filter_enabled", False):
-            scored = apply_history(self.cfg, candidates, results)
-            eligible, _ = filter_by_purity(self.cfg, candidates, scored)
+        if backends and candidates:
+            scored = results
+            if self.cfg.data.get("purity_filter_enabled", False) and self.cfg.purity_attr_mode != "exit_only":
+                scored = apply_history(self.cfg, candidates, results)
+                eligible, _ = filter_by_purity(self.cfg, eligible, scored)
+            if self.cfg.purity_attr_mode == "dual_track" and self.cfg.data.get("attribute_filter_enabled", False):
+                eligible, _ = filter_by_attributes(self.cfg, eligible, scored)
         eligible_keys = {dedup_key(p) for p in eligible}
         if self.exit_history is not None and self.cfg.data.get('exit_dedup_enabled', True):
             candidates = [proxy for proxy in eligible if is_racknerd(proxy)]
-            candidates.extend(best_per_exit([proxy for proxy in eligible if not is_racknerd(proxy)], results, []))
+            candidates.extend(best_per_exit(
+                [proxy for proxy in eligible if not is_racknerd(proxy)],
+                results, [], prev_winners=self.prev_winners,
+            ))
         elif self.exit_history is not None:
             candidates = eligible
 
@@ -1234,18 +1251,6 @@ class MihomoChecker:
             "exit_missing_ip": lookups["failed"] - ip_only,
             "exit_missing_country": ip_only,
             "exit_errors": errors,
-            "cloudflare_enabled": bool(self.cfg.data.get("cloudflare_enabled", True)),
-            "cloudflare_measured": sum(bool(r.get("cf_measured")) for r in results.values()),
-            "cloudflare_unmeasured": sum(
-                bool(r.get("connected")) and not r.get("country_rejected") and r.get("cf_score") is None
-                for r in results.values()),
-            "cloudflare_ip_mismatched": sum(bool(r.get("cf_ip_mismatch"))
-                                             for r in results.values()),
-            "cloudflare_ig_enabled": self.ig_enabled,
-            "ig_measured": sum(bool(r.get("ig_measured")) for r in results.values()),
-            "ig_unmeasured": sum(bool(r.get("connected")) and not r.get("country_rejected")
-                                 and r.get("ig_score") is None for r in results.values()),
-            "ig_ip_mismatched": sum(bool(r.get("ig_ip_mismatch")) for r in results.values()),
         })
         return results
 

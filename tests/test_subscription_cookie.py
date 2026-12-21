@@ -149,24 +149,5 @@ class SubscriptionCookieTests(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
         self.start.assert_not_called()
 
-    def test_desktop_accepts_fixed_cookie_without_desktop_session_and_checks_origin(self):
-        self.client.close()
-        self.client = TestClient(web.app, base_url='http://127.0.0.1:18080')
-        self.addCleanup(self.client.close)
-        self.client.headers['X-Requested-With'] = 'XMLHttpRequest'
-        self.set_cookie()
-        with patch.dict(os.environ, {'CLASH_MERGE_DESKTOP': '1', 'PORT': '18080'}):
-            response = self.client.post('/api/subscriptions', json={'url': self.url})
-            self.assertEqual(response.status_code, 200, response.text)
-            response = self.client.request('DELETE', '/api/subscriptions', json={'url': self.url},
-                                           headers={'Origin': 'https://other.example.invalid'})
-            self.assertEqual(response.status_code, 403)
-            self.assertEqual(len(self.cfg.subscriptions), 1)
-            response = self.client.request('DELETE', '/api/subscriptions', json={'url': self.url})
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(self.cfg.subscriptions, [])
-        self.start.assert_not_called()
-
-
 if __name__ == '__main__':
     unittest.main()

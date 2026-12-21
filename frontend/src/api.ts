@@ -14,22 +14,6 @@ export interface Config {
   subscription_url: string
   v2rayn_subscription_url: string
   subscription_api_auth: { cookie_name: string; cookie_value: string }
-  desktop: {
-    enabled: boolean
-    autorun: boolean
-    core_available: boolean
-    data_dir: string
-    resources?: {
-      available: boolean
-      recommended_workers: number
-      available_memory_gib: number
-      total_memory_gib: number
-      cpu_percent: number
-      logical_cpus: number
-      memory_tight: boolean
-      reason?: string
-    }
-  }
   check_front: { configured: boolean; name?: string; type?: string; server?: string; port?: number }
   check_front_enabled: boolean
   connectivity_enabled: boolean
@@ -54,9 +38,13 @@ export interface Config {
   purity_filter_enabled: boolean
   purity_workers: number
   purity_delay_screen: boolean
-  cloudflare_enabled: boolean
-  cloudflare_ig_enabled: boolean
-  linuxdo_purity_threshold: number
+  purity_attr_mode?: 'shadow' | 'dual_track' | 'exit_only'
+  attribute_ttl_hours?: number
+  attribute_filter_enabled?: boolean
+  attribute_require_residential?: boolean
+  attribute_forbid_broadcast?: boolean
+  attribute_group_enabled?: boolean
+  decision_retention_runs?: number
   ini_url: string
   subconverter_base: string
   output_path: string
@@ -163,6 +151,7 @@ export interface Report {
   step_timings?: Record<string, number>
   check_timings?: Record<string, number>
   purity_filter_kept?: number
+  attribute_filter_kept?: number
   renamed_keyword_kept?: number
   chain_dependency_kept?: number
   excluded_protocols?: string[]
@@ -193,6 +182,269 @@ export interface Status {
     cancel_requested?: boolean
     finish_requested?: boolean
   }
+}
+
+export interface RunMetrics {
+  unique_exit_ips?: number
+  unique_ips?: number
+  ippure_requests_total?: number
+  requests?: number
+  coalesced_count?: number
+  coalesced?: number
+  cache_hits?: number
+  rate_limited_count?: number
+  http_429?: number
+  total_in?: number
+  proxies_out?: number
+  [key: string]: number | string | boolean | null | undefined
+}
+
+export interface FunnelStage {
+  stage: string
+  label: string
+  input: number
+  kept: number
+  rejected: number
+}
+
+export interface FunnelResponse {
+  run_id: string
+  mode: string
+  stages: FunnelStage[]
+}
+
+export interface FinishPreviewResponse {
+  running: boolean
+  completed_nodes: number
+  total_nodes: number
+  skipped_nodes: number
+  previous_published_proxies: number
+  guard_risk: boolean
+  warning?: string | null
+}
+
+export interface ExitAttributeRow {
+  ip: string
+  ip_family?: 'ipv4' | 'ipv6' | null
+  score?: number | null
+  country?: string | null
+  attr_status?: AttrStatus | string | null
+  is_residential?: boolean | null
+  is_broadcast?: boolean | null
+  asn?: number | null
+  as_organization?: string | null
+  checked_at?: string | null
+  expires_at?: string | null
+  updated?: string | null
+  sources: string[]
+  names: string[]
+}
+
+export interface ExitAttributesResponse {
+  items: ExitAttributeRow[]
+  total: number
+  page: number
+  size: number
+  countries: string[]
+}
+
+export interface ClearAttributesPreview {
+  scope: 'ip' | 'expired' | 'all'
+  affected_exits: number
+  affected_score_rows: number
+  affected_attribute_rows: number
+  affected_history_nodes: number
+}
+
+export interface ClearAttributesResult {
+  ok: boolean
+  error?: string
+  cleared_scores: number
+  cleared_attributes: number
+  cleared_history: number
+}
+
+export interface PolicyPreviewRequest {
+  purity_enabled?: boolean
+  purity_attr_mode?: 'shadow' | 'dual_track' | 'exit_only'
+  purity_filter_enabled?: boolean
+  purity_threshold?: number
+  attribute_filter_enabled?: boolean
+  attribute_require_residential?: boolean
+  attribute_forbid_broadcast?: boolean
+  attribute_group_enabled?: boolean
+}
+
+export interface PolicyPreviewGroup {
+  name: string
+  current_count: number
+  projected_count: number
+  emptied: boolean
+}
+
+export interface PolicyPreviewResponse {
+  has_baseline: boolean
+  run_id?: string | null
+  current_published_count: number
+  projected_published_count: number
+  added_nodes: string[]
+  removed_nodes: string[]
+  groups: PolicyPreviewGroup[]
+  guard_warning?: string | null
+}
+
+export interface RunSummary {
+  run_id: string
+  kind: 'full' | 'exit_only' | 'reapply' | string
+  mode: 'dual_track' | 'shadow' | 'exit_only' | string
+  started_at: string
+  finished_at?: string | null
+  ok: boolean
+  early_finish: boolean
+  publish_version?: string | null
+  metrics?: RunMetrics | null
+}
+
+export interface RunsResponse {
+  items: RunSummary[]
+}
+
+export type DecisionRole = 'winner' | 'standby' | 'rejected'
+export type NodeRoleFilter = 'all' | DecisionRole | 'ip_mismatch' | 'attr_incomplete'
+export type TriStateFilter = 'all' | 'true' | 'false' | 'unknown'
+export type AttrStatus = 'valid' | 'partial' | 'expired' | 'failed' | 'disabled' | 'ip_mismatch'
+
+export interface NodeListItem {
+  config_id: string
+  display_name: string
+  protocol: string
+  server_masked: string
+  exit_ip: string | null
+  ip_family: 'ipv4' | 'ipv6' | null
+  exit_status: string
+  country_code: string | null
+  purity_score: number | null
+  purity_source: 'current' | 'daily' | 'history' | 'none' | string | null
+  attr_status: AttrStatus | string | null
+  is_residential: boolean | null
+  is_broadcast: boolean | null
+  asn: number | null
+  as_organization: string | null
+  decision_role: DecisionRole
+  standby_rank: number | null
+  reject_stage: string | null
+  reject_reason: string | null
+  tie_break_basis: string | null
+  assigned_groups: string[]
+  source_count: number
+  has_mcii_source: boolean
+}
+
+export interface NodesFacets {
+  by_role: Record<string, number>
+  by_attr_status: Record<string, number>
+  countries: { code: string; count: number }[]
+}
+
+export interface NodesListResponse {
+  run_id: string | null
+  mode: string | null
+  total: number
+  page: number
+  size: number
+  facets: NodesFacets
+  items: NodeListItem[]
+}
+
+export interface ExitObservation {
+  id?: number
+  site_url: string
+  source_group: string
+  round_no: number
+  observed_ip: string | null
+  ip_family: 'ipv4' | 'ipv6' | null
+  status: string
+  error_detail?: string | null
+  observed_at?: string | null
+}
+
+export interface NodePeer {
+  config_id: string
+  display_name: string
+  protocol: string
+  decision_role: DecisionRole
+  standby_rank: number | null
+  successes?: number | null
+  attempts?: number | null
+  delay_ms?: number | null
+  exit_elapsed_ms?: number | null
+  purity_score?: number | null
+  tie_break_basis?: string | null
+}
+
+export interface NodeSourceRef {
+  source_id: string
+  source_type: string
+  source_origin: 'local_measured' | 'upstream_mcii' | string
+  alias_name: string
+  upstream_exit_ip?: string | null
+  imported_at?: string | null
+}
+
+export interface NodeProbeInfo {
+  probe_id?: string | null
+  chain_id?: string | null
+  front_chain?: string[]
+  front_config_id?: string | null
+  front_display_name?: string | null
+  core_version?: string | null
+  ip_family?: 'ipv4' | 'ipv6' | null
+  exit_only?: boolean
+  connectivity_skipped?: boolean
+  attempts?: number
+  successes?: number
+  delay_ms?: number | null
+  exit_elapsed_ms?: number | null
+  connected?: boolean
+  error_reason?: string | null
+}
+
+export interface NodeDetailResponse {
+  run_id: string
+  mode: string
+  node: NodeListItem & {
+    winner_config_id?: string | null
+    front_config_id?: string | null
+    transport?: string | null
+  }
+  exit: {
+    exit_ip: string | null
+    ip_family: 'ipv4' | 'ipv6' | null
+    exit_status: string
+    exit_group_key?: string | null
+    observations: ExitObservation[]
+  }
+  purity: {
+    fraud_score: number | null
+    source: 'current' | 'daily' | 'history' | 'none' | string | null
+    in_low_purity_group: boolean
+    threshold: number | null
+  }
+  attributes: {
+    source: string | null
+    status: AttrStatus | string | null
+    is_residential: boolean | null
+    is_broadcast: boolean | null
+    asn: number | null
+    as_organization: string | null
+    country_code: string | null
+    checked_at?: string | null
+    expires_at?: string | null
+    error_reason?: string | null
+  }
+  probe: NodeProbeInfo | null
+  group_peers: NodePeer[]
+  sources: NodeSourceRef[]
 }
 
 export interface Result {

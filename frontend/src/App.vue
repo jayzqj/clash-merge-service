@@ -1,18 +1,20 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, watch } from 'vue'
+import { defineAsyncComponent, onMounted, onUnmounted, watch } from 'vue'
 import AppLayout from './components/layout/AppLayout.vue'
 import Toast from './components/common/Toast.vue'
 import Overview from './views/Overview.vue'
 import Sources from './views/Sources.vue'
-import Mcii from './views/Mcii.vue'
-import ScoreCache from './views/ScoreCache.vue'
-import DynamicExits from './views/DynamicExits.vue'
-import Report from './views/Report.vue'
-import Settings from './views/Settings.vue'
-import { config, status, changed, connectionError, current, links, mobileOpen, refresh, stopPolling } from './state'
+import { config, status, changed, connectionError, current, links, mobileOpen, refresh, stopPolling, syncHash } from './state'
+
+const Nodes = defineAsyncComponent(() => import('./views/Nodes.vue'))
+const Mcii = defineAsyncComponent(() => import('./views/Mcii.vue'))
+const ScoreCache = defineAsyncComponent(() => import('./views/ScoreCache.vue'))
+const DynamicExits = defineAsyncComponent(() => import('./views/DynamicExits.vue'))
+const Report = defineAsyncComponent(() => import('./views/Report.vue'))
+const Settings = defineAsyncComponent(() => import('./views/Settings.vue'))
 
 function navigate() {
-  current.value = links.find(link => link.id === location.hash.slice(1)) ?? links[0]
+  syncHash()
 }
 function checkDrafts(event: BeforeUnloadEvent) {
   if (links.some(link => changed(link.id))) {
@@ -45,6 +47,7 @@ onUnmounted(() => {
     </div>
     <template v-if="config && status">
       <Overview v-if="current.id === 'overview'" :config="config" :status="status" />
+      <Nodes v-else-if="current.id === 'nodes'" :config="config" :running="status.running" />
       <Sources v-else-if="current.id === 'sources'" :config="config" />
       <Mcii v-else-if="current.id === 'mcii'" />
       <ScoreCache v-else-if="current.id === 'score-cache'" :running="status.running" />

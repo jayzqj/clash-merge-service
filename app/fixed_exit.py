@@ -8,9 +8,8 @@ import httpx
 from curl_cffi import requests as curl_requests
 
 from app.config import DEFAULTS
-from app.ig import IG_ORIGIN
-from app.ippure import CF_SUMMARY_URL, CHROME_HEADERS
-from app.merge import dedup_key
+from app.ippure import CHROME_HEADERS
+from app.merge import config_id, dedup_key
 from app.names import country_from_name, is_racknerd
 from app.purity_history import _replace_history
 from app.schedule import now_cst
@@ -22,7 +21,7 @@ BACKUP_SITES = ('https://v4.ident.me', 'https://ipv4.ip.sb/ip')
 IPV6_SITES = ('https://api6.ipify.org', 'https://ipv6.icanhazip.com', 'https://ipv6.ip.sb/ip')
 TRACE_SITES = {'trace': 'https://www.cloudflare.com/cdn-cgi/trace', 'ipsb': 'https://api.ip.sb/geoip'}
 KNOWN_SITES = frozenset((*SITES, *CN_SITES, *BACKUP_SITES, *IPV6_SITES, *TRACE_SITES.values(),
-                         DEFAULTS['purity_info_url'], CF_SUMMARY_URL, IG_ORIGIN + '/cdn-cgi/trace'))
+                         DEFAULTS['purity_info_url']))
 DYNAMIC = '本轮出口变化'
 CHANGED = '历史出口变化'
 UNKNOWN = '出口验证不足'
@@ -86,9 +85,83 @@ def add_site(sites, address, url):
             urls.append(url)
 
 
+def _obs_status(label: str) -> tuple[str, str | None]:
+    if label == '有效':
+        return 'ok', None
+    if label == '本机地址':
+        return 'local_ip', label
+    if label == '无效地址':
+        return 'invalid', label
+    if label == '超时':
+        return 'timeout', label
+    return 'http_err', label
+
+
+def _build_exit_observations(samples, current_sites, existing_obs, local_ip, local_v6):
+    obs = []
+    seen_round0 = set()
+    if isinstance(existing_obs, list) and existing_obs:
+        for item in existing_obs:
+            if not isinstance(item, dict) or not item.get('site_url'):
+                continue
+            obs.append({
+                'site_url': str(item['site_url'])[:256],
+                'round_no': int(item.get('round_no', 0) or 0),
+                'observed_ip': item.get('observed_ip'),
+                'status': str(item.get('status') or 'ok'),
+                'error_detail': item.get('error_detail'),
+            })
+    elif isinstance(samples, list):
+        for round_idx, row in enumerate(samples, start=1):
+            if not isinstance(row, list):
+                continue
+            if len(row) == len(IPV6_SITES) and any(isinstance(ip, str) and ':' in ip for ip in row):
+                urls = IPV6_SITES
+            else:
+                urls = (*SITES, *CN_SITES, *BACKUP_SITES)
+            for idx, ip in enumerate(row):
+                url = urls[idx] if idx < len(urls) else f'sample-{idx}'
+                clean = public_ip(ip)
+                if clean:
+                    status = 'local_ip' if clean in (local_ip, local_v6) else 'ok'
+                    err = '本机地址' if status == 'local_ip' else None
+                else:
+                    continue
+                obs.append({
+                    'site_url': url,
+                    'round_no': round_idx,
+                    'observed_ip': clean,
+                    'status': status,
+                    'error_detail': err,
+                })
+                seen_round0.add((url, clean))
+    if isinstance(current_sites, dict):
+        for addr, urls in current_sites.items():
+            clean = public_ip(addr)
+            if not clean or not isinstance(urls, list):
+                continue
+            for url in urls:
+                if (url, clean) in seen_round0:
+                    continue
+                # Skip duplicate round-0 entry if already recorded from sample_exit rounds
+                if any(o['site_url'] == url and o['observed_ip'] == clean for o in obs):
+                    continue
+                status = 'local_ip' if clean in (local_ip, local_v6) else 'ok'
+                obs.append({
+                    'site_url': str(url)[:256],
+                    'round_no': 0,
+                    'observed_ip': clean,
+                    'status': status,
+                    'error_detail': '本机地址' if status == 'local_ip' else None,
+                })
+    return obs
+
+
 def sample_exit(checker, proxy):
     stats = checker.exit_site_stats = {}
     sources = checker.exit_ip_sites = {}
+    observations = checker.exit_round_observations = []
+    round_counts: dict[str, int] = {}
     local = local_ipv4()
 
     def query(url):
@@ -113,6 +186,16 @@ def sample_exit(checker, proxy):
         for url, (address, status) in zip(sites, pool.map(query, sites)):
             counts = stats.setdefault(url, {})
             counts[status] = counts.get(status, 0) + 1
+            round_no = round_counts.get(url, 0) + 1
+            round_counts[url] = round_no
+            obs_status, obs_err = _obs_status(status)
+            observations.append({
+                'site_url': url,
+                'round_no': round_no,
+                'observed_ip': address,
+                'status': obs_status,
+                'error_detail': obs_err,
+            })
             add_site(sources, address, url)
             values.append(address)
         return values
@@ -223,9 +306,8 @@ class ExitHistory:
                     addresses.add(address)
             if address := public_ip(record.get('trace_ip')):
                 addresses.add(address)
-            for metric in ('cf', 'ig'):
-                if record.get(metric + '_measured') and (address := public_ip(record.get(metric + '_exit_ip'))):
-                    addresses.add(address)
+            if record.get('measured') and (address := public_ip(record.get('exit_ip'))):
+                addresses.add(address)
             if not addresses:
                 return UNKNOWN, []
             if not is_racknerd(proxy) or record.get('front_key'):
@@ -237,7 +319,7 @@ class ExitHistory:
         is_v6 = any(':' in ip for ip in addresses)
         if is_v6 and (self.local_v6 in addresses or any(':' not in ip for ip in addresses)):
             return UNKNOWN, sorted(addresses)
-        probes = {address for field in ('trace_ip', 'exit_ip', 'cf_exit_ip', 'ig_exit_ip')
+        probes = {address for field in ('trace_ip', 'exit_ip')
                   if (address := public_ip(record.get(field))) and (':' in address) == is_v6}
         if relaxed:
             probes.intersection_update(addresses)
@@ -250,8 +332,16 @@ class ExitHistory:
             if not addresses or local in probes:
                 return UNKNOWN, sorted(addresses)
         observed = sorted(addresses)
-        if (len(addresses) > 1 or record.get('cf_ip_mismatch') or record.get('ig_ip_mismatch')
-                or record.get('purity_ip_mismatch')) and not allows_rotation(self.policy, addresses):
+        mismatch_ip = public_ip(record.get('purity_mismatch_ip'))
+        if mismatch_ip:
+            if (':' in mismatch_ip) != is_v6:
+                return DYNAMIC, sorted(addresses | {mismatch_ip})
+            check_addrs = addresses | {mismatch_ip}
+            if not allows_rotation(self.policy, check_addrs):
+                return DYNAMIC, sorted(check_addrs)
+            addresses = check_addrs
+            observed = sorted(addresses)
+        elif (len(addresses) > 1 or record.get('purity_ip_mismatch')) and not allows_rotation(self.policy, addresses):
             return DYNAMIC, observed
         known = self.history_ips(previous)
         history = {ip for ip in known if (':' in ip) == is_v6}
@@ -282,11 +372,11 @@ class ExitHistory:
                 continue
             reason, observed = self.evaluate(proxy, record)
             current = record.pop('exit_ip_sites', {})
-            if record.get('cf_measured'):
-                add_site(current, record.get('cf_exit_ip'), CF_SUMMARY_URL)
-            if record.get('ig_measured'):
-                add_site(current, record.get('ig_exit_ip'), IG_ORIGIN + '/cdn-cgi/trace')
             samples = record.pop('exit_samples', [])
+            round_obs = record.pop('exit_round_observations', None)
+            snapshot_obs = _build_exit_observations(samples, current, round_obs, self.local_ip, self.local_v6)
+            if snapshot_obs:
+                record['exit_observations'] = snapshot_obs
             record['observed_ips'] = observed
             if record.get('exit_only'):
                 record['connected'] = reason is None
@@ -303,8 +393,29 @@ class ExitHistory:
                 if CN_SITES[0] in record.get('exit_site_stats', {}) and repeated_sources(
                         [row[:len(SITES) + len(CN_SITES)] for row in samples], self.local_ip) and ':' not in observed[0]:
                     record['cn_exit_recovered'] = True
-                if record.get('exit_ip') not in observed:
+                probed_ip = record.get('exit_ip')
+                if probed_ip not in observed:
                     record['exit_ip'] = observed[0]
+                if probed_ip is not None and probed_ip != record['exit_ip']:
+                    # Hard invariant: never attach probed_ip's score, country, or exit attributes to a different exit IP
+                    # (preserve strict-mode geoip fallback when scoring/attributes are disabled).
+                    strict_geoip_only = (
+                        self.verification not in ('relaxed', 'optional')
+                        and record.get('exit_lookup') in ('trace', 'ipsb')
+                        and not record.get('measured')
+                        and record.get('score') is None
+                        and record.get('attr_status') in (None, 'disabled')
+                    )
+                    for stale_key in (
+                        'score', 'measured', 'score_source',
+                        'is_residential', 'is_broadcast', 'asn', 'as_organization',
+                        'attr_status', 'attr_checked_at', 'attr_expires_at', 'attr_error_reason',
+                    ):
+                        record.pop(stale_key, None)
+                    if not strict_geoip_only:
+                        record.pop('country', None)
+                elif probed_ip is None and self.verification in ('relaxed', 'optional') and record.get('trace_ip') and record.get('trace_ip') != record['exit_ip']:
+                    record.pop('country', None)
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)
                 if previous == 'changed' or len(combined) > len({':' in ip for ip in combined}):
                     record['dynamic_exit_passed'] = True
@@ -347,23 +458,100 @@ def quality(record):
     return -rate, record.get('delay_ms') or float('inf')
 
 
-def best_per_exit(proxies, records, rejected):
-    def group(proxy):
-        key = dedup_key(proxy)
-        return records[key].get('exit_ip') or key, proxy['type'].lower()
+def _format_delay(value) -> str:
+    if value is None or value == float('inf'):
+        return 'inf'
+    return f'{int(round(value))}ms'
 
-    winners = {}
+
+def _tie_break_basis(winner_rec: dict, winner_cid: str, peer_rec: dict, peer_cid: str,
+                     prev_winners: set[str]) -> str:
+    w_exit_only = bool(winner_rec.get('exit_only'))
+    p_exit_only = bool(peer_rec.get('exit_only'))
+    if w_exit_only and p_exit_only:
+        w_succ = int(winner_rec.get('exit_successes', 0) or 0)
+        p_succ = int(peer_rec.get('exit_successes', 0) or 0)
+        if w_succ != p_succ:
+            return f'exit_successes:{w_succ}>{p_succ}'
+        w_ms = winner_rec.get('exit_elapsed_ms', float('inf'))
+        p_ms = peer_rec.get('exit_elapsed_ms', float('inf'))
+        if w_ms != p_ms:
+            return f'exit_elapsed:{_format_delay(w_ms)}<{_format_delay(p_ms)}'
+    else:
+        w_att = winner_rec.get('connectivity_attempts') or 0
+        w_succ = int(winner_rec.get('connectivity_successes', 0) or 0)
+        w_rate = w_succ / w_att if w_att else -1
+        p_att = peer_rec.get('connectivity_attempts') or 0
+        p_succ = int(peer_rec.get('connectivity_successes', 0) or 0)
+        p_rate = p_succ / p_att if p_att else -1
+        if w_rate != p_rate:
+            return f'success_rate:{w_succ}/{w_att}>{p_succ}/{p_att}'
+        w_delay = winner_rec.get('delay_ms') or float('inf')
+        p_delay = peer_rec.get('delay_ms') or float('inf')
+        if w_delay != p_delay:
+            return f'delay:{_format_delay(w_delay)}<{_format_delay(p_delay)}'
+    if (winner_cid in prev_winners) and (peer_cid not in prev_winners):
+        return 'prev_winner'
+    return 'config_id'
+
+
+def _exit_group_key(proxy: dict, record: dict, cid: str) -> tuple[str, str]:
+    protocol = str(proxy.get('type', '')).lower()
+    raw_exit = record.get('exit_ip')
+    exit_ip = raw_exit.strip() if isinstance(raw_exit, str) else ''
+    if exit_ip:
+        return f'{protocol}|{exit_ip}', exit_ip
+    return f'unverified|{cid}', ''
+
+
+def best_per_exit(proxies, records, rejected, *,
+                  prev_winners: set[str] | None = None,
+                  decisions_out: dict | None = None):
+    prev_set = set(prev_winners) if prev_winners else set()
+    groups: dict[str, list[tuple[dict, dict, str, str]]] = {}
+    meta: list[tuple[dict, str, str, str]] = []
     for proxy in proxies:
-        current = winners.get(group(proxy))
-        if current is None or quality(records[dedup_key(proxy)]) < quality(records[dedup_key(current)]):
-            winners[group(proxy)] = proxy
+        key = dedup_key(proxy)
+        cid = config_id(proxy)
+        record = records.get(key, {})
+        gkey, exit_ip = _exit_group_key(proxy, record, cid)
+        groups.setdefault(gkey, []).append((proxy, record, cid, exit_ip))
+        meta.append((proxy, cid, gkey, exit_ip))
+
+    winners_by_group: dict[str, dict] = {}
+    for gkey, items in groups.items():
+        ranked = sorted(
+            items,
+            key=lambda item: (*quality(item[1]), 0 if item[2] in prev_set else 1, item[2]),
+        )
+        w_proxy, w_rec, w_cid, _w_ip = ranked[0]
+        winners_by_group[gkey] = w_proxy
+        if decisions_out is not None:
+            for rank, (_proxy, rec, cid, _ip) in enumerate(ranked):
+                if rank == 0:
+                    basis = ('sole_candidate' if len(ranked) == 1
+                             else _tie_break_basis(w_rec, w_cid, ranked[1][1], ranked[1][2], prev_set))
+                    role = 'winner'
+                else:
+                    basis = _tie_break_basis(w_rec, w_cid, rec, cid, prev_set)
+                    role = 'standby'
+                decisions_out[cid] = {
+                    'exit_group_key': gkey,
+                    'decision_role': role,
+                    'standby_rank': rank,
+                    'winner_config_id': w_cid,
+                    'tie_break_basis': basis,
+                    'group_size': len(ranked),
+                }
+
     kept = []
-    for proxy in proxies:
-        winner = winners[group(proxy)]
+    for proxy, cid, gkey, exit_ip in meta:
+        winner = winners_by_group[gkey]
         if proxy is winner:
             kept.append(proxy)
         else:
-            address, protocol = group(proxy)
+            protocol = str(proxy.get('type', '')).lower()
+            address = exit_ip or f'unverified|{cid[:12]}'
             rejected.append(f"{proxy['name']} · {protocol} {address} → 保留 {winner['name']}")
     return kept
 

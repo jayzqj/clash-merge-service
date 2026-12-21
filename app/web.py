@@ -41,6 +41,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import Config, MAX_SKIP_KEYWORDS
+from app.api_nodes import create_nodes_router
 from app.fixed_exit import BACKUP_SITES, CN_SITES, IPV6_SITES, SITES, ExitHistory
 from app.names import CC_TO_CN
 from app.pipeline import ServiceState, load_state, persist_state, reschedule, run_pipeline, scheduler_loop
@@ -55,14 +56,14 @@ from app.node_links import import_source, import_sources, is_node_source, normal
 
 log = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
-DESKTOP_EXIT = None
+ADMIN_USER = os.environ.get("ADMIN_USER", "jayzqj")
 SUBSCRIPTION_API_COOKIE = "clash_merge_source_auth"
 SSO_COOKIE = "__Host-clash-admin"
 CHECKIN = "https://autocheckin.9527653.xyz"
 
 
 def _shared_login() -> bool:
-    return not runtime.desktop_mode() and runtime.public_base() == "https://xiuyuan.9527653.xyz"
+    return runtime.public_base() == "https://xiuyuan.9527653.xyz"
 
 
 def _session(value: str, *, exchange=False, logout=False):
@@ -92,11 +93,6 @@ if not _admin_password and os.environ.get("ADMIN_PASSWORD_FILE"):
 
 
 def _check_auth(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)) -> str:
-    if runtime.desktop_mode():
-        token = os.environ.get("CLASH_MERGE_DESKTOP_TOKEN", "")
-        if token and secrets.compare_digest(request.cookies.get("clash_merge_session", ""), token):
-            return "desktop"
-        raise HTTPException(status_code=401, detail="请从系统托盘重新打开配置页面")
     if credentials is None and _shared_login():
         return _session(request.cookies.get(SSO_COOKIE, ""))["username"]
     if not _admin_password:
@@ -231,14 +227,12 @@ async def lifespan(app: FastAPI):
     global CFG, STATE
     CFG = Config.load()
     runtime.ensure_subscription_api_token(CFG.path.parent)
-    if not runtime.desktop_mode():
-        # Desktop sets this in desktop.prepare_data().
-        os.environ["CLASH_MERGE_SUB_TOKEN"] = runtime.ensure_subscription_token(CFG.path.parent)
-        for error in CFG.output_path_errors():
-            log.error("config: %s — rounds will fail until config.json is fixed", error)
-        if not runtime.public_base():
-            log.warning("CLASH_MERGE_PUBLIC_BASE is unset or not an https origin; "
-                        "the admin page and notifications cannot show the subscription URL")
+    os.environ["CLASH_MERGE_SUB_TOKEN"] = runtime.ensure_subscription_token(CFG.path.parent)
+    for error in CFG.output_path_errors():
+        log.error("config: %s — rounds will fail until config.json is fixed", error)
+    if not runtime.public_base():
+        log.warning("CLASH_MERGE_PUBLIC_BASE is unset or not an https origin; "
+                    "the admin page and notifications cannot show the subscription URL")
     STATE = load_state(CFG)
     task = _spawn(scheduler_loop(CFG, STATE))
     _spawn(mcii.refresh_loop(CFG))
@@ -298,12 +292,6 @@ async def csrf_guard(request: Request, call_next):
     POST to /api/*. Mutating API calls must carry the
     ``X-Requested-With`` header, which a cross-site page cannot set
     without a CORS preflight (and this app allows no CORS)."""
-    if runtime.desktop_mode():
-        if request.url.hostname not in ("127.0.0.1", "localhost"):
-            return JSONResponse(status_code=403, content={"detail": "local access only"})
-        origin = request.headers.get("origin")
-        if origin and origin != runtime.desktop_url():
-            return JSONResponse(status_code=403, content={"detail": "untrusted origin"})
     if request.method == "POST" and request.url.path == "/api/sso":
         if not _shared_login() or request.headers.get("origin") != CHECKIN:
             return JSONResponse(status_code=403, content={"detail": "untrusted origin"})
@@ -324,22 +312,23 @@ async def csrf_guard(request: Request, call_next):
 # Everything else is denied; the
 # page loads no external script, font or image, and talks only to its
 # own origin. frame-ancestors/X-Frame-Options stop click-jacking.
-def _csp(nonce: str) -> str:
+def _csp() -> str:
     return ("default-src 'none'; "
-            f"script-src 'nonce-{nonce}'; "
-            "style-src 'unsafe-inline'; "
-            "img-src data:; connect-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self'; "
+            "img-src 'self' data:; "
+            "font-src 'self'; "
+            "connect-src 'self'; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    request.state.csp_nonce = secrets.token_urlsafe(16)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
-    response.headers.setdefault("Content-Security-Policy", _csp(request.state.csp_nonce))
+    response.headers.setdefault("Content-Security-Policy", _csp())
     if request.url.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -377,8 +366,7 @@ def _set_subscription_api_cookie(response, request: Request, token: str) -> None
         return
     response.set_cookie(SUBSCRIPTION_API_COOKIE, token, path="/api/subscriptions",
                         httponly=True, samesite="strict",
-                        secure=request.url.scheme == "https" or (
-                            not runtime.desktop_mode() and bool(runtime.public_base())))
+                        secure=request.url.scheme == "https" or bool(runtime.public_base()))
 
 
 @app.get("/health")
@@ -411,7 +399,13 @@ def logout(request: Request):
     return response
 
 
+_ADMIN_DIR = Path(__file__).parent / "static" / "admin"
+_ADMIN_INDEX = _ADMIN_DIR / "index.html"
+_ADMIN_ASSETS = _ADMIN_DIR / "assets"
+
+
 @app.get("/admin")
+@app.get("/admin/")
 def admin_page(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
     try:
         _check_auth(request, credentials)
@@ -420,22 +414,27 @@ def admin_page(request: Request, credentials: HTTPBasicCredentials | None = Depe
             raise
         return RedirectResponse(CHECKIN + "/login?site=clash", status_code=303,
                                 headers={"Cache-Control": "no-store"})
-    nonce = getattr(request.state, "csp_nonce", "") or secrets.token_urlsafe(16)
-    response = HTMLResponse(_admin_html(nonce))
+    if not _ADMIN_INDEX.is_file():
+        raise HTTPException(status_code=503, detail="管理前端尚未构建（缺少 app/static/admin/index.html）")
+    response = HTMLResponse(_ADMIN_INDEX.read_text(encoding="utf-8"),
+                            headers={"Cache-Control": "no-store"})
     _set_subscription_api_cookie(response, request, _subscription_api_token())
     return response
 
 
-_ADMIN_PAGE = Path(__file__).parent / "static" / "admin.html"
-
-
-def _admin_html(nonce: str) -> str:
-    """Read the deployed page on each visit and sign its single inline script."""
-    raw = _ADMIN_PAGE.read_text(encoding="utf-8")
-    if raw.count("<script>") != 1 or len(re.findall(r"<script\b", raw, re.I)) != 1:
-        raise RuntimeError("admin.html must contain exactly one unattributed <script> tag "
-                           "for CSP nonce injection")
-    return raw.replace("<script>", f'<script nonce="{nonce}">', 1)
+@app.get("/admin/assets/{asset_path:path}")
+def admin_asset(asset_path: str, _user: str = Depends(_check_auth)):
+    if not asset_path or "\\" in asset_path or "\x00" in asset_path:
+        raise HTTPException(status_code=404, detail="not found")
+    base = _ADMIN_ASSETS.resolve()
+    target = (base / asset_path).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="not found") from None
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 @app.get("/api/status")
@@ -463,12 +462,10 @@ async def api_status(summary: bool = False, _user: str = Depends(_check_auth)):
         if last.get("exit_errors"):
             compact["exit_error_groups"] = issue_summary(last["exit_errors"])
             compact["exit_error_nodes"] = len(last["exit_errors"])
-        for metric, enabled in (("purity", "purity_enabled"), ("cf", "cloudflare_enabled"),
-                                ("ig", "cloudflare_ig_enabled")):
-            issues = last.get(metric + "_errors")
-            if issues is not None and last.get(enabled, True):
-                compact[metric + "_error_nodes"] = len(issues)
-                compact[metric + "_error_groups"] = issue_summary(issues)
+        issues = last.get("purity_errors")
+        if issues is not None and last.get("purity_enabled", True):
+            compact["purity_error_nodes"] = len(issues)
+            compact["purity_error_groups"] = issue_summary(issues)
         status["last_run"] = compact
     return status
 
@@ -520,29 +517,10 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
         | PROTOCOLS)
     view["subscription_url"] = runtime.subscription_url()
     view["v2rayn_subscription_url"] = runtime.subscription_url("v2rayn")
-    view["desktop"] = {"enabled": runtime.desktop_mode()}
-    if runtime.desktop_mode():
-        from app.resources import resource_recommendation
-        view["desktop"].update(autorun=runtime.autorun_enabled(),
-                               data_dir=str(runtime.desktop_data_dir()),
-                               core_available=Path(_cfg().data["mihomo_bin"]).is_file(),
-                               resources=await asyncio.to_thread(resource_recommendation))
     token = _subscription_api_token()
     view["subscription_api_auth"] = {"cookie_name": SUBSCRIPTION_API_COOKIE, "cookie_value": token}
     response = JSONResponse(view)
     _set_subscription_api_cookie(response, request, token)
-    return response
-
-
-@app.get("/desktop/open")
-async def desktop_open(token: str):
-    expected = os.environ.get("CLASH_MERGE_DESKTOP_TOKEN", "")
-    if not runtime.desktop_mode() or not expected or not secrets.compare_digest(token, expected):
-        raise HTTPException(status_code=403, detail="invalid desktop session")
-    response = RedirectResponse("/admin", status_code=303)
-    response.set_cookie("clash_merge_session", expected, httponly=True, samesite="strict")
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
@@ -581,7 +559,7 @@ def review_nodes(snapshot: str, _user: str = Depends(_check_auth)):
 
 @app.post('/api/node-review')
 def create_review(body: ReviewSelection, _user: str = Depends(_check_auth)):
-    base = runtime.desktop_url() if runtime.desktop_mode() else runtime.public_base()
+    base = runtime.public_base()
     try:
         token, count = review.create(_cfg(), _review_rows(body.snapshot), body.ids)
     except ValueError as error:
@@ -634,29 +612,6 @@ def v2rayn_subscription(token: str):
                              "X-Subscription-Skipped": str(sum(skipped.values()))})
 
 
-class AutorunIn(BaseModel):
-    enabled: bool = Field(strict=True)
-
-
-@app.put("/api/desktop/autorun")
-async def desktop_autorun(body: AutorunIn, _user: str = Depends(_check_auth)):
-    if not runtime.desktop_mode():
-        raise HTTPException(status_code=404, detail="desktop only")
-    try:
-        runtime.set_autorun(body.enabled)
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail="无法修改当前用户开机启动设置") from exc
-    return {"ok": True, "enabled": runtime.autorun_enabled()}
-
-
-@app.post("/api/desktop/exit")
-async def desktop_exit(_user: str = Depends(_check_auth)):
-    if not runtime.desktop_mode() or DESKTOP_EXIT is None:
-        raise HTTPException(status_code=404, detail="desktop only")
-    asyncio.get_running_loop().call_later(0.5, DESKTOP_EXIT)
-    return {"ok": True}
-
-
 # Field bounds (security review S7): the admin is trusted, so these are
 # guard rails against a fat-finger or a runaway config file, not an
 # attacker. URLs and names are length-capped; lists and the subscription
@@ -679,12 +634,17 @@ class SettingsIn(BaseModel):
     subconverter_base: str | None = Field(default=None, max_length=_MAX_URL)
     output_path: str | None = None  # read-only: accepted only when unchanged
     purity_enabled: bool | None = None
-    cloudflare_enabled: bool | None = None
-    cloudflare_ig_enabled: bool | None = None
     purity_filter_enabled: bool | None = None
     purity_threshold: float | None = Field(default=None, ge=0, le=100, strict=True)
     purity_workers: int | None = None
     purity_delay_screen: bool | None = None
+    purity_attr_mode: Literal["shadow", "dual_track", "exit_only"] | None = None
+    attribute_ttl_hours: int | None = Field(default=None, ge=1, le=720, strict=True)
+    attribute_filter_enabled: bool | None = Field(default=None, strict=True)
+    attribute_require_residential: bool | None = Field(default=None, strict=True)
+    attribute_forbid_broadcast: bool | None = Field(default=None, strict=True)
+    attribute_group_enabled: bool | None = Field(default=None, strict=True)
+    decision_retention_runs: int | None = Field(default=None, ge=5, le=200, strict=True)
     check_front_enabled: bool | None = None
     front_scope: Literal["all", "country", "keyword"] | None = None
     front_countries: list[str] | None = Field(default=None, max_length=len(CC_TO_CN))
@@ -694,7 +654,6 @@ class SettingsIn(BaseModel):
     fetch_proxy_url: str | None = Field(default=None, max_length=_MAX_URL)
     fetch_direct_fallback: bool | None = None
     min_nodes_per_subscription: int | None = Field(default=None, ge=0, le=5000, strict=True)
-    linuxdo_purity_threshold: float | None = Field(default=None, ge=0, le=100, strict=True)
     connectivity_enabled: bool | None = Field(default=None, strict=True)
     exit_policy: Literal['fixed', 'subnet', 'any'] | None = None
     exit_verification: Literal['strict', 'relaxed', 'optional'] | None = None
@@ -798,10 +757,6 @@ async def api_put_config(body: SettingsIn, request: Request,
             "errors": ["输出文件路径只能在服务器的 config.json 中修改"]})
     if body.purity_enabled is not None:
         data["purity_enabled"] = body.purity_enabled
-    if body.cloudflare_enabled is not None:
-        data["cloudflare_enabled"] = body.cloudflare_enabled
-    if body.cloudflare_ig_enabled is not None:
-        data["cloudflare_ig_enabled"] = body.cloudflare_ig_enabled
     if body.purity_filter_enabled is not None:
         data["purity_filter_enabled"] = body.purity_filter_enabled
     if body.purity_threshold is not None:
@@ -818,7 +773,11 @@ async def api_put_config(body: SettingsIn, request: Request,
         data["merged_public_url"] = body.merged_public_url.strip()
     if body.fetch_proxy_url is not None:
         data["fetch_proxy_url"] = body.fetch_proxy_url.strip()
-    for key in ("fetch_direct_fallback", "min_nodes_per_subscription", "linuxdo_purity_threshold",
+    for key in ("fetch_direct_fallback", "min_nodes_per_subscription",
+                "purity_attr_mode", "attribute_ttl_hours",
+                "attribute_filter_enabled", "attribute_require_residential",
+                "attribute_forbid_broadcast", "attribute_group_enabled",
+                "decision_retention_runs",
                 "exit_policy", "exit_verification", "exit_dedup_enabled", "connectivity_enabled",
                 "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds",
                 "connectivity_batch_size", "excluded_protocols", "front_scope"):
@@ -1152,7 +1111,6 @@ async def api_ini(refresh: bool = False, summary: bool = False, _user: str = Dep
     (``?refresh=1`` bypasses the cache)."""
     global _ini_cache
     from app.converter import parse_ini
-    from app.groups import is_linuxdo_group
     from app.fetcher import fetch_text, make_client
     url = _cfg().ini_url
     now = time.monotonic()
@@ -1170,7 +1128,6 @@ async def api_ini(refresh: bool = False, summary: bool = False, _user: str = Dep
     last = (_state().last_run or {})
     return {"ok": True,
             "exclude_remarks": ini.exclude_regex,
-            "has_linuxdo_group": any(is_linuxdo_group(group.name, group.type) for group in ini.groups),
             "prefilter_excluded": last.get("prefilter_excluded", 0),
             "prefilter_excluded_names":
                 [] if summary else last.get("prefilter_excluded_names", [])}
@@ -1280,6 +1237,9 @@ async def api_clear_availability(_user: str = Depends(_check_auth)):
     Does NOT trigger a run."""
     from app.availability import clear_availability
     return {"ok": True, "cleared": clear_availability(_cfg())}
+
+
+app.include_router(create_nodes_router(_cfg, _state, _check_auth))
 
 
 def main() -> None:

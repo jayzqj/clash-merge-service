@@ -20,6 +20,7 @@ const stages = computed(() => {
     [run.exit_verification === 'relaxed' ? '宽松出口验证后' : run.exit_verification === 'optional' ? '出口检查后（不强制）' : '出口验证后', run.fixed_exit_kept],
     ['地区复核后', run.country_review_kept],
     ['纯净度过滤后', run.purity_filter_kept],
+    ['出口属性过滤后', run.attribute_filter_kept],
     ['改名后再次排除关键词', run.renamed_keyword_excluded ? run.renamed_keyword_kept : undefined],
     ['同出口同协议去重后', run.exit_dedup_enabled === false ? undefined : run.exit_dedup_kept],
     ['移除失效链路后', run.chain_dependency_excluded ? run.chain_dependency_kept : undefined],

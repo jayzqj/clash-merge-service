@@ -155,14 +155,5 @@ class SubscriptionTests(unittest.TestCase):
         with patch.dict(os.environ, {"CLASH_MERGE_PUBLIC_BASE": ""}):
             self.assertEqual(runtime.subscription_url("v2rayn"), "")
 
-    def test_desktop_url_and_download_without_admin_session(self):
-        with patch.dict(os.environ, {"CLASH_MERGE_DESKTOP": "1", "PORT": "18080"}):
-            self.cfg.data["output_path"] = str(self.root / "jay_filtered.yaml")
-            self.publish([node()])
-            url = "http://127.0.0.1:18080" + self.path
-            self.assertEqual(runtime.subscription_url("v2rayn"), url)
-            self.assertEqual(self.client.get(url).status_code, 200)
-
-
 if __name__ == "__main__":
     unittest.main()

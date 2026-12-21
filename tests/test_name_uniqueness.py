@@ -46,31 +46,37 @@ class UniqueNameTests(unittest.TestCase):
 
         out, _ = prefix_purity_names(ps, purity)
 
-        self.assertEqual(out[0]["name"], "84-35% 🇺🇸 美国 X")
-        self.assertEqual(parse_cf_score(out[0]["name"]), 84)
+        # Stage 1: CF/IG prefixes are retired from prefix_purity_names; only fraudScore is emitted.
+        self.assertEqual(out[0]["name"], "35% 🇺🇸 美国 X")
         self.assertEqual(parse_score(out[0]["name"]), 35)
         self.assertEqual(strip_score_prefix(out[0]["name"]), "🇺🇸 美国 X")
         self.assertEqual(exclude_match_name(out[0]["name"]), "🇺🇸 美国 X")
-        self.assertEqual(out[1]["name"], "9- unmeasured")
+        self.assertEqual(out[1]["name"], "unmeasured")
         self.assertIsNone(parse_score(out[1]["name"]))
-        self.assertEqual(parse_cf_score(out[1]["name"]), 9)
 
     def test_ig_prefix_round_trips_even_when_other_scores_are_missing(self):
         sample = node("🇯🇵 日本 A", "2.2.2.1")
-        for cf, ig, purity, prefix in (
-            (84, 47, 35, "84-IG47-35%"), (None, 99, 0, "IG99-0%"),
-            (0, 1, None, "0-IG1-"), (None, 45, None, "IG45-"),
-            (84, None, 35, "84-35%"), (84, False, 35, "84-35%"),
+        for cf, ig, purity, expected in (
+            (89, 94, 84, "84%"), (None, 99, 0, "0%"),
+            (0, 1, None, None), (None, 45, None, None),
+            (84, None, 35, "35%"), (84, False, 35, "35%"),
         ):
-            with self.subTest(prefix=prefix):
+            with self.subTest(expected=expected):
                 records = {dedup_key(sample): {"cf_score": cf, "ig_score": ig, "score": purity}}
                 named, _ = prefix_purity_names([sample], records)
                 display = named[0]["name"]
-                self.assertEqual(display, prefix + " " + sample["name"])
+                want = f"{expected} {sample['name']}" if expected else sample["name"]
+                self.assertEqual(display, want)
                 self.assertEqual(parse_score(display), purity)
-                self.assertEqual(parse_cf_score(display), cf)
                 self.assertEqual(normalize_name(display), sample["name"])
                 self.assertEqual(exclude_match_name(display), sample["name"])
+
+
+    def test_legacy_prefix(self):
+        name = "89-IG94-84% 🇰🇷 韩国"
+        self.assertEqual(parse_score(name), 84)
+        self.assertEqual(parse_cf_score(name), 89)
+        self.assertEqual(strip_score_prefix(name), "🇰🇷 韩国")
 
 
 class Ipv4NameTests(unittest.TestCase):
@@ -99,7 +105,7 @@ class Ipv4NameTests(unittest.TestCase):
         self.run_doc(doc)
 
         name = doc["proxies"][0]["name"]
-        self.assertIn("84-35% 【本轮前置】", name)
+        self.assertIn("84-35% 【本轮前置-1】", name)
         self.assertEqual(parse_cf_score(name), 84)
         self.assertEqual(parse_score(name), 35)
 
@@ -109,7 +115,7 @@ class Ipv4NameTests(unittest.TestCase):
         backend["dialer-proxy"] = front["name"]
         group = {"name": "test", "proxies": [front["name"]]}
         self.run_doc({"proxies": [front, backend], "proxy-groups": [group]})
-        self.assertEqual(front["name"], "84-IG47-5% 【本轮前置】 前置 1.1.1.1")
+        self.assertEqual(front["name"], "84-IG47-5% 【本轮前置-1】 前置 1.1.1.1")
         self.assertEqual(backend["dialer-proxy"], front["name"])
         self.assertEqual(group["proxies"], [front["name"]])
         self.assertEqual(parse_score(front["name"]), 5)

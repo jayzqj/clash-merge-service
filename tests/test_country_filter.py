@@ -174,25 +174,19 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
             events.append(("purity", proxy["name"]))
             return {"measured": True, "score": 80 if proxy["port"] == 9 else 5}
 
-        def cloudflare(checker, proxy, exit_ip):
-            events.append(("cf", proxy["name"]))
-            return {"cf_measured": True}
-
         with patch.object(MihomoChecker, "start", start), patch.object(MihomoChecker, "stop"), \
              patch.object(MihomoChecker, "connection_batch", side_effect=connect), \
-             patch.object(MihomoChecker, "check_one", side_effect=score), \
-             patch.object(MihomoChecker, "check_cloudflare", cloudflare):
+             patch.object(MihomoChecker, "check_one", side_effect=score):
             report = await pipeline.run_pipeline(self.cfg, self.state)
         self.assertTrue(report["ok"], report)
         self.assertEqual(events, [
             ("connect", ["unlabeled", "JP01", "SG01", "JP offline", "SG high"]),
-            ("purity", "JP01"), ("cf", "JP01"), ("purity", "SG01"), ("cf", "SG01"),
-            ("purity", "SG high"), ("cf", "SG high")])
+            ("purity", "JP01"), ("purity", "SG01"), ("purity", "SG high")])
         counts = {"total_in": 11, "country_kept": 9, "country_unknown": 1,
                   "country_excluded": 2, "internal_server_kept": 8, "dedup_kept": 7,
                   "prefilter_kept": 6, "protocol_kept": 5, "connectivity_passed": 3,
                   "country_review_kept": 3, "country_review_excluded": 0,
-                  "purity_measured": 3, "cloudflare_measured": 3, "purity_filter_kept": 2,
+                  "purity_measured": 3, "purity_filter_kept": 2,
                   "chain_dependency_kept": 2, "proxies_out": 2}
         saved = json.loads((self.root / "state.json").read_text(encoding="utf-8"))["last_run"]
         self.assertEqual({key: saved[key] for key in counts}, counts)
@@ -238,32 +232,26 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
             return {proxy["name"]: 1 if proxy["port"] == 443 else 12 for proxy in proxies}
 
         def score(proxy, **kwargs):
-            return {"measured": True, "country": exits[proxy["port"]], "score": 5}
-
-        def risk(checker, proxy, exit_ip):
             calls.append(proxy["port"])
-            return {"cf_measured": True, "cf_score": 12, "cf_method": CF_SCORE_METHOD}
+            return {"measured": True, "country": exits[proxy["port"]], "score": 5}
 
         with patch.object(MihomoChecker, "start", start), patch.object(MihomoChecker, "stop"), \
              patch.object(MihomoChecker, "connection_batch", side_effect=connect), \
-             patch.object(MihomoChecker, "check_one", side_effect=score), \
-             patch.object(MihomoChecker, "check_cloudflare", risk):
+             patch.object(MihomoChecker, "check_one", side_effect=score):
             report = await pipeline.run_pipeline(self.cfg, self.state)
         self.assertTrue(report["ok"], report)
-        self.assertEqual(calls, [3, 443, 4])
         self.assertEqual(report["country_recovered"], 2)
         self.assertEqual(report["country_corrected"], 1)
         self.assertEqual(report["country_unresolved"], 1)
         self.assertEqual(report["country_not_selected"], 1)
         self.assertEqual(report["country_review_kept"], 3)
-        self.assertEqual(report["cloudflare_unmeasured"], 0)
         self.assertEqual(len(report["front_candidates"]), 2)
         doc = self.write.await_args.args[1]
         published = {proxy["port"]: proxy for proxy in doc["proxies"]}
         self.assertEqual(set(published), {3, 443, 4})
         self.assertIn("🇸🇬 新加坡 未命名", published[3]["name"])
         front = published[443]["name"]
-        self.assertIn("5%-12 【本轮前置-1】 🇯🇵 日本 自定义检测前置", front)
+        self.assertIn("5% 【本轮前置-1】 🇯🇵 日本 自定义检测前置", front)
         self.assertNotIn("美国", front)
         self.assertEqual(published[4]["dialer-proxy"], front)
         self.assertEqual(report["tested_chains"], [{"node": published[4]["name"], "front": front}])
@@ -309,16 +297,20 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["country_recovered"], 1)
         self.assertEqual(self.write.await_args.args[1]["proxies"][0]["name"], "🇯🇵 日本 专线 1.1.1.1")
 
-    def test_score_retry_only_reuses_location_for_same_exit(self):
+    def test_missing_score_returns_partial_attributes_without_throwing(self):
         checker = MihomoChecker(self.cfg)
-        for last_ip, expected in (("1.1.1.1", "JP"), ("8.8.8.8", None)):
-            responses = [{"ip": "1.1.1.1", "countryCode": "JP"}, {"ip": last_ip, "fraudScore": 7}]
-            replies = [httpx.Response(200, request=httpx.Request("GET", checker.info_url), json=body)
-                       for body in responses]
-            with patch.object(checker, "_select"), patch.object(checker, "_info_once", side_effect=replies):
-                record = checker.check_one(node("专线", 1))
-            self.assertEqual(record["country"], expected)
-            self.assertEqual(record["score"], 7)
+        response = httpx.Response(
+            200,
+            request=httpx.Request("GET", checker.info_url),
+            json={"ip": "1.1.1.1", "countryCode": "JP"},
+        )
+        with patch.object(checker, "_select"), patch.object(checker, "_info_once", return_value=response) as mock_get:
+            record = checker.check_one(node("专线", 1))
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertFalse(record["measured"])
+        self.assertIsNone(record["score"])
+        self.assertEqual(record["country"], "JP")
+        self.assertEqual(record["attr_status"], "partial")
 
     async def test_renamed_keyword_exclusion_removes_dependent_backend(self):
         front, backend = node("入口", 1), node("JP-静态1", 2)

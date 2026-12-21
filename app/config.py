@@ -21,8 +21,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from app.names import CC_TO_CN
-from app.runtime import (default_output_path, defaults_for_platform, desktop_mode,
-                         desktop_data_dir, output_root)
+from app.runtime import default_output_path, defaults_for_platform, output_root
 
 # Upper bounds enforced by validate(). 8 mihomo instances already
 # saturate a 2 GB VPS under MemoryMax=512M; a day is the longest
@@ -36,6 +35,7 @@ MAX_SKIP_KEYWORD_LENGTH = 64
 # Published file name rules: plain name, .yaml, never the pipeline's temp file.
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.yaml")
 _RESERVED_OUTPUT_NAMES = {"output.tmp.yaml"}
+_DEPRECATED_KEYS = ("linuxdo_purity_threshold", "cloudflare_enabled", "cloudflare_ig_enabled")
 
 DEFAULTS: dict = {
     "subscriptions": [],
@@ -53,8 +53,6 @@ DEFAULTS: dict = {
     # inside the output directory.
     "output_path": "",
     "purity_enabled": True,
-    "cloudflare_enabled": True,
-    "cloudflare_ig_enabled": True,
     "purity_filter_enabled": False,
     "purity_threshold": 15,
     "purity_info_url": "https://my.ippure.com/v1/info",
@@ -87,8 +85,14 @@ DEFAULTS: dict = {
     "included_countries": [],
     "excluded_protocols": [],
     "connectivity_skip_keywords": ["racknerd"],
-    # Score ceiling for the ini's linux.do url-test group (docs/adr/0006).
-    "linuxdo_purity_threshold": 15,
+    # Dual-track purity x exit attributes & replay telemetry (Stage 1).
+    "purity_attr_mode": "shadow",
+    "attribute_ttl_hours": 24,
+    "attribute_filter_enabled": False,
+    "attribute_require_residential": False,
+    "attribute_forbid_broadcast": False,
+    "attribute_group_enabled": False,
+    "decision_retention_runs": 30,
 }
 
 # The dialer-proxy target group name — FALLBACK only. The ini
@@ -107,8 +111,6 @@ def default_config_path() -> Path:
     env = os.environ.get("CLASH_MERGE_CONFIG")
     if env:
         return Path(env)
-    if desktop_mode():
-        return desktop_data_dir() / "config.json"
     return Path(__file__).resolve().parent.parent / "config.json"
 
 
@@ -134,6 +136,8 @@ class Config:
     path: Path = field(default_factory=default_config_path)
 
     def __post_init__(self) -> None:
+        for deprecated in _DEPRECATED_KEYS:
+            self.data.pop(deprecated, None)
         if self.data.get("purity_info_url") == "https://my.123169.xyz/v1/info":
             self.data["purity_info_url"] = DEFAULTS["purity_info_url"]
         if not self.data.get("output_path"):
@@ -146,6 +150,8 @@ class Config:
             raw = json.loads(p.read_text(encoding="utf-8"))
             merged = defaults_for_platform(DEFAULTS)
             merged.update(raw)
+            for deprecated in _DEPRECATED_KEYS:
+                merged.pop(deprecated, None)
             return cls(data=merged, path=p)
         return cls(data=defaults_for_platform(DEFAULTS), path=p)
 
@@ -202,14 +208,6 @@ class Config:
             return 1
 
     @property
-    def linuxdo_purity_threshold(self) -> float:
-        value = self.data.get("linuxdo_purity_threshold", 15)
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value)):
-            return 15
-        return value
-
-    @property
     def connectivity_enabled(self) -> bool:
         return self.data.get("connectivity_enabled", True) is not False
 
@@ -248,6 +246,18 @@ class Config:
     @property
     def check_front_enabled(self) -> bool:
         return bool(self.data.get("check_front_enabled", False))
+
+    @property
+    def purity_attr_mode(self) -> str:
+        mode = self.data.get("purity_attr_mode", "shadow")
+        return mode if mode in ("shadow", "dual_track", "exit_only") else "shadow"
+
+    @property
+    def decision_retention_runs(self) -> int:
+        value = self.data.get("decision_retention_runs", 30)
+        if type(value) is not int:
+            return 30
+        return max(5, min(value, 200))
 
     # -- validation -----------------------------------------------------
     def output_path_errors(self) -> list[str]:
@@ -307,11 +317,6 @@ class Config:
                 or not isinstance(threshold, (int, float))
                 or not math.isfinite(threshold) or not 0 <= threshold <= 100):
             errors.append("纯净度预留必须是 0–100 之间的数字")
-        linuxdo = self.data.get("linuxdo_purity_threshold", 15)
-        if (isinstance(linuxdo, bool)
-                or not isinstance(linuxdo, (int, float))
-                or not math.isfinite(linuxdo) or not 0 <= linuxdo <= 100):
-            errors.append("LinuxDo 分组纯净度上限必须是 0–100 之间的数字")
         min_nodes = self.data.get("min_nodes_per_subscription", 5)
         if (isinstance(min_nodes, bool) or not isinstance(min_nodes, int)
                 or not 0 <= min_nodes <= 5000):
@@ -319,6 +324,10 @@ class Config:
         if (self.data.get("purity_filter_enabled", False)
                 and not self.data.get("purity_enabled", True)):
             errors.append("开启纯净度过滤时必须同时启用纯净度检测")
+        if (self.data.get("purity_attr_mode", "shadow") == "dual_track"
+                and self.data.get("attribute_filter_enabled", False)
+                and not self.data.get("purity_enabled", True)):
+            errors.append("开启出口属性过滤时必须同时启用纯净度（IPPure）检测")
         front = self.data.get("check_front")
         if front is not None:
             if not isinstance(front, dict):
@@ -406,6 +415,19 @@ class Config:
             errors.append("连通性超时必须为 1000–30000 毫秒")
         if proxy and not re.fullmatch(r"https?://\S+", proxy):
             errors.append("订阅拉取代理须为 http:// 或 https:// 地址，留空表示直连")
+        attr_mode = self.data.get("purity_attr_mode", "shadow")
+        if attr_mode not in ("shadow", "dual_track", "exit_only"):
+            errors.append("purity_attr_mode 必须是 shadow、dual_track 或 exit_only")
+        ttl = self.data.get("attribute_ttl_hours", 24)
+        if type(ttl) is not int or not 1 <= ttl <= 720:
+            errors.append("attribute_ttl_hours 必须是 1–720 之间的整数")
+        for flag in ("attribute_filter_enabled", "attribute_require_residential",
+                     "attribute_forbid_broadcast", "attribute_group_enabled"):
+            if type(self.data.get(flag, False)) is not bool:
+                errors.append(f"{flag} 必须是布尔值")
+        retention = self.data.get("decision_retention_runs", 30)
+        if type(retention) is not int or not 5 <= retention <= 200:
+            errors.append("decision_retention_runs 必须是 5–200 之间的整数")
         return errors
 
     def public_view(self) -> dict:

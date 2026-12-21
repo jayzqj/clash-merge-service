@@ -150,9 +150,8 @@ def _client(timeout: float, proxy=None, transport=None) -> httpx.AsyncClient:
 
 
 def make_client(timeout: float = 60.0, cfg=None) -> httpx.AsyncClient:
-    from app.runtime import desktop_mode
     proxy = (cfg.data.get("fetch_proxy_url") if cfg else None) or None
-    if proxy is None and not desktop_mode():
+    if proxy is None:
         proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or None
     client = _client(timeout, proxy)
     client.merge_direct_fallback = bool(proxy and cfg and cfg.data.get("fetch_direct_fallback", True))

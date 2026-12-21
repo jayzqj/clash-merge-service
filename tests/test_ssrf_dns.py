@@ -62,10 +62,9 @@ class EnsureExternalTests(unittest.IsolatedAsyncioTestCase):
 
 class ClientFlagTests(unittest.TestCase):
     def test_direct_client_checks_proxied_client_does_not(self):
-        # Desktop mode never reads an environment proxy, so make_client
-        # builds a genuine direct client regardless of this machine's
-        # HTTPS_PROXY. That must enable the SSRF DNS check.
-        with patch("app.runtime.desktop_mode", return_value=True):
+        # Without any proxy configured in env or cfg, make_client builds a
+        # genuine direct client with SSRF DNS checking enabled.
+        with patch.dict("os.environ", {"HTTPS_PROXY": "", "HTTP_PROXY": ""}, clear=False):
             direct = make_client(5)
         try:
             self.assertTrue(direct.merge_ssrf_check)

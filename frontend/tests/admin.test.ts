@@ -2,7 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App.vue'
-import { autorunDraft, busy, changed, current, links, refresh, status, toasts } from '@/state'
+import { busy, changed, current, links, parseHash, refresh, routeQuery, setTheme, status, syncHash, THEME_STORAGE_KEY, theme, toasts, toggleTheme } from '@/state'
 import { dirty, draft, prepareSave, updateSettings } from '@/settings'
 import { fixture, idle, json } from './fixtures'
 
@@ -14,8 +14,13 @@ const manualNotice = '本次手动执行已跳过时段限制，自动任务仍�
 
 async function visit(page: typeof links[number]['id']) {
   current.value = links.find(link => link.id === page)!
+  routeQuery.value = {}
   await nextTick()
+  await vi.waitFor(() => {
+    expect(wrapper.get('#content').element.children.length).toBeGreaterThan(0)
+  }, { timeout: 4000 })
   await flushPromises()
+  await nextTick()
 }
 
 async function click(label: string) {
@@ -35,7 +40,7 @@ beforeEach(async () => {
   config = fixture()
   for (const page of ['detection', 'system', 'rules'] as const) updateSettings(config, page)
   current.value = links[0]
-  autorunDraft.value = undefined
+  routeQuery.value = {}
   busy.value = false
   toasts.value = []
   submit.mockReset().mockImplementation(() => json({ ok: true, saved_only: true }))
@@ -224,22 +229,57 @@ describe('MCII 节点管理', () => {
 })
 
 describe('运行概览与报告', () => {
-  it('相同的错误原因按 CF 和 IG 独立读取', async () => {
+  it('报告仅展示已启用的出口与纯净度诊断，不渲染已退役的 CF/IG 错误面板', async () => {
     const groups = [{ reason: 'HTTP 429', count: 1 }]
     status.value = { ...idle(), last_run: {
-      ok: true, started_at: '10:00', cf_error_nodes: 1, cf_error_groups: groups, ig_error_nodes: 1, ig_error_groups: groups
+      ok: true, started_at: '10:00',
+      purity_error_nodes: 1, purity_error_groups: groups,
+      cf_error_nodes: 2, cf_error_groups: groups,
+      ig_error_nodes: 3, ig_error_groups: groups
     } }
     await visit('report')
     const panels = wrapper.findAll('.purity-errors')
-    expect(panels).toHaveLength(2)
-    for (const [index, metric] of ['cf', 'ig'].entries()) {
-      request.mockResolvedValueOnce(json({ total: 1, page_size: 20, items: [{ name: `${metric} 节点` }] }))
-      await panels[index].get('.reason').trigger('click')
-      await flushPromises()
-      expect(request.mock.calls.at(-1)![0]).toContain(`metric=${metric}`)
-      expect(panels[index].text()).toContain(`${metric} 节点`)
-    }
-    expect(panels[0].text()).not.toContain('ig 节点')
+    expect(panels).toHaveLength(1)
+    request.mockResolvedValueOnce(json({ total: 1, page_size: 20, items: [{ name: '纯净度节点' }] }))
+    await panels[0].get('.reason').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls.at(-1)![0]).toContain('metric=purity')
+    expect(panels[0].text()).toContain('纯净度节点')
+  })
+
+  it('运行概览展示可点击下钻漏斗并锁定批次，exit_dedup 跳转 standby，短任务完成自动刷新漏斗', async () => {
+    wrapper.unmount()
+    let funnelCount = 0
+    request.mockImplementation((path: string, init: RequestInit) => {
+      if (init.method !== 'GET') return submit(path, init.method, init.body && JSON.parse(String(init.body)))
+      if (path === '/api/config?summary=true') return json(config)
+      if (path === '/api/status?summary=true') return json(idle())
+      if (path === '/api/runs/latest/funnel') {
+        funnelCount++
+        return json({
+          run_id: `20261220-210000-funnel-${funnelCount}`,
+          mode: 'dual_track',
+          stages: [
+            { stage: 'connectivity', label: '连通性检测', input: 100, kept: 75, rejected: 25 },
+            { stage: 'fixed_exit', label: '固定出口验证', input: 75, kept: 60, rejected: 15 },
+            { stage: 'exit_dedup', label: '同出口同协议择优', input: 60, kept: 50, rejected: 10 }
+          ]
+        })
+      }
+      return json({ detail: 'not found' }, 404)
+    })
+    wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const funnel = wrapper.get('[data-testid="overview-funnel"]')
+    expect(funnel.text()).toContain('双轨模式')
+    expect(funnel.get('.funnel-list a[href="#nodes?role=rejected&reject_stage=fixed_exit&run_id=20261220-210000-funnel-1"]').text()).toContain('淘汰 15')
+    expect(funnel.get('.funnel-list a[href="#nodes?role=standby&run_id=20261220-210000-funnel-1"]').text()).toContain('候补 10')
+    expect(funnel.get('a[href="#nodes?role=winner&run_id=20261220-210000-funnel-1"]').text()).toContain('查看已发布主选')
+    // 未观测到 running=true 的短任务完成后，finished_at 变化也会刷新漏斗
+    status.value = { ...idle(), last_run: { ok: true, started_at: '2026-12-20 21:05:00', finished_at: '2026-12-20 21:05:10' } }
+    await flushPromises()
+    expect(funnelCount).toBe(2)
+    expect(funnel.find('a[href="#nodes?role=winner&run_id=20261220-210000-funnel-2"]').exists()).toBe(true)
   })
 
   it('按需分页查看评分异常，原始响应只作为文本显示', async () => {
@@ -278,7 +318,9 @@ describe('运行概览与报告', () => {
   })
 
   it('首页只显示摘要，遮蔽令牌且复制完整地址，未配置时禁用复制', async () => {
-    expect(wrapper.findAll('nav a')).toHaveLength(9)
+    expect(wrapper.findAll('nav a')).toHaveLength(10)
+    expect(wrapper.findAll('nav .nav-group-label').map(item => item.text())).toEqual(['运行', '节点', '来源', '策略', '系统'])
+    expect(wrapper.get('nav a[href="#nodes"]').text()).toContain('节点与出口')
     expect(wrapper.get('nav a[href="#mcii"]').text()).toContain('MCII')
     expect(wrapper.findAll('.stat-card')).toHaveLength(4)
     expect(wrapper.find('table, form').exists()).toBe(false)
@@ -321,7 +363,7 @@ describe('运行概览与报告', () => {
     expect(submit).toHaveBeenCalledTimes(1)
   })
 
-  it('显示节点进度并在确认后只结束指定轮次', async () => {
+  it('显示节点进度并在确认前预览提前结束影响，确认后只结束指定轮次', async () => {
     status.value = { ...idle(), running: true, current_run: {
       phase: '评分', completed_units: 80, total_units: 100, elapsed_seconds: 20, estimate_basis: '',
       total_nodes: 50, completed_nodes: 26, remaining_nodes: 24, connectivity_samples: 120, can_finish: true, run_id: 'round1'
@@ -331,9 +373,24 @@ describe('运行概览与报告', () => {
     expect(wrapper.text()).toContain('52%')
     expect(wrapper.get('progress').attributes('value')).toBe('52')
     expect(wrapper.text()).toContain('已采样 120 次')
+    submit.mockReturnValueOnce(json({ detail: '预览服务不可用' }, 503))
     await click('提前结束并发布')
+    const confirmBtnFail = [...document.querySelectorAll('button')].find(item => item.textContent?.trim() === '确认提前结束') as HTMLButtonElement
+    expect(confirmBtnFail.disabled).toBe(true)
+    submit.mockReturnValueOnce(json({
+      running: true, completed_nodes: 26, total_nodes: 50, skipped_nodes: 24,
+      previous_published_proxies: 60, guard_risk: true, warning: '预计输出远低于当前线上节点数'
+    }))
+    await click('重新获取预览')
+    expect(submit).toHaveBeenCalledWith('/api/run/finish-preview', 'POST', undefined)
+    expect(document.querySelector('[data-testid="finish-preview-metrics"]')?.textContent).toContain('26 / 50')
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('预计输出远低于当前线上节点数')
     await click('继续检测')
-    expect(submit).not.toHaveBeenCalled()
+    expect(submit).not.toHaveBeenCalledWith('/api/run/finish?run_id=round1', 'POST', undefined)
+    submit.mockReturnValueOnce(json({
+      running: true, completed_nodes: 26, total_nodes: 50, skipped_nodes: 24,
+      previous_published_proxies: 60, guard_risk: false
+    }))
     await click('提前结束并发布')
     await click('确认提前结束')
     expect(submit).toHaveBeenCalledWith('/api/run/finish?run_id=round1', 'POST', undefined)
@@ -385,80 +442,154 @@ describe('运行概览与报告', () => {
     expect(submit).toHaveBeenCalledWith('/api/dynamic-exits/clear', 'POST', { scope: 'node', id })
   })
 
-  it('分页查看评分，编辑零分、新增和删除指定出口', async () => {
+  it('双轨分页查看属性与评分缓存，无分属性行编辑发 POST，校验整数评分与删除前影响预览', async () => {
     const ip = '192.0.2.7'
-    const result = { page: 1, total: 21, countries: ['JP'], items: [{ ip, sources: ['订阅甲', '订阅乙'], names: ['节点七'], score: 30, updated: '2026-12-13T00:00:00' }] }
+    const attrOnlyIp = '192.0.2.8'
+    const result = {
+      page: 1, size: 20, total: 21, countries: ['JP'],
+      items: [
+        {
+          ip, ip_family: 'ipv4', country: 'JP', sources: ['订阅甲', '订阅乙'], names: ['节点七'],
+          score: 30, attr_status: 'partial', is_residential: true, is_broadcast: null,
+          asn: 2516, as_organization: 'KDDI', updated: '2026-12-13T00:00:00'
+        },
+        {
+          ip: attrOnlyIp, ip_family: 'ipv4', country: 'JP', sources: ['订阅丙'], names: ['无分属性节点'],
+          score: null, attr_status: 'valid', is_residential: true, is_broadcast: false,
+          asn: 2516, as_organization: 'KDDI', updated: '2026-12-13T00:00:00'
+        }
+      ]
+    }
     request.mockImplementation((path: string, init: RequestInit) => init.method === 'GET'
       ? json(result) : submit(path, init.method, JSON.parse(String(init.body))))
     await visit('score-cache')
     expect(wrapper.text()).toContain('节点七')
     expect(wrapper.text()).toContain('订阅甲、订阅乙')
+    expect(wrapper.text()).toContain('住宅')
+    expect(wrapper.text()).toContain('未知')
+    expect(wrapper.text()).not.toContain('CF')
+    expect(wrapper.text()).not.toContain('IG')
     await click('下一页')
+    expect(request.mock.calls.at(-1)?.[0]).toContain('/api/exit-attributes?')
     expect(request.mock.calls.at(-1)?.[0]).toContain('page=2')
+    await wrapper.get('[aria-label="住宅属性筛选"]').setValue('true')
     await wrapper.get('[aria-label="国家或地区"]').setValue('JP')
     await wrapper.get('[aria-label="纯净度阈值"]').setValue('0')
     await wrapper.get('[aria-label="纯净度比较方式"]').setValue('gt')
     await flushPromises()
-    expect(request.mock.calls.at(-1)?.[0]).toContain('page=1&size=20&q=&country=JP&comparison=gt&threshold=0')
+    const filteredUrl = String(request.mock.calls.at(-1)?.[0])
+    expect(filteredUrl).toContain('country=JP')
+    expect(filteredUrl).toContain('is_residential=true')
+    expect(filteredUrl).toContain('comparison=gt&threshold=0')
     await click('重置筛选')
-    expect(request.mock.calls.at(-1)?.[0]).toBe('/api/score-cache?page=1&size=20&q=')
-    await click('编辑')
+    expect(request.mock.calls.at(-1)?.[0]).toBe('/api/exit-attributes?page=1&size=20&q=')
+    // 已有评分行编辑发 PUT
+    const getEditButtons = () => wrapper.findAll('button').filter(btn => btn.text().trim() === '编辑')
+    await getEditButtons()[0].trigger('click')
+    await flushPromises()
     input('[name=score]', '0')
     await click('保存评分')
     expect(submit).toHaveBeenCalledWith('/api/score-cache', 'PUT', { ip, score: 0 })
+    // 无评分的属性独有行编辑发 POST（避免 409），且拒绝留空提交
+    await getEditButtons()[1].trigger('click')
+    await flushPromises()
+    await click('保存评分')
+    expect(document.querySelector('[role=dialog] [role=alert]')?.textContent).toContain('0 到 100 之间的整数')
+    input('[name=score]', '18')
+    await click('保存评分')
+    expect(submit).toHaveBeenCalledWith('/api/score-cache', 'POST', { ip: attrOnlyIp, score: 18 })
     await click('新增评分')
     input('[name=ip]', '::1')
-    input('[name=ig_score]', '90')
+    input('[name=score]', '12')
     await click('保存评分')
-    expect(submit).toHaveBeenCalledWith('/api/score-cache', 'POST', { ip: '::1', ig_score: 90 })
-    await click('删除')
+    expect(submit).toHaveBeenCalledWith('/api/score-cache', 'POST', { ip: '::1', score: 12 })
+    // 删除前预览失败时禁用确认按钮，重试成功后允许删除
+    submit.mockReturnValueOnce(json({ detail: '预览异常' }, 500))
+    const deleteButtons = wrapper.findAll('button').filter(btn => btn.text().trim() === '删除')
+    await deleteButtons[0].trigger('click')
+    await flushPromises()
+    const delConfirmFail = [...document.querySelectorAll('button')].find(item => item.textContent?.trim() === '确认删除') as HTMLButtonElement
+    expect(delConfirmFail.disabled).toBe(true)
+    submit.mockReturnValueOnce(json({
+      scope: 'ip', affected_exits: 1, affected_score_rows: 1, affected_attribute_rows: 1, affected_history_nodes: 2
+    }))
+    await click('重试预览')
+    expect(submit).toHaveBeenCalledWith('/api/exit-attributes/clear-preview', 'POST', { scope: 'ip', ip })
+    expect(document.querySelector('[data-testid="row-delete-preview"]')?.textContent).toContain('2')
+    submit.mockReturnValueOnce(json({ ok: true, cleared_scores: 1, cleared_attributes: 1, cleared_history: 2 }))
     await click('确认删除')
-    expect(submit).toHaveBeenCalledWith('/api/score-cache/clear', 'POST', { scope: 'ip', ip })
+    expect(submit).toHaveBeenCalledWith('/api/exit-attributes/clear', 'POST', { scope: 'ip', ip })
   })
 
-  it('清空全部评分缓存需要确认，不启动任务也不改上轮报告', async () => {
+  it('清理缓存先展示影响预览，确认后清理全部或过期属性，不启动任务也不改上轮报告', async () => {
     status.value = { ...idle(), last_run: { ok: true, started_at: '09:00', cache_hit_nodes: 7, cache_fallback_nodes: 0 } }
-    await click('清空评分缓存')
-    expect(document.querySelector('[role=dialog]')?.textContent).toContain('下次完整检测')
+    submit.mockReturnValueOnce(json({
+      scope: 'all', affected_exits: 5, affected_score_rows: 6, affected_attribute_rows: 5, affected_history_nodes: 3
+    }))
+    await click('清理缓存')
+    expect(submit).toHaveBeenCalledWith('/api/exit-attributes/clear-preview', 'POST', { scope: 'all' })
+    expect(document.querySelector('[data-testid="clear-cache-preview"]')?.textContent).toContain('6')
     await click('取消')
-    expect(submit).not.toHaveBeenCalled()
+    expect(submit).not.toHaveBeenCalledWith('/api/exit-attributes/clear', 'POST', expect.anything())
     await visit('report')
-    await click('清空评分缓存')
-    submit.mockReturnValueOnce(json({ ok: true, cleared: 6, history_cleared: 3 }))
-    await click('确认清空全部')
-    expect(submit).toHaveBeenCalledTimes(1)
-    expect(submit).toHaveBeenCalledWith('/api/score-cache/clear', 'POST', { scope: 'all' })
+    submit.mockReturnValueOnce(json({
+      scope: 'all', affected_exits: 5, affected_score_rows: 6, affected_attribute_rows: 5, affected_history_nodes: 3
+    }))
+    await click('清理缓存')
+    submit.mockReturnValueOnce(json({ ok: true, cleared_scores: 6, cleared_attributes: 5, cleared_history: 3 }))
+    await click('确认清理全部')
+    expect(submit).toHaveBeenCalledWith('/api/exit-attributes/clear', 'POST', { scope: 'all' })
     expect(document.querySelector('[role=dialog]')).toBeNull()
-    expect(toasts.value[0].message).toContain('6 条评分和 3 条节点历史')
+    expect(toasts.value[0].message).toContain('6 条纯净度、5 条出口属性和 3 条节点历史')
     expect(wrapper.text()).toContain('当日命中节点7 个')
   })
 
-  it('按 IP 清理时空值无法提交，失败保留输入，成功仅发送所选出口', async () => {
-    await click('清空评分缓存')
+  it('按 IP 清理时防抖预览完成前禁用提交，失败保留输入，成功仅发送所选出口', async () => {
+    submit.mockReturnValueOnce(json({
+      scope: 'all', affected_exits: 2, affected_score_rows: 2, affected_attribute_rows: 2, affected_history_nodes: 1
+    }))
+    await click('清理缓存')
     document.querySelector<HTMLInputElement>('input[name=cacheScope][value=ip]')!.click()
     await nextTick()
-    await click('确认清空该 IP')
-    expect(submit).not.toHaveBeenCalled()
-    input('input[name=exitIp]', ' 203.0.113.5 ')
-    await nextTick()
+    const getConfirmBtn = () => [...document.querySelectorAll('button')].find(item => item.textContent?.trim() === '确认清理该 IP') as HTMLButtonElement
+    expect(getConfirmBtn().disabled).toBe(true)
+    vi.useFakeTimers()
+    try {
+      input('input[name=exitIp]', ' 203.0.113.5 ')
+      await nextTick()
+      // 防抖期间确认按钮必须禁用，禁止未预览即提交
+      expect(getConfirmBtn().disabled).toBe(true)
+      submit.mockReturnValueOnce(json({
+        scope: 'ip', affected_exits: 1, affected_score_rows: 1, affected_attribute_rows: 1, affected_history_nodes: 1
+      }))
+      vi.advanceTimersByTime(250)
+      await flushPromises()
+      expect(submit).toHaveBeenLastCalledWith('/api/exit-attributes/clear-preview', 'POST', { scope: 'ip', ip: '203.0.113.5' })
+      expect(getConfirmBtn().disabled).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
     submit.mockReturnValueOnce(json({ detail: '任务执行中' }, 409))
-    await click('确认清空该 IP')
+    await click('确认清理该 IP')
     expect(document.querySelector('[role=dialog] [role=alert]')?.textContent).toBe('任务执行中')
     expect(busy.value).toBe(false)
-    submit.mockReturnValueOnce(json({ ok: true, cleared: 0, history_cleared: 0 }))
-    await click('确认清空该 IP')
-    expect(submit).toHaveBeenLastCalledWith('/api/score-cache/clear', 'POST', { scope: 'ip', ip: '203.0.113.5' })
+    submit.mockReturnValueOnce(json({ ok: true, cleared_scores: 0, cleared_attributes: 0, cleared_history: 0 }))
+    await click('确认清理该 IP')
+    expect(submit).toHaveBeenLastCalledWith('/api/exit-attributes/clear', 'POST', { scope: 'ip', ip: '203.0.113.5' })
     expect(toasts.value[0].type).toBe('info')
   })
 
   it('执行期间禁用清理，打开确认框后任务启动也不能提交', async () => {
-    await click('清空评分缓存')
+    submit.mockReturnValueOnce(json({
+      scope: 'all', affected_exits: 1, affected_score_rows: 1, affected_attribute_rows: 1, affected_history_nodes: 1
+    }))
+    await click('清理缓存')
     status.value = { ...idle(), running: true }
     await nextTick()
-    await click('确认清空全部')
-    expect(submit).not.toHaveBeenCalled()
+    await click('确认清理全部')
+    expect(submit).not.toHaveBeenCalledWith('/api/exit-attributes/clear', 'POST', expect.anything())
     await click('取消')
-    await click('清空评分缓存')
+    await click('清理缓存')
     expect(document.querySelector('[role=dialog]')).toBeNull()
   })
 
@@ -467,7 +598,7 @@ describe('运行概览与报告', () => {
       ok: true, started_at: '08:00', included_countries: ['JP'], total_in: 12, country_kept: 10,
       country_unknown: 5, connectivity_passed: 8, country_review_kept: 5, country_recovered: 3,
       country_corrected: 1, country_not_selected: 2, country_unresolved: 1, purity_filter_kept: 5,
-      renamed_keyword_excluded: 1, renamed_keyword_kept: 4, proxies_out: 4
+      attribute_filter_kept: 4, renamed_keyword_excluded: 1, renamed_keyword_kept: 3, proxies_out: 3
     } }
     await visit('report')
     const counts = wrapper.get('.node-counts').text()
@@ -475,23 +606,23 @@ describe('运行概览与报告', () => {
     expect(counts).toContain('地区复核后5移除 3')
     expect(counts).toContain('补识别 3 个，纠正 1 个')
     expect(counts).toContain('排除未选地区 2 个、仍无法识别 1 个')
-    expect(counts).toContain('改名后再次排除关键词4移除 1')
+    expect(counts).toContain('出口属性过滤后4移除 1')
+    expect(counts).toContain('改名后再次排除关键词3移除 1')
   })
 
-  it('按节点去重展示回退数量，并区分各项当日命中和失败回退', async () => {
+  it('按节点去重展示回退数量，仅保留 IPPure 纯净度缓存统计（无 CF/IG 残留）', async () => {
     status.value = { ...idle(), last_run: {
-      ok: true, started_at: '09:00', purity_enabled: true, cloudflare_enabled: true, cloudflare_ig_enabled: true,
-      cache_hit_nodes: 7, cache_fallback_nodes: 2, purity_cache_hit: 6, purity_cache_fallback: 0,
-      cf_cache_hit: 4, cf_cache_fallback: 2, ig_cache_hit: 3, ig_cache_fallback: 1
+      ok: true, started_at: '09:00', purity_enabled: true,
+      cache_hit_nodes: 7, cache_fallback_nodes: 2, purity_cache_hit: 6, purity_cache_fallback: 0
     } }
     await visit('report')
     const text = wrapper.get('.report-grid').text()
     expect(text).toContain('出口 IP 评分缓存')
     expect(text).toContain('当日命中节点7 个（北京时间）')
     expect(text).toContain('失败回退节点2 个（按节点去重）')
-    expect(text).toContain('纯净度当日命中 6 · 失败回退 0')
-    expect(text).toContain('CF 风险当日命中 4 · 失败回退 2')
-    expect(text).toContain('IG 风险当日命中 3 · 失败回退 1')
+    expect(text).toContain('IPPure 纯净度当日命中 6 · 失败回退 0')
+    expect(text).not.toContain('CF 风险')
+    expect(text).not.toContain('IG 风险')
     status.value = { ...idle(), last_run: { ok: true, started_at: '08:00' } }
     await nextTick()
     expect(wrapper.text()).not.toContain('出口 IP 评分缓存')
@@ -747,11 +878,11 @@ describe('配置视图', () => {
     expect(wrapper.text()).not.toContain('ip.sb 补回')
   })
 
-  it('执行报告展示各阶段耗时', async () => {
+  it('执行报告展示各阶段耗时（已移除 CF/IG 耗时项）', async () => {
     status.value = { ...idle(), last_run: {
       ok: true, started_at: '08:00', duration_seconds: 2883.7,
       step_timings: { fetch: 35.2, 'protocol-filter': 0.031, connectivity: 2710.4, convert: 8.1, write: 2.3 },
-      check_timings: { direct: 2560, chain: 150, connectivity: 920, exit: 621.6, purity: 680, cf: 8.9, ig: 0 }
+      check_timings: { direct: 2560, chain: 150, connectivity: 920, exit: 621.6, purity: 680 }
     } }
     await visit('report')
     expect(wrapper.text()).toContain('各步耗时')
@@ -761,9 +892,9 @@ describe('配置视图', () => {
     expect(wrapper.text()).toContain('前置到后置链路（含重试）2 分 30 秒')
     expect(wrapper.text()).toContain('连通性采样15 分 20 秒')
     expect(wrapper.text()).toContain('查询出口 IP 和地区10 分 22 秒')
-    expect(wrapper.text()).toContain('纯净度实测11 分 20 秒')
-    expect(wrapper.text()).toContain('CF（IPPure）实测8.9 秒')
-    expect(wrapper.text()).toContain('IG Systems 实测不足 1 毫秒')
+    expect(wrapper.text()).toContain('IPPure 双轨实测11 分 20 秒')
+    expect(wrapper.text()).not.toContain('CF（IPPure）实测')
+    expect(wrapper.text()).not.toContain('IG Systems 实测')
     expect(wrapper.text()).toContain('耗时不能相加')
     expect(wrapper.text()).toContain('写入订阅文件2.3 秒')
     status.value = { ...idle(), last_run: { ok: true, started_at: '09:00', step_timings: { load: 0.1 } } }
@@ -807,7 +938,7 @@ describe('配置视图', () => {
   it('定位隐藏标签中的无效数值，保存失败时保留草稿和标记', async () => {
     await visit('detection')
     await wrapper.get('[name=connectivity_timeout_ms]').setValue('100')
-    await click('风险检测')
+    await click('出口属性与模式')
     await click('仅保存')
     expect(document.activeElement?.getAttribute('name')).toBe('connectivity_timeout_ms')
     expect(submit).not.toHaveBeenCalled()
@@ -822,20 +953,93 @@ describe('配置视图', () => {
     expect(wrapper.find('nav [href="#detection"] .dirty-dot').exists()).toBe(true)
   })
 
-  it('开机启动独立保存，切换视图保留开关选择', async () => {
-    config.desktop.enabled = true
-    await refresh()
+  it('检测策略四栏支持切换双轨运行模式，规则页移除 LinuxDo 并支持策略变更差异预览', async () => {
+    await visit('detection')
+    expect(wrapper.findAll('.tab-strip button').map(btn => btn.text())).toEqual([
+      '连通与出口验证', 'IPPure 纯净度', '出口属性与模式', '前置节点'
+    ])
+    await click('出口属性与模式')
+    await wrapper.get('input[name=purity_attr_mode][value=dual_track]').setValue(true)
+    await wrapper.get('[name=attribute_filter_enabled]').trigger('click')
+    await wrapper.get('[name=attribute_require_residential]').trigger('click')
+    expect(dirty('detection')).toBe(true)
+
+    // 切换至规则页：检测页草稿保持独立，规则页无 LinuxDo 字段，可开启属性优选组并预览差异
+    await visit('rules')
+    expect(wrapper.find('[name=linuxdo_purity_threshold]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('LinuxDo')
+    expect(dirty('detection')).toBe(true)
+    expect(dirty('rules')).toBe(false)
+    await wrapper.get('[name=attribute_group_enabled]').trigger('click')
+    expect(dirty('rules')).toBe(true)
+
+    submit.mockReturnValueOnce(json({
+      has_baseline: true,
+      run_id: '20261220-210000-base',
+      current_published_count: 60,
+      projected_published_count: 42,
+      added_nodes: ['JP 住宅 01'],
+      removed_nodes: ['US 广播 09'],
+      groups: [
+        { name: '🎯 纯净优选', current_count: 20, projected_count: 18, emptied: false },
+        { name: '🏠 住宅非广播优选', current_count: 0, projected_count: 0, emptied: false }
+      ],
+      guard_warning: null
+    }))
+    await click('预览对最近批次的影响')
+    expect(submit).toHaveBeenCalledWith('/api/policy/preview', 'POST', expect.objectContaining({
+      purity_enabled: true,
+      purity_attr_mode: 'dual_track',
+      attribute_filter_enabled: true,
+      attribute_require_residential: true,
+      attribute_group_enabled: true
+    }))
+    const resultBox = wrapper.get('[data-testid="policy-preview-result"]')
+    expect(resultBox.text()).toContain('60')
+    expect(resultBox.text()).toContain('42')
+    expect(resultBox.text()).toContain('🏠 住宅非广播优选')
+    expect(resultBox.text()).toContain('无匹配成员（REJECT）')
+    expect(resultBox.text()).toContain('US 广播 09')
+    // 修改属性组草稿后旧预览自动失效
+    await wrapper.get('[name=attribute_group_enabled]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="policy-preview-result"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="policy-preview-stale"]').exists()).toBe(true)
+  })
+
+  it('系统页已移除桌面开机启动，支持决策记录保留批次数配置', async () => {
     await visit('system')
-    await wrapper.get('[name=autorun]').trigger('click')
-    await visit('overview')
-    await visit('system')
-    expect(changed('system')).toBe(true)
-    expect(dirty('system')).toBe(false)
-    expect(wrapper.get('[name=autorun]').attributes('aria-checked')).toBe('true')
-    config.desktop.autorun = true
-    submit.mockReturnValueOnce(json({ enabled: true }))
-    await click('保存开机启动设置')
-    expect(submit).toHaveBeenCalledWith('/api/desktop/autorun', 'PUT', { enabled: true })
+    expect(wrapper.find('[name=autorun]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('开机启动')
+    expect(wrapper.text()).not.toContain('Windows 本机版')
     expect(changed('system')).toBe(false)
+    await wrapper.get('[name=decision_retention_runs]').setValue('60')
+    expect(dirty('system')).toBe(true)
+    expect(changed('system')).toBe(true)
+    await click('仅保存')
+    expect(submit).toHaveBeenCalledWith('/api/config', 'PUT', { run_now: false, decision_retention_runs: 60 })
+  })
+
+  it('哈希带查询参数正确解析，主题切换持久化至 localStorage', async () => {
+    const parsed = parseHash('#nodes?role=rejected&reject_stage=fixed_exit&is_residential=unknown')
+    expect(parsed.page.id).toBe('nodes')
+    expect(parsed.query).toEqual({
+      role: 'rejected',
+      reject_stage: 'fixed_exit',
+      is_residential: 'unknown'
+    })
+    expect(parseHash('#nonexistent').page.id).toBe('overview')
+    syncHash('#report')
+    expect(current.value.id).toBe('report')
+    setTheme('light')
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    toggleTheme()
+    expect(theme.value).toBe('dark')
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+    toggleTheme()
+    expect(theme.value).toBe('light')
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
   })
 })

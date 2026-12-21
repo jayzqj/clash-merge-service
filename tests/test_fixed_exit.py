@@ -33,11 +33,12 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         history = ExitHistory(self.cfg)
         for record in (dict(exit_samples=[['8.8.8.8']]), dict(trace_ip='8.8.8.8'),
                        dict(exit_ip_sites={'8.8.8.8': [SITES[0]]}),
-                       dict(cf_measured=True, cf_exit_ip='8.8.8.8')):
+                       dict(measured=True, exit_ip='8.8.8.8')):
             self.assertEqual(history.evaluate(self.node, record), (None, ['8.8.8.8']))
         for record in (dict(exit_ip='8.8.8.8', score_source='daily'), dict(trace_ip='127.0.0.1'),
                        dict(exit_ip_sites={'8.8.8.8': ['https://example.invalid']}),
-                       dict(ig_exit_ip='8.8.8.8', ig_measured=False)):
+                       dict(cf_measured=True, cf_exit_ip='8.8.8.8'),
+                       dict(ig_exit_ip='8.8.8.8', ig_measured=True)):
             self.assertEqual(history.evaluate(self.node, record), (UNKNOWN, []))
         self.assertEqual(self.verify([['2606:4700:4700::1111']])['exit_ip'], '2606:4700:4700::1111')
 

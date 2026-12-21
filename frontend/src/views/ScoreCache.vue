@@ -1,7 +1,21 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue'
-import { api } from '@/api'
+import { computed, onUnmounted, ref, watch } from 'vue'
+import {
+  api,
+  type ClearAttributesPreview,
+  type ClearAttributesResult,
+  type ExitAttributeRow,
+  type ExitAttributesResponse,
+  type TriStateFilter
+} from '@/api'
 import { busy, config, errorText, notify } from '@/state'
+import {
+  attrStatusBadge,
+  broadcastBadge,
+  countryDisplay,
+  formatTime,
+  residentialBadge
+} from '@/nodesMeta'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -10,28 +24,49 @@ import ClearScoreCache from '@/components/ClearScoreCache.vue'
 import Icon from '@/components/icons/Icon.vue'
 
 const props = defineProps<{ running: boolean }>()
-const metrics = [
-  { key: 'score', label: '纯净度', min: 0, max: 100 },
-  { key: 'cf_score', label: 'CF', min: 0, max: 100 },
-  { key: 'ig_score', label: 'IG', min: 1, max: 99 }
-] as const
-type Metric = typeof metrics[number]['key']
-type Row = { ip: string; sources: string[]; names: string[]; country?: string; updated: string } & Partial<Record<Metric, number>>
-const columns = [{ key: 'ip', label: '出口 IP / 订阅来源' }, { key: 'score', label: '纯净度 ↑' }, ...metrics.slice(1),
-  { key: 'updated', label: '最近更新（北京）' }, { key: 'actions', label: '操作' }]
-const rows = ref<Row[]>([])
+
+const columns = [
+  { key: 'ip', label: '出口 IP / 订阅来源' },
+  { key: 'score', label: '纯净度（轨道 A）' },
+  { key: 'attributes', label: '出口属性（轨道 B）' },
+  { key: 'updated', label: '最近更新' },
+  { key: 'actions', label: '操作' }
+]
+
+const rows = ref<ExitAttributeRow[]>([])
 const query = ref('')
 const countries = ref<string[]>([])
 const country = ref('')
-const comparison = ref('lt')
+const asn = ref('')
+const isResidential = ref<TriStateFilter>('all')
+const isBroadcast = ref<TriStateFilter>('all')
+const attrStatus = ref('')
+const comparison = ref<'lt' | 'gt'>('lt')
 const threshold = ref<number | ''>('')
 const page = ref(1)
 const size = ref(20)
 const total = ref(0)
 const loading = ref(false)
 const failure = ref('')
+
 let requestId = 0
-let timer: number
+let timer: number | undefined
+
+const normalizedAsn = computed(() => {
+  const cleaned = asn.value.trim().replace(/^AS/i, '')
+  return /^[1-9]\d*$/.test(cleaned) ? cleaned : ''
+})
+const asnInvalid = computed(() => !!asn.value.trim() && !normalizedAsn.value)
+
+const hasFilters = computed(() => (
+  !!query.value.trim() ||
+  !!country.value ||
+  !!asn.value.trim() ||
+  isResidential.value !== 'all' ||
+  isBroadcast.value !== 'all' ||
+  !!attrStatus.value ||
+  threshold.value !== ''
+))
 
 async function load(target = page.value) {
   window.clearTimeout(timer)
@@ -39,63 +74,150 @@ async function load(target = page.value) {
   loading.value = true
   failure.value = ''
   try {
-    const params = new URLSearchParams({ page: String(target), size: String(size.value), q: query.value.trim() })
+    const params = new URLSearchParams({
+      page: String(target),
+      size: String(size.value),
+      q: query.value.trim()
+    })
     if (country.value) params.set('country', country.value)
+    if (normalizedAsn.value) params.set('asn', normalizedAsn.value)
+    if (isResidential.value !== 'all') params.set('is_residential', isResidential.value)
+    if (isBroadcast.value !== 'all') params.set('is_broadcast', isBroadcast.value)
+    if (attrStatus.value) params.set('attr_status', attrStatus.value)
     if (threshold.value !== '') {
       if (threshold.value < 0 || threshold.value > 100) throw new Error('纯净度筛选值需在 0 到 100 之间')
       params.set('comparison', comparison.value)
       params.set('threshold', String(threshold.value))
     }
-    const result = await api<{ items: Row[]; total: number; page: number; countries: string[] }>(`score-cache?${params}`)
+    const result = await api<ExitAttributesResponse>(`exit-attributes?${params.toString()}`)
     if (id !== requestId) return
-    countries.value = result.countries
+    countries.value = [...(result.countries ?? [])]
     if (country.value && !countries.value.includes(country.value)) countries.value.push(country.value)
-    rows.value = result.items
-    total.value = result.total
-    page.value = result.page
+    rows.value = result.items ?? []
+    total.value = result.total ?? 0
+    page.value = result.page ?? target
   } catch (error) {
     if (id === requestId) failure.value = errorText(error)
   } finally {
     if (id === requestId) loading.value = false
   }
 }
-watch([query, threshold], () => {
-  if (!query.value && threshold.value === '') return void load(1)
+
+function resetFilters() {
+  query.value = ''
+  country.value = ''
+  asn.value = ''
+  isResidential.value = 'all'
+  isBroadcast.value = 'all'
+  attrStatus.value = ''
+  comparison.value = 'lt'
+  threshold.value = ''
+  void load(1)
+}
+
+watch([query, threshold, asn], () => {
+  if (!query.value && threshold.value === '' && !asn.value) return void load(1)
   requestId++
   loading.value = true
   window.clearTimeout(timer)
-  timer = window.setTimeout(() => load(1), 250)
+  timer = window.setTimeout(() => void load(1), 240)
 })
-watch([country, comparison, size], () => load(1))
-watch(() => props.running, running => { if (!running) load() })
+watch([country, isResidential, isBroadcast, attrStatus, comparison, size], () => void load(1))
+watch(() => props.running, (running, prevRunning) => {
+  if (!running) void load()
+  if (mode.value === 'remove') {
+    if (running) {
+      removePreviewReqId++
+      removePreview.value = null
+      removePreviewIp.value = ''
+      removePreviewLoading.value = false
+    } else if (prevRunning && draft.value.ip.trim()) {
+      void loadRemovePreview(draft.value.ip.trim())
+    }
+  }
+})
 onUnmounted(() => window.clearTimeout(timer))
-load()
+void load()
 
-const titles = { add: '新增评分', edit: '编辑评分', remove: '删除评分' }
+const titles = { add: '新增纯净度评分', edit: '编辑纯净度评分', remove: '删除出口缓存' }
 const mode = ref<keyof typeof titles>()
-const draft = ref<{ ip: string } & Partial<Record<Metric, number | ''>>>({ ip: '' })
+const draft = ref<{ ip: string; score?: number | '' }>({ ip: '' })
+const editingHasScore = ref(false)
 const message = ref('')
-function open(action: keyof typeof titles, row?: Row) {
-  draft.value = { ip: row?.ip ?? '', score: row?.score, cf_score: row?.cf_score, ig_score: row?.ig_score }
-  message.value = ''
-  mode.value = action
+const removePreview = ref<ClearAttributesPreview | null>(null)
+const removePreviewIp = ref('')
+const removePreviewLoading = ref(false)
+const removePreviewError = ref('')
+let removePreviewReqId = 0
+
+const canConfirmRemove = computed(() => (
+  !props.running &&
+  !busy.value &&
+  !removePreviewLoading.value &&
+  !!removePreview.value &&
+  removePreviewIp.value === draft.value.ip.trim()
+))
+
+async function loadRemovePreview(ip: string) {
+  const reqId = ++removePreviewReqId
+  removePreview.value = null
+  removePreviewIp.value = ''
+  removePreviewError.value = ''
+  removePreviewLoading.value = true
+  try {
+    const res = await api<ClearAttributesPreview>('exit-attributes/clear-preview', 'POST', {
+      scope: 'ip',
+      ip
+    })
+    if (reqId !== removePreviewReqId) return
+    removePreview.value = res
+    removePreviewIp.value = ip
+  } catch (error) {
+    if (reqId !== removePreviewReqId) return
+    removePreviewError.value = errorText(error)
+  } finally {
+    if (reqId === removePreviewReqId) removePreviewLoading.value = false
+  }
 }
+
+async function open(action: keyof typeof titles, row?: ExitAttributeRow) {
+  draft.value = { ip: row?.ip ?? '', score: row?.score ?? '' }
+  editingHasScore.value = row?.score != null
+  message.value = ''
+  removePreview.value = null
+  removePreviewIp.value = ''
+  removePreviewError.value = ''
+  mode.value = action
+  if (action === 'remove' && row?.ip) {
+    await loadRemovePreview(row.ip)
+  }
+}
+
 async function save() {
   if (busy.value || props.running || !mode.value) return
   const action = mode.value
   const ip = draft.value.ip.trim()
-  busy.value = true
+  if (action === 'remove' && !canConfirmRemove.value) return
   message.value = ''
+  if (action !== 'remove') {
+    const rawScore = draft.value.score
+    const numeric = Number(rawScore)
+    if (rawScore === '' || rawScore == null || !Number.isInteger(numeric) || numeric < 0 || numeric > 100) {
+      message.value = '纯净度评分须为 0 到 100 之间的整数'
+      return
+    }
+  }
+  busy.value = true
   try {
     if (action === 'remove') {
-      await api('score-cache/clear', 'POST', { scope: 'ip', ip })
+      const res = await api<ClearAttributesResult>('exit-attributes/clear', 'POST', { scope: 'ip', ip })
+      if (!res.ok) throw new Error(res.error || '删除失败')
     } else {
-      const data = { ...draft.value, ip }
-      for (const { key } of metrics) if (data[key] === '') delete data[key]
-      await api('score-cache', action === 'add' ? 'POST' : 'PUT', data)
+      const method = (action === 'add' || !editingHasScore.value) ? 'POST' : 'PUT'
+      await api('score-cache', method, { ip, score: Number(draft.value.score) })
     }
     mode.value = undefined
-    notify(action === 'remove' ? '已删除该出口的评分和节点历史' : '评分已保存，下次检测时生效')
+    notify(action === 'remove' ? '已删除该出口的纯净度、出口属性与节点历史' : '纯净度评分已保存，下次检测时生效')
     if (action === 'add') query.value = ''
     await load(action === 'add' ? 1 : page.value)
   } catch (error) {
@@ -108,90 +230,191 @@ async function save() {
 
 <template>
   <div class="page-title">
-    <h1>评分缓存</h1>
+    <h1>属性与评分缓存</h1>
     <div class="actions">
       <ClearScoreCache :running="running" @cleared="load(1)" />
-      <button class="btn btn-primary" :disabled="busy || running" @click="open('add')"><Icon name="plus" size="sm" />新增评分</button>
+      <button type="button" class="btn btn-primary" :disabled="busy || running" @click="open('add')">
+        <Icon name="plus" size="sm" />新增评分
+      </button>
     </div>
   </div>
-  <p class="hint mb-4">同一出口的节点共享评分。按纯净度从低到高排列，未评分的出口排在最后。{{ running ? '检测中，结束后可修改评分。' : '' }}</p>
+  <p class="hint mb-4">
+    同一精确出口 IP 的节点共享缓存；IPPure 纯净度（轨道 A）与出口属性（轨道 B）分表独立存储、分开筛选。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
+  </p>
+
   <section class="panel overflow-hidden scores">
     <div class="filter-bar flex-wrap">
-      <SearchInput v-model="query" placeholder="搜索订阅名、节点名、IP 或分数" />
+      <SearchInput v-model="query" placeholder="搜索订阅名、节点名、IP、ASN 或运营商" />
+      <select v-model="isResidential" aria-label="住宅属性筛选">
+        <option value="all">住宅属性：全部</option>
+        <option value="true">住宅</option>
+        <option value="false">非住宅</option>
+        <option value="unknown">未知</option>
+      </select>
+      <select v-model="isBroadcast" aria-label="广播属性筛选">
+        <option value="all">广播属性：全部</option>
+        <option value="true">广播</option>
+        <option value="false">非广播</option>
+        <option value="unknown">未知</option>
+      </select>
+      <select v-model="attrStatus" aria-label="属性状态筛选">
+        <option value="">属性状态：全部</option>
+        <option value="valid">完整有效</option>
+        <option value="partial">部分缺失</option>
+        <option value="expired">已过期</option>
+        <option value="failed">查询失败</option>
+        <option value="disabled">未启用</option>
+        <option value="ip_mismatch">出口不匹配</option>
+      </select>
       <select v-model="country" aria-label="国家或地区">
         <option value="">全部国家或地区</option>
         <option v-for="code in countries" :key="code" :value="code">
-          {{ code === 'unknown' ? '未知地区' : [config?.available_countries[code], code].filter(Boolean).join(' · ') }}
+          {{ code === 'unknown' ? '未知地区' : countryDisplay(code, config?.available_countries) }}
         </option>
       </select>
+      <div class="inline-flex items-center gap-1.5">
+        <input v-model="asn" type="text" inputmode="numeric" class="asn-input mono tabular"
+          :class="{ 'input-invalid': asnInvalid }" aria-label="ASN 筛选" placeholder="ASN" />
+        <span v-if="asnInvalid" class="error-text text-xs">需正整数</span>
+      </div>
       <div class="flex items-center gap-2">
-        <span class="text-sm">纯净度</span>
+        <span class="text-sm text-[var(--muted)]">纯净度</span>
         <select v-model="comparison" aria-label="纯净度比较方式">
-          <option value="lt">小于</option><option value="gt">大于</option>
+          <option value="lt">小于</option>
+          <option value="gt">大于</option>
         </select>
         <input v-model.number="threshold" type="number" min="0" max="100" step="any" aria-label="纯净度阈值" placeholder="不限" />
-        <span>%</span>
+        <span class="text-xs text-[var(--muted)]">%</span>
       </div>
-      <button v-if="query || country || threshold !== ''" class="text-link" @click="query = ''; country = ''; threshold = ''; comparison = 'lt'">重置筛选</button>
+      <button v-if="hasFilters" type="button" class="text-link" @click="resetFilters">重置筛选</button>
       <select v-model.number="size" aria-label="每页条数">
         <option v-for="count in [20, 50, 100]" :key="count" :value="count">每页 {{ count }} 条</option>
       </select>
-      <button class="btn btn-secondary" :disabled="loading" @click="load()">刷新列表</button>
+      <button type="button" class="btn btn-secondary" :disabled="loading" @click="load()">刷新列表</button>
     </div>
-    <div v-if="failure" class="alert" role="alert">{{ failure }} <button class="text-link" @click="load()">重试</button></div>
+
+    <div v-if="failure" class="alert mx-5 mb-4" role="alert">
+      {{ failure }} <button type="button" class="text-link" @click="load()">重试</button>
+    </div>
+
     <DataTable v-else :columns="columns" :data="rows" :loading="loading">
-      <template #empty>{{ query ? '没有匹配的评分' : '暂无评分缓存' }}</template>
+      <template #empty>{{ hasFilters ? '没有匹配的出口缓存' : '暂无属性与评分缓存' }}</template>
       <template #cell-ip="{ row }">
-        <div class="break-all"><strong>{{ row.ip }}</strong> {{ row.country }}
-          <small class="block">{{ row.sources.join('、') || '暂无订阅来源' }}</small>
-          <details v-if="row.names.length" :key="row.ip"><summary class="text-link cursor-pointer">{{ row.names.length }} 个节点</summary>
+        <div class="break-all">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <strong class="mono tabular">{{ row.ip }}</strong>
+            <span v-if="row.ip_family" class="chip mono">{{ row.ip_family.toUpperCase() }}</span>
+            <span v-if="row.country" class="chip">{{ row.country }}</span>
+          </div>
+          <small class="block">{{ row.sources?.join('、') || '暂无订阅来源' }}</small>
+          <details v-if="row.names?.length" :key="row.ip">
+            <summary class="text-link cursor-pointer">{{ row.names.length }} 个节点</summary>
             <small>{{ row.names.join('、') }}</small>
           </details>
         </div>
       </template>
-      <template #cell-score="{ row }">{{ row.score == null ? '—' : `${row.score}%` }}</template>
-      <template #cell-updated="{ row }"><span class="text-gray-500">{{ row.updated.slice(0, 19).replace('T', ' ') }}</span></template>
+      <template #cell-score="{ row }">
+        <div class="mono tabular font-semibold">
+          {{ row.score == null ? '—' : `${row.score}%` }}
+        </div>
+        <small>{{ row.score == null ? '无评分' : '越低越优' }}</small>
+      </template>
+      <template #cell-attributes="{ row }">
+        <div class="flex flex-wrap items-center gap-1">
+          <span class="badge" :class="residentialBadge(row.is_residential, row.attr_status === 'disabled').tone">
+            {{ residentialBadge(row.is_residential, row.attr_status === 'disabled').label }}
+          </span>
+          <span class="badge" :class="broadcastBadge(row.is_broadcast, row.attr_status === 'disabled').tone">
+            {{ broadcastBadge(row.is_broadcast, row.attr_status === 'disabled').label }}
+          </span>
+          <span v-if="row.attr_status" class="badge" :class="attrStatusBadge(row.attr_status).tone">
+            {{ attrStatusBadge(row.attr_status).label }}
+          </span>
+        </div>
+        <small v-if="row.asn || row.as_organization" class="mt-1">
+          {{ row.asn ? `AS${row.asn}` : '' }}{{ row.asn && row.as_organization ? ' · ' : '' }}{{ row.as_organization || '' }}
+        </small>
+        <small v-if="row.expires_at" class="mono tabular">过期：{{ formatTime(row.expires_at) }}</small>
+      </template>
+      <template #cell-updated="{ row }">
+        <span class="mono tabular text-xs text-[var(--muted)]">{{ formatTime(row.updated || row.checked_at) }}</span>
+      </template>
       <template #cell-actions="{ row }">
         <div class="flex gap-3">
-          <button class="text-link disabled:opacity-50" :disabled="busy || running" @click="open('edit', row)">编辑</button>
-          <button class="text-red-600 disabled:opacity-50" :disabled="busy || running" @click="open('remove', row)">删除</button>
+          <button type="button" class="text-link disabled:opacity-50" :disabled="busy || running" @click="open('edit', row)">编辑</button>
+          <button type="button" class="error-text disabled:opacity-50" :disabled="busy || running" @click="open('remove', row)">删除</button>
         </div>
       </template>
     </DataTable>
+
     <div v-if="!failure" class="pager"><Pagination :page="page" :total="total" :page-size="size" @update:page="load" /></div>
   </section>
+
   <BaseDialog :show="!!mode" :title="mode ? titles[mode] : ''" width="narrow" @close="!busy && (mode = undefined)">
-    <form id="score-form" class="space-y-4" @submit.prevent="save">
-      <p v-if="mode === 'remove'" class="break-all">确认删除 {{ draft.ip }} 的全部评分和关联节点历史？此操作无法撤销。</p>
+    <form id="score-form" class="space-y-4" novalidate @submit.prevent="save">
+      <template v-if="mode === 'remove'">
+        <p class="break-all">确认删除 <strong class="mono">{{ draft.ip }}</strong> 的全部纯净度、出口属性与节点历史？此操作无法撤销。</p>
+        <div v-if="removePreviewLoading" class="hint" role="status">正在计算影响范围…</div>
+        <p v-else-if="removePreviewError" class="alert" role="alert">
+          影响预览加载失败：{{ removePreviewError }}
+          <button type="button" class="text-link ml-2" @click="loadRemovePreview(draft.ip)">重试预览</button>
+        </p>
+        <dl v-else-if="removePreview" class="impact-grid tabular" data-testid="row-delete-preview">
+          <div><dt>纯净度记录</dt><dd>{{ removePreview.affected_score_rows }}</dd></div>
+          <div><dt>出口属性</dt><dd>{{ removePreview.affected_attribute_rows }}</dd></div>
+          <div><dt>节点历史</dt><dd>{{ removePreview.affected_history_nodes }}</dd></div>
+        </dl>
+      </template>
       <template v-else>
-        <label class="field">出口 IP<input v-model="draft.ip" name="ip" required maxlength="64" placeholder="IPv4 或 IPv6" :disabled="busy || mode !== 'add'" /></label>
-        <div class="grid grid-cols-3 gap-3">
-          <label v-for="item in metrics" :key="item.key" class="field">{{ item.label }}
-            <input v-model.number="draft[item.key]" type="number" :name="item.key" :min="item.min" :max="item.max"
-              :placeholder="`${item.min}–${item.max}`" :disabled="busy" />
-          </label>
-        </div>
-        <p class="hint">至少填写一项。留空会移除该项评分。修改会影响共用此出口的所有节点，修改过的分数当天优先复用。</p>
+        <label class="field">出口 IP
+          <input v-model="draft.ip" name="ip" required maxlength="64" placeholder="精确 IPv4 或 IPv6" :disabled="busy || mode !== 'add'" />
+        </label>
+        <label class="field">IPPure 纯净度评分（0–100 整数，越低越优）
+          <input v-model.number="draft.score" type="number" name="score" required min="0" max="100" step="1" placeholder="填写 0–100 整数" :disabled="busy" />
+        </label>
+        <p class="hint">修改仅覆盖 IPPure 纯净度主轨（不影响已采集的出口属性），共用此精确出口的节点当天优先复用。如需移除该出口缓存，请关闭弹窗后点击该行的「删除」。</p>
       </template>
       <p v-if="running || message" class="alert" role="alert">{{ running ? '请等待检测结束' : message }}</p>
     </form>
     <template #footer>
-      <button class="btn btn-secondary" :disabled="busy" @click="mode = undefined">取消</button>
+      <button type="button" class="btn btn-secondary" :disabled="busy" @click="mode = undefined">取消</button>
       <button type="submit" form="score-form" class="btn" :class="mode === 'remove' ? 'bg-red-600 text-white' : 'btn-primary'"
-        :disabled="running || busy">{{ mode === 'remove' ? '确认删除' : '保存评分' }}</button>
+        :disabled="mode === 'remove' ? !canConfirmRemove : (running || busy)">{{ mode === 'remove' ? '确认删除' : '保存评分' }}</button>
     </template>
   </BaseDialog>
 </template>
 
 <style scoped>
-.scores .filter-bar input[type=number] { width: 88px; }
+.scores .filter-bar input[type=number] { width: 84px; }
+.scores .filter-bar .asn-input {
+  width: 96px;
+  min-height: 38px;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--input-bg);
+  color: var(--ink);
+  font-size: 13px;
+}
+.scores .filter-bar .input-invalid { border-color: var(--danger-ink); }
 .scores .filter-bar div select { width: auto; }
 .scores .filter-bar > div { flex-wrap: wrap; }
+.impact-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+}
+.impact-grid dt { font-size: 12px; color: var(--muted); }
+.impact-grid dd { font-size: 15px; font-weight: 700; color: var(--ink); }
 @media (min-width: 768px) {
-  .scores :deep(th:nth-child(n+2):nth-child(-n+4)) { width: 78px; }
-  .scores :deep(th:nth-child(2)) { width: 104px; }
-  .scores :deep(th:first-child) { width: auto; }
-  .scores :deep(th:nth-child(5)) { width: 162px; }
-  .scores :deep(th:last-child) { width: 120px; }
+  .scores :deep(th:first-child) { width: 28%; }
+  .scores :deep(th:nth-child(2)) { width: 112px; }
+  .scores :deep(th:nth-child(3)) { width: 32%; }
+  .scores :deep(th:nth-child(4)) { width: 154px; }
+  .scores :deep(th:last-child) { width: 110px; }
 }
 </style>

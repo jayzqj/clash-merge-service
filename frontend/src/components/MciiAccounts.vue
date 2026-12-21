@@ -136,7 +136,12 @@ function approve(message: string, action: string, account: Account, remote?: str
         </header>
         <div class="metrics">
           <div class="line"><span>{{ account.valid ? '源站节点用量' : '上次节点用量' }}</span><strong>{{ account.used ?? '—' }} / {{ account.email == null ? '—' : account.limit }}</strong></div>
-          <div class="track"><div :style="{width: `${account.limit ? Math.min(100, (account.used ?? 0) / account.limit * 100) : 0}%`}"></div></div>
+          <progress
+            class="quota-progress"
+            :aria-label="`节点用量 ${account.used ?? 0} / ${account.limit || 0}`"
+            :value="account.limit ? Math.min(account.limit, account.used ?? 0) : 0"
+            :max="account.limit || 1"
+          ></progress>
           <div class="line">
             <span>组合 <strong>{{ account.items.length }} / {{ account.slots ?? '—' }}</strong>
               <small v-if="!account.remote && account.slots != null && account.items.length >= account.slots">已满</small></span>
@@ -235,8 +240,10 @@ h3 { font-size:15px; font-weight:650; overflow-wrap:anywhere; color:#172d45 }
 .line strong { color:#233850; font-weight:600 }
 .line strong.text-emerald-700 { color:var(--green) }
 .line small { display:inline; color:#975812; margin-left:5px; font-size:12px }
-.track { margin:7px 0 10px; height:6px; border-radius:8px; background:#eaf0f5; overflow:hidden }
-.track div { height:100%; border-radius:inherit; background:var(--green) }
+.quota-progress { display:block; margin:7px 0 10px; width:100%; height:6px; border:0; border-radius:8px; background:var(--surface-subtle); overflow:hidden }
+.quota-progress::-webkit-progress-bar { background:var(--surface-subtle) }
+.quota-progress::-webkit-progress-value { background:var(--green); border-radius:8px }
+.quota-progress::-moz-progress-bar { background:var(--green); border-radius:8px }
 footer,.entry { border-top:1px solid #e9eef4; padding-top:10px; min-height:41px }
 footer span { gap:6px }
 summary { cursor:pointer; margin-top:14px }

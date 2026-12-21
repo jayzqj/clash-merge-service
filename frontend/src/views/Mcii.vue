@@ -38,7 +38,7 @@ const taskActions = [
   {mode: 'both', help: '先同步所选国家的全部节点，再按账号额度分配。确认预览后更新订阅，不会立即启动检测。'}
 ]
 const activeHelp = ref('')
-const helpPosition = ref({})
+const helpAlign = ref<'center' | 'left' | 'right'>('center')
 const helpBelow = ref(false)
 let pinned = false
 function closeHelp() {
@@ -54,11 +54,11 @@ function showHelp(mode: string, event: Event, pin = false) {
     return
   }
   const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  const width = Math.min(264, window.innerWidth - 24)
   const center = anchor.left + anchor.width / 2
-  const left = Math.max(12, Math.min(center - width / 2, window.innerWidth - width - 12))
   helpBelow.value = anchor.top < 130
-  helpPosition.value = {width: `${width}px`, left: `${left - anchor.left}px`, '--arrow': `${center - left}px`}
+  if (center < 150) helpAlign.value = 'left'
+  else if (window.innerWidth - center < 150) helpAlign.value = 'right'
+  else helpAlign.value = 'center'
   activeHelp.value = mode
   pinned = pin
 }
@@ -222,7 +222,7 @@ async function copy() {
           <span class="hint">{{ data.last_sync ? '上次同步完成' : '最近国家同步完成' }} {{ data.last_sync || latestSync || '—' }}</span>
           <span class="task-help" @pointerenter="$event.pointerType === 'mouse' && showHelp('stats',$event)" @pointerleave="!pinned && closeHelp()">
             <button aria-label="同步统计说明" :aria-expanded="activeHelp === 'stats'" aria-describedby="stats-help" @click="showHelp('stats',$event,true)">ⓘ</button>
-            <span v-show="activeHelp === 'stats'" id="stats-help" role="tooltip" :class="{below:helpBelow}" :style="helpPosition">去重前为源站返回数，去重后为筛选合格来源、排除缺失 IP 并按出口 IP 去重后的数量。旧记录未统计的数量显示为 —。</span>
+            <span v-show="activeHelp === 'stats'" id="stats-help" role="tooltip" :class="[{ below: helpBelow }, `align-${helpAlign}`]">去重前为源站返回数，去重后为筛选合格来源、排除缺失 IP 并按出口 IP 去重后的数量。旧记录未统计的数量显示为 —。</span>
           </span>
           <button class="text-link mr-auto" @click="tab = 4">修改范围</button>
           <div v-for="{mode,help} in taskActions" :key="mode" class="task-action">
@@ -238,7 +238,7 @@ async function copy() {
                 </svg>
               </button>
               <span v-show="activeHelp === mode" role="tooltip" :id="`mcii-help-${mode}`"
-                :class="{below:helpBelow}" :style="helpPosition">{{ help }}</span>
+                :class="[{ below: helpBelow }, `align-${helpAlign}`]">{{ help }}</span>
             </span>
           </div>
         </div>
@@ -412,10 +412,15 @@ async function copy() {
 .task-help { position:relative; display:inline-flex }
 .task-help button { display:grid; place-items:center; width:28px; height:32px; color:#74869a; border-radius:8px }
 .task-help button:hover,.task-help button[aria-expanded=true] { color:var(--green); background:#edf7f3 }
-.task-help [role=tooltip] { position:absolute; z-index:40; background:#223349; border-radius:9px; color:white; font-size:13px; line-height:1.65; padding:10px 13px; box-shadow:0 5px 18px #0c213026 }
-.task-help [role=tooltip]::after { content:''; position:absolute; left:var(--arrow); top:100%; transform:translate(-50%,-50%) rotate(45deg); width:9px; height:9px; background:inherit }
-.task-help [role=tooltip]:not(.below) { bottom:100% }
-.task-help .below { top:100% }
+.task-help [role=tooltip] { position:absolute; z-index:40; width:min(264px, calc(100vw - 24px)); background:#223349; border-radius:9px; color:white; font-size:13px; line-height:1.65; padding:10px 13px; box-shadow:0 5px 18px #0c213026 }
+.task-help [role=tooltip].align-center { left:50%; transform:translateX(-50%) }
+.task-help [role=tooltip].align-left { left:0 }
+.task-help [role=tooltip].align-right { right:0 }
+.task-help [role=tooltip]::after { content:''; position:absolute; left:50%; top:100%; transform:translate(-50%,-50%) rotate(45deg); width:9px; height:9px; background:inherit }
+.task-help [role=tooltip].align-left::after { left:14px }
+.task-help [role=tooltip].align-right::after { left:auto; right:6px }
+.task-help [role=tooltip]:not(.below) { bottom:calc(100% + 6px) }
+.task-help .below { top:calc(100% + 6px) }
 .task-help [role=tooltip].below::after { top:0 }
 .filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(140px,44%),1fr)); gap:10px }
 .filters > * { min-width:0 }

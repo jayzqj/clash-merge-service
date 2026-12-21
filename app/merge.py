@@ -23,6 +23,7 @@ two same-name nodes share one score.
 from __future__ import annotations
 
 import copy
+import hashlib
 import ipaddress
 import json
 import re
@@ -94,6 +95,75 @@ def dedup_key(proxy: dict) -> str:
     ident = {k: v for k, v in proxy.items()
              if k not in ("name", "dialer-proxy")}
     return json.dumps(ident, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def config_id(proxy: dict) -> str:
+    """Irreversible SHA-256 identity digest safe for DB, logs, and APIs."""
+    return hashlib.sha256(dedup_key(proxy).encode("utf-8")).hexdigest()
+
+
+def _exit_identity_id(proxy: dict) -> str:
+    """Matches ExitHistory.identity(proxy) without importing fixed_exit."""
+    stripped = {k: v for k, v in proxy.items()
+                if k not in ("sub_tag", "x-toolall-mihomo")}
+    return hashlib.sha256(dedup_key(stripped).encode("utf-8")).hexdigest()
+
+
+def _mask_server(server: object, port: object) -> str:
+    raw = str(server or "").strip()
+    # Drop any accidental userinfo, query string, or fragment.
+    if "@" in raw:
+        raw = raw.rsplit("@", 1)[-1]
+    for sep in ("?", "#"):
+        if sep in raw:
+            raw = raw.split(sep, 1)[0]
+    host = raw.strip().strip("[]").rstrip(".")
+    port_text = ""
+    if port not in (None, "", 0):
+        try:
+            port_num = int(port)
+            if 1 <= port_num <= 65535:
+                port_text = f":{port_num}"
+        except (TypeError, ValueError):
+            pass
+    if not host:
+        return ""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        if "/" in host:
+            host = host.split("/", 1)[0]
+        return f"{host}{port_text}"[:128]
+    if addr.version == 4:
+        parts = str(addr).split(".")
+        return f"{parts[0]}.{parts[1]}.*.*{port_text}"
+    exploded = addr.exploded.split(":")
+    return f"{exploded[0]}:{exploded[1]}::*{port_text}"
+
+
+def safe_config_summary(proxy: dict) -> dict:
+    """Non-sensitive identity summary safe for persistence and API responses."""
+    protocol = str(proxy.get("type") or "").strip().lower()[:32]
+    network = proxy.get("network")
+    if isinstance(network, str) and network.strip():
+        transport = network.strip().lower()[:32]
+    elif isinstance(proxy.get("ws-opts"), dict):
+        transport = "ws"
+    elif isinstance(proxy.get("grpc-opts"), dict):
+        transport = "grpc"
+    elif isinstance(proxy.get("h2-opts"), dict):
+        transport = "h2"
+    elif isinstance(proxy.get("http-opts"), dict):
+        transport = "http"
+    else:
+        transport = None
+    return {
+        "config_id": config_id(proxy),
+        "exit_identity_id": _exit_identity_id(proxy),
+        "protocol": protocol,
+        "server_masked": _mask_server(proxy.get("server"), proxy.get("port")),
+        "transport": transport,
+    }
 
 
 def expected_ip(proxy: dict) -> str | None:
@@ -220,53 +290,28 @@ def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
 
 
 def prefix_purity_names(proxies: list[dict], purity: dict, *, settings=None, reserved=()) -> tuple[list[dict], dict]:
-    """Prepend CF risk and purity scores to each node's display name:
-    ``"日本02 三网高速"`` with fraudScore 5 becomes
-    ``"5%-84-IG47% 🇯🇵 日本02 三网高速"`` for IPPure 84 and IG 47 (the base name is normalized by
-    ``names.normalize_name`` before this runs, so the flag and the
-    Chinese country name are already in place). Cached scores also get
-    a prefix; nodes with no score keep their name. Run AFTER the round (records
-    are keyed by the pre-rename identity) and BEFORE conversion, so
-    grouping and dialer-proxy injection see the final names. Final
-    names are made unique: two same-name nodes with the same score
-    get a ``" (n)"`` suffix on the later one.
+    """Prepend IPPure fraudScore to each node's display name:
+    ``"日本02 三网高速"`` with fraudScore 5 becomes ``"5% 日本02 三网高速"``.
+
+    Stage 1: CF risk and IG Bot Score prefixes are retired from the main flow.
     """
-    stats = {"purity_prefixed": 0, "unmeasured_kept": 0, "purity_reused": 0,
-             "cf_prefixed": 0, "cf_reused": 0, "ig_prefixed": 0}
+    stats = {"purity_prefixed": 0, "unmeasured_kept": 0, "purity_reused": 0}
     settings = settings or {}
-    show_purity = settings.get("purity_enabled", True)
-    show_cf = settings.get("cloudflare_enabled", True)
-    show_ig = show_cf and settings.get("cloudflare_ig_enabled", True)
+    show_purity = settings.get("purity_enabled", True) and settings.get("purity_attr_mode", "shadow") != "exit_only"
     used_names = set(reserved)
     out: list[dict] = []
     for p in proxies:
         node = copy.deepcopy(p)
         rec = purity.get(dedup_key(p))
         purity_score = rec.get("score") if rec else None
-        cf_score = rec.get("cf_score") if rec else None
-        ig_score = rec.get("ig_score") if rec else None
         has_purity = show_purity and type(purity_score) is int and 0 <= purity_score <= 100
-        has_cf = show_cf and type(cf_score) is int and 0 <= cf_score <= 100
-        has_ig = show_ig and type(ig_score) is int and 1 <= ig_score <= 99
-        if has_purity or has_cf or has_ig:
-            parts = [f"{purity_score}%"] if has_purity else []
-            if has_cf:
-                parts.append(str(cf_score))
-            if has_ig:
-                parts.append(f"IG{ig_score}%")
-                stats["ig_prefixed"] += 1
-            prefix = "-".join(parts) if has_purity or has_ig else f"{cf_score}-"
-            node["name"] = f"{prefix} {node.get('name', '')}"
         if has_purity:
+            node["name"] = f"{purity_score}% {node.get('name', '')}"
             stats["purity_prefixed"] += 1
             if rec.get("score_source") == "history":
                 stats["purity_reused"] += 1
         elif show_purity:
             stats["unmeasured_kept"] += 1
-        if has_cf:
-            stats["cf_prefixed"] += 1
-            if rec.get("cf_score_source") == "history":
-                stats["cf_reused"] += 1
         node["name"] = unique_name(str(node.get("name", "")), used_names)
         used_names.add(node["name"])
         out.append(node)

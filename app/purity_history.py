@@ -166,14 +166,14 @@ def load_history(cfg) -> dict:
             if not isinstance(value, dict):
                 continue
             entry = dict(value)
-            if (entry.get("cf_method") != CF_SCORE_METHOD
-                    or not _valid_score(entry.get("cf_score"))):
-                entry.pop("cf_score", None)
-                entry.pop("cf_method", None)
-            if entry.get("ig_method") != IG_SCORE_METHOD or not valid_score("ig_score", entry.get("ig_score")):
-                entry.pop("ig_score", None)
-                entry.pop("ig_method", None)
-            if any(valid_score(field, entry.get(field)) for field in METRICS):
+            # Stage 1: CF/IG scores are retired from the main flow; ignore legacy fields.
+            entry.pop("cf_score", None)
+            entry.pop("cf_method", None)
+            entry.pop("cf_measured_at", None)
+            entry.pop("ig_score", None)
+            entry.pop("ig_method", None)
+            entry.pop("ig_measured_at", None)
+            if valid_score("score", entry.get("score")):
                 history[key] = entry
         return history
     except FileNotFoundError:
@@ -201,6 +201,15 @@ def published_scores(cfg, proxies):
 
 def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> dict:
     """Attach cached scores without turning a failed check into a success."""
+    if getattr(cfg, "purity_attr_mode", cfg.data.get("purity_attr_mode", "shadow")) == "exit_only":
+        results = {k: dict(v) for k, v in purity.items()}
+        for proxy in proxies:
+            rec = results.setdefault(dedup_key(proxy), {"measured": False, "attempts": 0})
+            rec.pop("cf_score", None)
+            rec.pop("ig_score", None)
+            rec["score"] = None
+            rec["score_source"] = "none"
+        return results
     history = load_history(cfg)
     now = datetime.now(timezone.utc).isoformat()
     results = {k: dict(v) for k, v in purity.items()}
@@ -209,36 +218,28 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
         rec = results.setdefault(key, {"measured": False, "attempts": 0})
         cached_key = _key(proxy)
         cached = history.get(cached_key, {})
-        exit_ip = normalized_ip(rec.get("exit_ip") or rec.get("cf_exit_ip") or rec.get("ig_exit_ip"))
+        exit_ip = normalized_ip(rec.get("exit_ip"))
         if exit_ip:
             exit_hash = _exit_hash(exit_ip)
             if cached.get("exit_hash") != exit_hash:
                 cached = {"exit_hash": exit_hash}
-        for field, (metric, measured, _, method) in METRICS.items():
-            if field == "ig_score" and not (cfg.data.get("cloudflare_enabled", True)
-                                            and cfg.data.get("cloudflare_ig_enabled", True)):
-                rec.pop(field, None)
-                continue
-            source = field + "_source"
-            valid = valid_score(field, rec.get(field))
-            if field == "cf_score" and rec.get("cf_method") != CF_SCORE_METHOD:
-                valid = False
-            if valid and (rec.get(measured) or rec.get(source) in ("daily", "history")):
-                if rec.get(measured):
-                    rec[source] = "current"
-                if field == "ig_score" and not exit_ip:
-                    continue
-                cached[field] = rec[field]
-                if field != "score":
-                    cached[metric + "_method"] = method
-                if rec.get(measured):
-                    cached[metric + "_measured_at"] = now
-            elif valid_score(field, cached.get(field)):
-                rec[field] = cached[field]
-                rec[source] = "history"
-            else:
-                rec[field] = None
-        if any(valid_score(field, cached.get(field)) for field in METRICS):
+        # Stage 1: maintain fraudScore Track A only (CF/IG retired from main flow).
+        rec.pop("cf_score", None)
+        rec.pop("ig_score", None)
+        source = "score_source"
+        valid = valid_score("score", rec.get("score"))
+        if valid and (rec.get("measured") or rec.get(source) in ("daily", "history")):
+            if rec.get("measured"):
+                rec[source] = "current"
+            cached["score"] = rec["score"]
+            if rec.get("measured"):
+                cached["purity_measured_at"] = now
+        elif valid_score("score", cached.get("score")):
+            rec["score"] = cached["score"]
+            rec[source] = "history"
+        else:
+            rec["score"] = None
+        if valid_score("score", cached.get("score")):
             if source_ids is not None:
                 cached["source_ids"] = source_ids.get(key, [])
             if exit_ip:
@@ -257,7 +258,8 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
 
 
 def filter_by_purity(cfg, proxies: list[dict], purity: dict) -> tuple[list[dict], dict]:
-    enabled = bool(cfg.data.get("purity_filter_enabled", False))
+    exit_only = getattr(cfg, "purity_attr_mode", cfg.data.get("purity_attr_mode", "shadow")) == "exit_only"
+    enabled = bool(cfg.data.get("purity_filter_enabled", False)) and not exit_only
     threshold = cfg.data.get("purity_threshold", 15)
     kept = proxies
     if enabled:

@@ -43,39 +43,21 @@ class ConfigFixture:
 
 
 class HistoryTests(ConfigFixture, unittest.TestCase):
-    def test_cf_history_discards_old_tls_scores_and_reuses_chrome_scores(self):
+    def test_cf_history_ignored_while_purity_score_preserved(self):
         p = node()
         key = dedup_key(p)
-        current = {key: {"measured": True, "score": 35,
-                         "cf_measured": True, "cf_score": 84,
-                         "cf_method": CF_SCORE_METHOD}}
-        rec = apply_history(self.cfg, [p], current)[key]
-        self.assertEqual(rec["cf_score"], 84)
-
         history_path = self.root / "purity_history.json"
-        cached = json.loads(history_path.read_text(encoding="utf-8"))
-        entry = next(iter(cached.values()))
-        entry["cf_score"] = 99
-        for method in ("httpx", "chrome-tls"):
-            with self.subTest(method=method):
-                entry["cf_method"] = method
-                history_path.write_text(json.dumps(cached), encoding="utf-8")
-                rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
-                self.assertEqual(rec["score"], 35)
-                self.assertIsNone(rec["cf_score"])
-                cleaned = json.loads(history_path.read_text(encoding="utf-8"))
-                self.assertNotIn("cf_score", next(iter(cleaned.values())))
-
-        current[key] = {"measured": False, "score": None,
-                        "cf_measured": True, "cf_score": 69,
-                        "cf_method": CF_SCORE_METHOD}
-        rec = apply_history(self.cfg, [p], current)[key]
-        self.assertEqual(rec["cf_score"], 69)
-        self.assertEqual(rec["cf_score_source"], "current")
-
+        from app.purity_history import _key
+        history_path.write_text(json.dumps({
+            _key(p): {"score": 35, "cf_score": 84, "cf_method": CF_SCORE_METHOD, "ig_score": 92},
+        }), encoding="utf-8")
         rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
-        self.assertEqual(rec["cf_score"], 69)
-        self.assertEqual(rec["cf_score_source"], "history")
+        self.assertEqual(rec["score"], 35)
+        self.assertNotIn("cf_score", rec)
+        self.assertNotIn("ig_score", rec)
+        cleaned = json.loads(history_path.read_text(encoding="utf-8"))
+        self.assertNotIn("cf_score", next(iter(cleaned.values())))
+        self.assertNotIn("ig_score", next(iter(cleaned.values())))
 
     def test_failure_reuses_score_across_restart_and_rename_without_resetting_failures(self):
         p = node()
@@ -113,7 +95,7 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
             "proxies": [dict(p, name="84-0% 日本 old", **{"dialer-proxy": "front"})]}))
         rec = apply_history(self.cfg, [p], result(p, attempts=0))[dedup_key(p)]
         self.assertEqual(rec["score"], 0)
-        self.assertIsNone(rec["cf_score"])
+        self.assertNotIn("cf_score", rec)
         self.assertFalse(rec["measured"])
         self.assertEqual(rec["attempts"], 0)
 
@@ -129,27 +111,15 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
 
         self.assertEqual(rec["score"], 35)
         self.assertEqual(rec["score_source"], "history")
-        self.assertIsNone(rec["cf_score"])
+        self.assertNotIn("cf_score", rec)
         saved = json.loads(history_path.read_text(encoding="utf-8"))
         self.assertEqual(saved[_key(p)]["score"], 35)
         self.assertNotIn("cf_score", saved[_key(p)])
 
-    def test_cloudflare_score_is_cached_and_reused_independently(self):
+    def test_deprecated_cloudflare_settings_are_not_exposed_in_config(self):
         p = node()
-        current = {dedup_key(p): {"connected": True, "measured": False,
-                                  "score": None, "cf_measured": True,
-                                  "cf_score": 84, "cf_method": CF_SCORE_METHOD}}
-        rec = apply_history(self.cfg, [p], current)[dedup_key(p)]
-        self.assertEqual(rec["cf_score"], 84)
-        self.assertEqual(rec["cf_score_source"], "current")
-        self.assertEqual(rec["cf_method"], CF_SCORE_METHOD)
-
-        missing = {dedup_key(p): {"connected": True, "measured": False,
-                                  "score": None, "cf_measured": False,
-                                  "cf_score": None}}
-        rec = apply_history(self.cfg, [p], missing)[dedup_key(p)]
-        self.assertEqual(rec["cf_score"], 84)
-        self.assertEqual(rec["cf_score_source"], "history")
+        rec = apply_history(self.cfg, [p], {dedup_key(p): {"connected": True, "measured": False, "score": None, "cf_measured": True, "cf_score": 84, "cf_method": CF_SCORE_METHOD}})[dedup_key(p)]
+        self.assertNotIn("cf_score", rec)
         self.assertIsNone(rec["score"])
 
     def test_bad_cache_does_not_stop_current_measurements(self):
@@ -215,18 +185,16 @@ class SettingsTests(ConfigFixture, unittest.TestCase):
 
     def test_cloudflare_setting_defaults_on_and_can_be_disabled(self):
         current = self.client.get("/api/config").json()
-        self.assertTrue(current["cloudflare_enabled"])
-        self.assertTrue(current["cloudflare_ig_enabled"])
+        self.assertNotIn("cloudflare_enabled", current)
+        self.assertNotIn("cloudflare_ig_enabled", current)
+        self.assertNotIn("linuxdo_purity_threshold", current)
+        # Sending retired keys is smoothly ignored without mutating config.
         response = self.client.put("/api/config", json={
-            "cloudflare_ig_enabled": False, "run_now": False})
+            "cloudflare_enabled": False, "cloudflare_ig_enabled": False, "run_now": False})
         self.assertEqual(response.status_code, 200, response.text)
         saved = Config.load(self.cfg.path).data
-        self.assertTrue(saved["cloudflare_enabled"])
-        self.assertFalse(saved["cloudflare_ig_enabled"])
-        response = self.client.put("/api/config", json={
-            "cloudflare_enabled": False, "run_now": False})
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertFalse(Config.load(self.cfg.path).data["cloudflare_enabled"])
+        self.assertNotIn("cloudflare_enabled", saved)
+        self.assertNotIn("cloudflare_ig_enabled", saved)
         self.start.assert_not_called()
 
     def test_invalid_settings_never_mutate_live_or_saved_config(self):
@@ -249,23 +217,20 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
                                          cf_method=CF_SCORE_METHOD, ig_measured=True, ig_score=92)
         _, doc = await self.run_round([proxy], records)
         original = doc["proxies"][0]["name"]
-        self.assertTrue(original.startswith("0%-81-IG92% "))
+        # Stage 1: only IPPure fraudScore prefix is emitted.
+        self.assertTrue(original.startswith("0% "))
         base = original.split(" ", 1)[1]
-        self.cfg.data.update(purity_enabled=False, cloudflare_enabled=False)
+        self.cfg.data.update(purity_enabled=False)
         report, doc = await self.run_round([proxy], result(proxy, attempts=0))
         self.assertEqual(doc["proxies"][0]["name"], base)
-        self.assertEqual((report["purity_prefixed"], report["cf_prefixed"], report["ig_prefixed"]), (0, 0, 0))
+        self.assertEqual(report["purity_prefixed"], 0)
         history = self.root / "purity_history.json"
         saved = history.read_bytes()
         ini = "[custom]\ncustom_proxy_group=🚀 手动选择`select`.*\nruleset=🚀 手动选择,[]FINAL\n"
         with patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)), \
              patch.object(pipeline, "_write_output", AsyncMock()) as write:
-            for purity, cf, ig, prefix in [
-                    (True, False, True, "0% "), (False, True, False, "81- "),
-                    (False, True, True, "81-IG92% "), (True, True, False, "0%-81 "),
-                    (True, True, True, "0%-81-IG92% "), (False, False, False, ""),
-                    (False, False, False, "")]:
-                self.cfg.data.update(purity_enabled=purity, cloudflare_enabled=cf, cloudflare_ig_enabled=ig)
+            for purity, prefix in ((True, "0% "), (False, "")):
+                self.cfg.data.update(purity_enabled=purity)
                 report = await pipeline.reapply_rules(self.cfg, pipeline.ServiceState())
                 self.assertTrue(report["ok"], report)
                 doc = write.await_args.args[1]
@@ -297,6 +262,7 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         return report, yaml.safe_load(Path(self.cfg.output_path).read_text(encoding="utf-8"))
 
     async def test_ig_with_same_verified_exit_is_reused(self):
+        # Stage 1: IG is retired from main flow; only IPPure fraudScore prefix is reused.
         proxy = node(server="1.1.1.1")
         records = result(proxy, 5)
         records[dedup_key(proxy)].update(cf_measured=True, cf_score=84,
@@ -304,11 +270,10 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
                                          ig_measured=True, ig_score=99)
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=5)
         report, doc = await self.run_round([proxy], records)
-        self.assertEqual(report["ig_prefixed"], 1)
-        self.assertTrue(doc["proxies"][0]["name"].startswith("5%-84-IG99% "))
+        self.assertNotIn("ig_prefixed", report)
+        self.assertTrue(doc["proxies"][0]["name"].startswith("5% "))
         report, doc = await self.run_round([proxy], result(proxy))
-        self.assertEqual(report["ig_prefixed"], 1)
-        self.assertTrue(doc["proxies"][0]["name"].startswith("5%-84-IG99% "))
+        self.assertTrue(doc["proxies"][0]["name"].startswith("5% "))
 
     async def test_full_round_reuses_then_filters_and_restores_on_success(self):
         ps = [node(i) for i in range(3)]
@@ -416,14 +381,10 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         with patch.object(pipeline, "send_wechat", AsyncMock(return_value=True)) as send:
             report, _ = await self.run_round([p], result(p, 5), during_check=change_interval)
         message = send.await_args.args[1]
-        self.assertIn("纯净度过滤：开启（≤15%）", message)
-        self.assertIn("执行间隔：2 小时", message)
-        self.assertIn("## 各步节点数量", message)
-        self.assertIn("执行时段：每天 00:00–23:59（北京时间）", message)
-        self.assertIn(f"下次执行时间：{report['next_run']}（北京时间）", message)
-        self.assertRegex(message, r"本轮用时：\d+(?:\.\d+)? 分钟")
-        self.assertIn("后置节点：0 个\n", message)
-        for removed in ("TCP", "UDP", "dialer-proxy", "发送方", " 秒"):
+        self.assertIn(f"下次执行：{report['next_run']}", message)
+        self.assertRegex(message, r"用时：\d+(?:\.\d+)? 分钟")
+        self.assertIn("发布 1", message)
+        for removed in ("各步节点数量", "排除明细", "纯净度过滤：", "执行时段", "发送方", "秒"):
             self.assertNotIn(removed, message)
         persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(persisted["next_run"], report["next_run"])
@@ -438,12 +399,10 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             report = await pipeline.run_pipeline(self.cfg, state)
         self.assertFalse(report["ok"])
         message = send.await_args.args[1]
-        self.assertIn("失败步骤：fetch", message)
-        self.assertIn("纯净度过滤：关闭（配置值：12.5%）", message)
-        self.assertIn("执行间隔：1 小时", message)
-        self.assertIn("## 各步节点数量", message)
-        self.assertIn(f"下次执行时间：{state.next_run}（北京时间）", message)
-        self.assertRegex(message, r"本轮用时：\d+(?:\.\d+)? 分钟")
+        self.assertIn("步骤：fetch", message)
+        self.assertIn(f"下次执行：{state.next_run}", message)
+        self.assertRegex(message, r"用时：\d+(?:\.\d+)? 分钟")
+        self.assertNotIn("各步节点数量", message)
         self.assertNotIn("发送方", message)
 
     def test_guard_still_rejects_unexpected_empty_and_source_collapse(self):

@@ -1,0 +1,499 @@
+"""Phase 02 tests: telemetry.sqlite3, fault isolation, retention, nodes API, and zero secret leak."""
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import yaml
+from fastapi.testclient import TestClient
+
+from app import web
+from app.config import Config, DEFAULTS
+from app.decision_store import DecisionRecorder, get_node_detail, query_nodes, telemetry_path
+from app.fixed_exit import SITES, ExitHistory, sample_exit
+from app.merge import config_id, dedup_key
+from app.pipeline import ServiceState, run_pipeline
+from app.progress import RunProgress
+
+SECRET_PW = "SECRET_PW_991"
+SECRET_UUID = "SECRET-UUID-882"
+SECRET_PRIVKEY = "SECRET_PRIVKEY_773"
+SECRET_SUB_TOKEN = "SECRET_SUB_TOKEN_664"
+SECRET_HOOK = "SECRET_HOOK_555"
+
+MINIMAL_INI = (
+    "[custom]\n"
+    "custom_proxy_group=🚀 手动选择`select`[]DIRECT`.*\n"
+    "custom_proxy_group=🤖 国外AI`select`[]🚀 手动选择`.*\n"
+    "ruleset=🎯 全球直连,[]FINAL\n"
+)
+
+
+class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.out_path = self.root / "output" / "output.yaml"
+        self.cfg = Config(
+            data={
+                **copy.deepcopy(DEFAULTS),
+                "subscriptions": [{
+                    "id": "sub-alpha",
+                    "name": "Alpha Sub",
+                    "url": f"https://sub.example.invalid/feed?token={SECRET_SUB_TOKEN}",
+                    "enabled": True,
+                }],
+                "wechat_webhook": f"https://hook.example.invalid/send?key={SECRET_HOOK}",
+                "ini_url": "https://ini.example.invalid/rules.ini",
+                "output_path": str(self.out_path),
+                "mihomo_workdir": str(self.root),
+                "notify_enabled": False,
+                "included_countries": ["US", "JP", "SG"],
+                "purity_attr_mode": "shadow",
+                "decision_retention_runs": 5,
+            },
+            path=self.root / "config.json",
+        )
+        self.state = ServiceState()
+
+    def _dump_sqlite_text(self, db_path: Path) -> str:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            parts = []
+            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            for tbl in tables:
+                rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                parts.append(json.dumps(rows, ensure_ascii=False, default=str))
+            return "\n".join(parts)
+        finally:
+            conn.close()
+
+    def test_schema_excludes_unreturned_fields_and_preserves_null_booleans(self):
+        rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
+        p_true = {"name": "🇺🇸 TrueRes", "type": "vless", "server": "a.example.com", "port": 443, "uuid": SECRET_UUID}
+        p_false = {"name": "🇯🇵 FalseRes", "type": "ss", "server": "b.example.com", "port": 443, "password": SECRET_PW}
+        p_null = {"name": "🇸🇬 NullRes", "type": "wireguard", "server": "c.example.com", "port": 51820, "private-key": SECRET_PRIVKEY}
+        rec.register_proxy(p_true, source_id="sub-alpha")
+        rec.register_proxy(p_false, source_id="sub-alpha")
+        rec.register_proxy(p_null, source_id="sub-mcii", source_type="mcii", source_origin="upstream_mcii", upstream_exit_ip="203.0.113.5")
+
+        r_true = {"connected": True, "exit_ip": "198.51.100.1", "fixed_exit": True, "country": "US", "score": 5, "score_source": "current", "attr_status": "valid", "is_residential": True, "is_broadcast": False, "asn": 12345, "as_organization": "ResISP", "connectivity_attempts": 3, "connectivity_successes": 3, "delay_ms": 42, "exit_elapsed_ms": 110.5}
+        r_false = {"connected": True, "exit_ip": "198.51.100.2", "fixed_exit": True, "country": "JP", "score": 20, "score_source": "current", "attr_status": "valid", "is_residential": False, "is_broadcast": True, "asn": 54321, "as_organization": "DcISP"}
+        r_null = {"connected": True, "exit_ip": "2606:4700::9", "fixed_exit": True, "country": "SG", "score": None, "score_source": "none", "attr_status": "partial", "is_residential": None, "is_broadcast": None, "asn": 13335, "as_organization": "Cloudflare"}
+
+        for p, r, groups in ((p_true, r_true, ["🎯 纯净优选"]), (p_false, r_false, []), (p_null, r_null, [])):
+            rec.record_probe(p, r)
+            rec.record_winner(p, r, assigned_groups=groups, tie_meta={"exit_group_key": f"{p['type']}|{r['exit_ip']}", "standby_rank": 0, "tie_break_basis": "sole_candidate"})
+
+        self.assertTrue(rec.flush({"total_in": 3, "country_kept": 3, "country_excluded": 0, "proxies_out": 3}, ok=True, publish_version="abc123"))
+
+        db_path = telemetry_path(self.cfg.path)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(publish_decisions)").fetchall()}
+            for forbidden in ("mobile", "business", "hosting", "native", "dual_isp"):
+                self.assertNotIn(forbidden, cols)
+            row_null = conn.execute("SELECT is_residential, is_broadcast FROM publish_decisions WHERE config_id = ?", (config_id(p_null),)).fetchone()
+            self.assertEqual(row_null, (None, None))
+        finally:
+            conn.close()
+
+        # API checks: auth, CSRF, filters (especially unknown=NULL vs false), detail, finish-preview
+        client = TestClient(web.app)
+        self.addCleanup(client.close)
+        with patch.object(web, "CFG", self.cfg), patch.object(web, "STATE", self.state), patch.object(web, "_admin_password", "pw123"):
+            # Unauthenticated -> 401
+            self.assertEqual(client.get("/api/runs").status_code, 401)
+            self.assertEqual(client.get("/api/runs/latest/funnel").status_code, 401)
+            self.assertEqual(client.get("/api/nodes").status_code, 401)
+            self.assertEqual(client.get(f"/api/nodes/{config_id(p_true)}").status_code, 401)
+            self.assertEqual(client.post("/api/run/finish-preview", headers={"X-Requested-With": "XMLHttpRequest"}).status_code, 401)
+
+            client.auth = (web.ADMIN_USER, "pw123")
+            # Missing X-Requested-With on POST -> 403
+            self.assertEqual(client.post("/api/run/finish-preview").status_code, 403)
+
+            # Runs & funnel
+            runs_resp = client.get("/api/runs?limit=10")
+            self.assertEqual(runs_resp.status_code, 200)
+            runs_data = runs_resp.json()
+            self.assertEqual(len(runs_data["items"]), 1)
+            self.assertEqual(runs_data["items"][0]["run_id"], rec.run_id)
+
+            funnel_resp = client.get("/api/runs/latest/funnel")
+            self.assertEqual(funnel_resp.status_code, 200)
+            self.assertEqual(funnel_resp.json()["run_id"], rec.run_id)
+            self.assertGreaterEqual(len(funnel_resp.json()["stages"]), 1)
+            self.assertEqual(client.get("/api/runs/missing-id/funnel").status_code, 404)
+
+            # Boolean filters: true / false / unknown (NULL) MUST NOT conflate unknown with false
+            r_u = client.get("/api/nodes?is_residential=unknown").json()
+            r_f = client.get("/api/nodes?is_residential=false").json()
+            r_t = client.get("/api/nodes?is_residential=true").json()
+            self.assertEqual([i["display_name"] for i in r_u["items"]], ["🇸🇬 NullRes"])
+            self.assertEqual([i["display_name"] for i in r_f["items"]], ["🇯🇵 FalseRes"])
+            self.assertEqual([i["display_name"] for i in r_t["items"]], ["🇺🇸 TrueRes"])
+            self.assertIsNone(r_u["items"][0]["is_residential"])
+            self.assertTrue(r_u["items"][0]["has_mcii_source"])
+
+            b_u = client.get("/api/nodes?is_broadcast=unknown").json()
+            self.assertEqual([i["display_name"] for i in b_u["items"]], ["🇸🇬 NullRes"])
+
+            # Unscored only filter
+            unscored = client.get("/api/nodes?unscored_only=true").json()
+            self.assertEqual(unscored["total"], 1)
+            self.assertEqual(unscored["items"][0]["display_name"], "🇸🇬 NullRes")
+
+            # Score range & country filter
+            clean = client.get("/api/nodes?score_max=15&country=US").json()
+            self.assertEqual(clean["total"], 1)
+            self.assertEqual(clean["items"][0]["config_id"], config_id(p_true))
+
+            # Single node detail
+            detail_resp = client.get(f"/api/nodes/{config_id(p_true)}?run_id=latest")
+            self.assertEqual(detail_resp.status_code, 200)
+            detail = detail_resp.json()
+            self.assertTrue(detail["purity"]["in_low_purity_group"])
+            self.assertEqual(detail["purity"]["fraud_score"], 5)
+            self.assertEqual(detail["exit"]["exit_ip"], "198.51.100.1")
+            self.assertEqual(detail["attributes"]["is_residential"], True)
+            self.assertEqual(detail["attributes"]["is_broadcast"], False)
+            self.assertEqual(len(detail["exit"]["observations"]), 1)
+            self.assertEqual(len(detail["sources"]), 1)
+            self.assertIn("front_config_id", detail["probe"])
+            self.assertEqual(detail["group_peers"][0]["attempts"], 3)
+            self.assertEqual(detail["group_peers"][0]["successes"], 3)
+            self.assertEqual(detail["group_peers"][0]["delay_ms"], 42)
+            self.assertEqual(detail["group_peers"][0]["exit_elapsed_ms"], 110.5)
+            facets_by_role = client.get("/api/nodes").json()["facets"]["by_role"]
+            self.assertEqual(
+                set(facets_by_role.keys()),
+                {"all", "winner", "standby", "rejected", "ip_mismatch", "attr_incomplete"},
+            )
+            self.assertEqual(facets_by_role["all"], 3)
+            self.assertEqual(facets_by_role["winner"], 3)
+            self.assertEqual(facets_by_role["attr_incomplete"], 1)
+            self.assertEqual(client.get("/api/nodes/nonexistent?run_id=latest").status_code, 404)
+
+            # finish-preview while idle and while running
+            fp_idle = client.post("/api/run/finish-preview", headers={"X-Requested-With": "XMLHttpRequest"})
+            self.assertEqual(fp_idle.status_code, 200)
+            self.assertFalse(fp_idle.json()["running"])
+
+            self.state.running = True
+            self.state.progress = RunProgress()
+            self.state.progress.update(total_nodes=10, nodes=1)
+            self.out_path.parent.mkdir(parents=True, exist_ok=True)
+            self.out_path.write_text(yaml.safe_dump({"proxies": [{"name": f"n{i}"} for i in range(30)]}), encoding="utf-8")
+            fp_run = client.post("/api/run/finish-preview", headers={"X-Requested-With": "XMLHttpRequest"})
+            self.assertEqual(fp_run.status_code, 200)
+            fp_json = fp_run.json()
+            self.assertTrue(fp_json["running"])
+            self.assertEqual(fp_json["completed_nodes"], 1)
+            self.assertEqual(fp_json["total_nodes"], 10)
+            self.assertEqual(fp_json["skipped_nodes"], 9)
+            self.assertEqual(fp_json["previous_published_proxies"], 30)
+            self.assertTrue(fp_json["guard_risk"])
+
+            # ZERO secret leakage across DB dump and all API responses
+            dump = self._dump_sqlite_text(db_path)
+            api_blobs = [
+                json.dumps(runs_data),
+                json.dumps(funnel_resp.json()),
+                json.dumps(client.get("/api/nodes").json()),
+                json.dumps(detail),
+                json.dumps(client.get(f"/api/nodes/{config_id(p_false)}").json()),
+                json.dumps(client.get(f"/api/nodes/{config_id(p_null)}").json()),
+                json.dumps(fp_json),
+            ]
+            combined = dump + "\n" + "\n".join(api_blobs)
+            for secret in (SECRET_PW, SECRET_UUID, SECRET_PRIVKEY, SECRET_SUB_TOKEN, SECRET_HOOK):
+                self.assertNotIn(secret, combined)
+
+    def test_retention_pruning_keeps_configured_runs(self):
+        for idx in range(8):
+            rec = DecisionRecorder(self.cfg, kind="full", run_id=f"20261220-12000{idx}-aaa{idx:03d}")
+            p = {"name": f"🇺🇸 Node{idx}", "type": "vless", "server": f"n{idx}.example.com", "port": 443, "uuid": f"u-{idx}"}
+            rec.register_proxy(p, source_id="sub-alpha")
+            rec.record_winner(p, {"exit_ip": f"198.51.100.{idx + 1}", "fixed_exit": True, "score": 10})
+            self.assertTrue(rec.flush({"total_in": 1, "proxies_out": 1}, ok=True))
+
+        db_path = telemetry_path(self.cfg.path)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            run_count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            self.assertEqual(run_count, 5)
+            ident_count = conn.execute("SELECT COUNT(*) FROM config_identities").fetchone()[0]
+            self.assertEqual(ident_count, 5)
+        finally:
+            conn.close()
+
+    async def test_corrupted_telemetry_db_does_not_block_publish(self):
+        # Write garbage bytes into telemetry.sqlite3
+        db_path = telemetry_path(self.cfg.path)
+        db_path.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE" * 50)
+
+        nodes = [
+            {"name": "🇺🇸 US Secret", "type": "vless", "server": "edge.example.com", "port": 443, "uuid": SECRET_UUID},
+            {"name": "🇯🇵 JP Secret", "type": "ss", "server": "jp.example.com", "port": 443, "password": SECRET_PW},
+        ]
+
+        class FakeChecker:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.summary = {}
+                self.exit_history = None
+                self.purity_cooldown = None
+                self.cf_cooldown = None
+                self.ig_client = SimpleNamespace(cooldown=None)
+                self.progress = None
+                self.finish_requested = None
+                self.custom_front_key = None
+
+            def cancel(self):
+                pass
+
+            def check_all(self, proxies):
+                out = {}
+                for i, p in enumerate(proxies):
+                    ip = f"1.1.1.{90 + i}"
+                    out[dedup_key(p)] = {
+                        "connected": True,
+                        "exit_ip": ip,
+                        "exit_samples": [[ip, ip, ip], [ip, ip, ip]],
+                        "exit_site_stats": {SITES[0]: {"有效": 2}, SITES[1]: {"有效": 2}},
+                        "exit_ip_sites": {ip: [SITES[0], SITES[1]]},
+                        "connectivity_attempts": 3,
+                        "connectivity_successes": 3,
+                        "connectivity_samples_ms": [30, 35, 40],
+                        "delay_ms": 35,
+                        "country": "US" if i == 0 else "JP",
+                        "measured": True,
+                        "score": 8,
+                        "score_source": "current",
+                        "match": True,
+                    }
+                if self.exit_history is not None:
+                    self.exit_history.verify(proxies, out)
+                return out
+
+        fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("app.pipeline.fetch_subscription", new=AsyncMock(return_value=nodes)), \
+             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.MihomoChecker", new=FakeChecker), \
+             patch("app.pipeline.run_process", return_value=fake_validate):
+            report = await run_pipeline(self.cfg, self.state, manual=True)
+
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(self.out_path.exists())
+        published = yaml.safe_load(self.out_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(published["proxies"]), 2)
+
+    async def test_mcii_source_meta_and_post_verify_site_observations(self):
+        mcii_url = "https://proxy.mcii.cc/sub?token=MCII_SUB_FIXTURE"
+        manual_url = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443#manual"
+        self.cfg.data["subscriptions"] = [
+            {"id": "sub-mcii", "name": "MCII", "url": mcii_url, "enabled": True},
+            {"id": "sub-nodes", "name": "Manual", "url": manual_url, "enabled": True},
+        ]
+        p_mcii = {"name": "🇺🇸 US MCII", "type": "vless", "server": "mcii.example.com", "port": 443, "uuid": SECRET_UUID}
+        p_node = {"name": "🇯🇵 JP Manual", "type": "ss", "server": "jp.example.com", "port": 443, "password": SECRET_PW}
+
+        class FakeChecker:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.summary = {}
+                self.exit_history = None
+                self.purity_cooldown = None
+                self.cf_cooldown = None
+                self.ig_client = SimpleNamespace(cooldown=None)
+                self.progress = None
+                self.finish_requested = None
+                self.custom_front_key = None
+
+            def cancel(self):
+                pass
+
+            def check_all(self, proxies):
+                out = {}
+                for i, p in enumerate(proxies):
+                    ip = "1.1.1.50" if i == 0 else "8.8.8.60"
+                    channel = SimpleNamespace(
+                        exit_policy="subnet",
+                        _select=lambda _n: None,
+                        _score_session=lambda *a, **kw: _FakeSession(ip),
+                    )
+                    with patch("app.fixed_exit.local_ipv4", return_value="4.2.2.250"):
+                        samples = sample_exit(channel, p)
+                    out[dedup_key(p)] = {
+                        "connected": True,
+                        "exit_ip": ip,
+                        "exit_samples": samples,
+                        "exit_site_stats": channel.exit_site_stats,
+                        "exit_ip_sites": channel.exit_ip_sites,
+                        "exit_round_observations": channel.exit_round_observations,
+                        "connectivity_attempts": 3,
+                        "connectivity_successes": 3,
+                        "connectivity_samples_ms": [25, 30, 35],
+                        "delay_ms": 30,
+                        "country": "US" if i == 0 else "JP",
+                        "measured": True,
+                        "score": 10,
+                        "score_source": "current",
+                        "match": True,
+                    }
+                if self.exit_history is not None:
+                    self.exit_history.verify(proxies, out)
+                return out
+
+        class _FakeSession:
+            def __init__(self, ip):
+                self._ip = ip
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                if url == SITES[2]:
+                    raise TimeoutError()
+                return SimpleNamespace(status_code=200, text=self._ip)
+
+        async def fake_fetch(url, _client):
+            return [copy.deepcopy(p_mcii)] if url == mcii_url else [copy.deepcopy(p_node)]
+
+        fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("app.pipeline.fetch_subscription", new=fake_fetch), \
+             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.MihomoChecker", new=FakeChecker), \
+             patch("app.pipeline.run_process", return_value=fake_validate):
+            report = await run_pipeline(self.cfg, self.state, manual=True)
+        self.assertTrue(report["ok"], report)
+
+        db_path = telemetry_path(self.cfg.path)
+        listing = query_nodes(db_path)
+        by_cid = {item["config_id"]: item for item in listing["items"]}
+        self.assertTrue(by_cid[config_id(p_mcii)]["has_mcii_source"])
+        self.assertFalse(by_cid[config_id(p_node)]["has_mcii_source"])
+
+        mcii_detail = get_node_detail(db_path, config_id(p_mcii))
+        self.assertEqual(mcii_detail["sources"][0]["source_type"], "mcii")
+        self.assertEqual(mcii_detail["sources"][0]["source_origin"], "upstream_mcii")
+        obs = mcii_detail["exit"]["observations"]
+        self.assertTrue(any(o["site_url"] == SITES[0] and o["round_no"] == 1 and o["status"] == "ok" for o in obs))
+        self.assertTrue(any(o["site_url"] == SITES[0] and o["round_no"] == 2 and o["status"] == "ok" for o in obs))
+        self.assertTrue(any(o["site_url"] == SITES[2] and o["status"] == "timeout" for o in obs))
+        self.assertFalse(any(o["site_url"] == "exit-verify" for o in obs))
+
+        node_detail = get_node_detail(db_path, config_id(p_node))
+        self.assertEqual(node_detail["sources"][0]["source_type"], "nodes")
+        self.assertEqual(node_detail["sources"][0]["source_origin"], "local_measured")
+
+    async def test_wave1_p1_regressions_downstream_rejection_funnel_and_metrics(self):
+        # P1 #1: duplicate node in 2 subs whose kept copy fails connectivity MUST record 'connectivity', not 'dedup'.
+        self.cfg.data["subscriptions"] = [
+            {"id": "sub-1", "name": "S1", "url": "https://s1.example.invalid/a", "enabled": True},
+            {"id": "sub-2", "name": "S2", "url": "https://s2.example.invalid/b", "enabled": True},
+        ]
+        dup_node = {"name": "🇺🇸 US DupFail", "type": "vless", "server": "dup.example.com", "port": 443, "uuid": SECRET_UUID}
+        ok_node = {"name": "🇯🇵 JP Ok", "type": "ss", "server": "ok.example.com", "port": 443, "password": SECRET_PW}
+
+        class FakeChecker:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.summary = {
+                    "unique_exit_ips": 1,
+                    "ippure_requests_total": 1,
+                    "cache_hits": 0,
+                    "coalesced_count": 2,
+                    "rate_limited_count": 0,
+                }
+                self.exit_history = None
+                self.purity_cooldown = None
+                self.progress = None
+                self.finish_requested = None
+                self.custom_front_key = None
+
+            def cancel(self):
+                pass
+
+            def check_all(self, proxies):
+                out = {}
+                for p in proxies:
+                    if p["server"] == "dup.example.com":
+                        out[dedup_key(p)] = {
+                            "connected": False,
+                            "connectivity_attempts": 3,
+                            "connectivity_successes": 0,
+                            "connectivity_error": "timeout",
+                        }
+                    else:
+                        out[dedup_key(p)] = {
+                            "connected": True,
+                            "exit_ip": "1.1.1.77",
+                            "exit_samples": [["1.1.1.77", "1.1.1.77", "1.1.1.77"], ["1.1.1.77", "1.1.1.77", "1.1.1.77"]],
+                            "exit_site_stats": {SITES[0]: {"有效": 2}, SITES[1]: {"有效": 2}},
+                            "exit_ip_sites": {"1.1.1.77": [SITES[0], SITES[1]]},
+                            "connectivity_attempts": 3,
+                            "connectivity_successes": 3,
+                            "connectivity_samples_ms": [20, 22, 24],
+                            "delay_ms": 22,
+                            "country": "JP",
+                            "measured": True,
+                            "score": 8,
+                            "score_source": "current",
+                            "match": True,
+                        }
+                if self.exit_history is not None:
+                    self.exit_history.verify(proxies, out)
+                return out
+
+        async def fake_fetch(url, _client):
+            if "s1." in url:
+                return [copy.deepcopy(dup_node), copy.deepcopy(ok_node)]
+            return [copy.deepcopy(dup_node)]
+
+        fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("app.pipeline.fetch_subscription", new=fake_fetch), \
+             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.MihomoChecker", new=FakeChecker), \
+             patch("app.pipeline.run_process", return_value=fake_validate):
+            report = await run_pipeline(self.cfg, self.state, manual=True)
+        self.assertTrue(report["ok"], report)
+
+        db_path = telemetry_path(self.cfg.path)
+        detail = get_node_detail(db_path, config_id(dup_node))
+        self.assertEqual(detail["node"]["reject_stage"], "connectivity")
+
+        # P1 #2 & P1 #3: funnel connectivity/fixed_exit counts + canonical metrics keys
+        client = TestClient(web.app)
+        self.addCleanup(client.close)
+        client.auth = (web.ADMIN_USER, "pw")
+        with patch.object(web, "CFG", self.cfg), patch.object(web, "STATE", self.state), patch.object(web, "_admin_password", "pw"):
+            runs = client.get("/api/runs?limit=5").json()["items"]
+            m = runs[0]["metrics"]
+            self.assertEqual(m["unique_exit_ips"], 1)
+            self.assertEqual(m["ippure_requests_total"], 1)
+            self.assertEqual(m["cache_hits"], 0)
+            self.assertEqual(m["coalesced_count"], 2)
+            self.assertEqual(m["rate_limited_count"], 0)
+
+            stages = {s["stage"]: s for s in client.get("/api/runs/latest/funnel").json()["stages"]}
+            self.assertEqual(stages["connectivity"]["input"], 2)
+            self.assertEqual(stages["connectivity"]["kept"], 1)
+            self.assertEqual(stages["connectivity"]["rejected"], 1)
+            self.assertEqual(stages["fixed_exit"]["input"], 1)
+            self.assertEqual(stages["fixed_exit"]["kept"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

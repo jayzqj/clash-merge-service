@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
 import { type Config, api, resultText } from '@/api'
-import { busy, current, refresh, notify, errorText, changed, autorunDraft } from '@/state'
+import { busy, current, refresh, notify, errorText, changed } from '@/state'
 import { dirty, errorField, FieldError, fieldTab, prepareSave, type Tab, type SettingsPage } from '@/settings'
 import Detection from './Detection.vue'
 import Rules from './Rules.vue'
@@ -72,7 +72,7 @@ async function reload() {
       <p v-if="failure" class="alert w-full" role="alert">{{ failure }}</p>
       <span class="hint inline-flex items-center gap-2">
         <i v-if="changed(page)" class="dirty-dot"></i>
-        {{ page === 'system' && autorunDraft != null ? '开机启动需单独保存' : dirty(page) ? '本页有未保存的修改' : '本页设置已同步' }}
+        {{ dirty(page) ? '本页有未保存的修改' : '本页设置已同步' }}
       </span>
       <div class="actions">
         <button class="btn btn-secondary" type="submit" :disabled="busy || reloading || !dirty(page)">仅保存</button>

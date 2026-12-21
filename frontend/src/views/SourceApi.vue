@@ -9,7 +9,7 @@ defineEmits<{ close: [] }>()
 const ready = computed(() => /^[A-Za-z0-9_-]{32,128}$/.test(props.config.subscription_api_auth?.cookie_value || ''))
 const origin = location.origin
 const intro = computed(() => [
-  `服务地址 ${origin}。${props.config.desktop.enabled ? '桌面版仅限本机访问。' : ''}`,
+  `服务地址 ${origin}。`,
   '两个接口均使用固定 Cookie 鉴权，无需 HTTP Basic。示例和下载文档包含当前凭据，请妥善保管。重启服务后凭据仍然有效。',
   '请求必须包含 Content-Type: application/json 和 X-Requested-With: XMLHttpRequest。错误信息由 detail 或 errors 返回。',
   '来源内容决定唯一性。忽略首尾空白和本地配置的 JSON 字段顺序，保留订阅路径、查询参数及令牌。名称和启用状态不影响判重。'

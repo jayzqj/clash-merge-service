@@ -2,7 +2,7 @@
 <template>
   <div class="search-input">
     <div class="search-input-icon">
-      <Icon name="search" size="sm" class="text-gray-400" />
+      <Icon name="search" size="sm" />
     </div>
     <input v-model="value" type="search" :aria-label="placeholder" class="search-input-field" :placeholder="placeholder" />
   </div>
@@ -16,18 +16,44 @@ defineProps<{ placeholder: string }>()
 
 <style scoped>
 .search-input {
-  @apply relative w-full;
+  position: relative;
+  width: 100%;
 }
 
 .search-input-icon {
-  @apply pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3;
+  pointer-events: none;
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  padding-left: 11px;
+  color: var(--muted);
 }
 
 .search-input-field {
-  @apply h-10 w-full rounded-lg border border-gray-200 bg-white px-10 py-2 text-sm;
-  @apply text-gray-900 placeholder:text-gray-400;
-  @apply transition-all duration-200;
-  @apply focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/30;
-  @apply hover:border-gray-300;
+  height: 38px;
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  padding: 7px 12px 7px 34px;
+  font-size: 14px;
+  color: var(--ink);
+  transition: border-color .14s, box-shadow .14s;
+}
+
+.search-input-field::placeholder {
+  color: var(--muted);
+}
+
+.search-input-field:hover {
+  border-color: var(--green-border);
+}
+
+.search-input-field:focus {
+  outline: none;
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 </style>

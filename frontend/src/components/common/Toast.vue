@@ -14,12 +14,12 @@ const border = { success: 'border-emerald-500', info: 'border-primary-500', erro
       <div
         v-for="toast in toasts"
         :key="toast.id"
-        class="pointer-events-none flex w-full max-w-md animate-slide-up items-start justify-between gap-3 rounded-xl border-l-4 bg-white px-4 py-3 text-sm shadow-lg ring-1 ring-black/5"
+        class="pointer-events-none flex w-full max-w-md items-start justify-between gap-3 rounded-xl border border-[var(--line)] border-l-4 bg-[var(--surface)] px-4 py-3 text-sm text-[var(--ink)] shadow-lg"
         :class="border[toast.type]"
       >
         <p class="min-w-0 break-words">{{ toast.message }}</p>
         <button
-          class="pointer-events-auto -my-1 -mr-1 px-1 text-gray-400 hover:text-gray-700"
+          class="pointer-events-auto -my-1 -mr-1 px-1 text-[var(--muted)] hover:text-[var(--ink)]"
           aria-label="关闭消息"
           @click="removeToast(toast.id)"
         >

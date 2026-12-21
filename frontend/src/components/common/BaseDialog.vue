@@ -5,7 +5,7 @@
       <div
         v-if="show"
         class="modal-overlay"
-        :style="zIndexStyle"
+        :class="zIndexClass"
         :aria-labelledby="dialogId"
         role="dialog"
         aria-modal="true"
@@ -80,9 +80,7 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<Emits>()
 
-const zIndexStyle = computed(() => {
-  return props.zIndex !== 50 ? { zIndex: props.zIndex } : undefined
-})
+const zIndexClass = computed(() => (props.zIndex > 50 ? 'z-[60]' : 'z-50'))
 
 const widthClasses = computed(() => {
   const widths: Record<DialogWidth, string> = {

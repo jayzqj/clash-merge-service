@@ -329,11 +329,14 @@ class ExitOnlyTests(unittest.TestCase):
         self.assertTrue(records[dedup_key(exempt)]["connectivity_skipped"])
 
     def test_exit_quality_uses_responses_then_elapsed_time_and_stable_ties(self):
+        from app.merge import config_id
         nodes = [node(index) for index in range(4)]
         records = {dedup_key(proxy): dict(exit_only=True, exit_ip="1.1.1.1", exit_successes=count,
                                           exit_elapsed_ms=elapsed)
                    for proxy, (count, elapsed) in zip(nodes, [(4, 5), (6, 30), (6, 20), (6, 20)])}
-        self.assertEqual(best_per_exit(nodes, records, []), [nodes[2]])
+        expected = min((nodes[2], nodes[3]), key=config_id)
+        self.assertEqual(best_per_exit(nodes, records, []), [expected])
+        self.assertEqual(best_per_exit(list(reversed(nodes)), records, []), [expected])
 
     def test_backend_retries_insufficient_evidence_and_pins_only_verified_front(self):
         first, second, backend = dict(node(1), name="JP RackNerd"), node(2), node(3, "http")

@@ -1,0 +1,265 @@
+"""Read-only node/run replay API and early-finish preview endpoint (Stage 1 Wave 1A)."""
+from __future__ import annotations
+
+import logging
+import sqlite3
+from pathlib import Path
+from typing import Callable, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.attribute_filter import preview_policy_diff
+from app.attribute_store import (
+    clear_exit_cache,
+    clear_preview,
+    list_merged_exit_attributes,
+)
+from app.decision_store import (
+    get_node_detail,
+    get_run_funnel,
+    list_runs,
+    query_nodes,
+    telemetry_path,
+)
+from app.pipeline import GUARD_MIN_PREVIOUS, GUARD_MIN_RATIO, _published_proxy_count
+from app.score_cache import normalized_ip
+
+log = logging.getLogger(__name__)
+
+
+class ExitAttributeClearIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: Literal["ip", "expired", "all"]
+    ip: str | None = Field(default=None, max_length=64)
+
+
+class PolicyPreviewIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    purity_enabled: bool | None = None
+    purity_attr_mode: Literal["shadow", "dual_track", "exit_only"] | None = None
+    purity_filter_enabled: bool | None = None
+    purity_threshold: float | None = Field(default=None, ge=0, le=100)
+    attribute_filter_enabled: bool | None = None
+    attribute_require_residential: bool | None = None
+    attribute_forbid_broadcast: bool | None = None
+    attribute_group_enabled: bool | None = None
+
+
+def create_nodes_router(
+    get_cfg: Callable,
+    get_state: Callable,
+    check_auth: Callable,
+) -> APIRouter:
+    router = APIRouter()
+
+    def _db_path() -> Path:
+        return telemetry_path(get_cfg().path)
+
+    @router.get("/api/runs")
+    def api_runs(
+        limit: int = Query(20, ge=1, le=100),
+        kind: str = Query("", max_length=32),
+        _user: str = Depends(check_auth),
+    ):
+        try:
+            return list_runs(_db_path(), limit=limit, kind=kind.strip())
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_runs failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="读取运行历史失败，请检查决策库状态") from None
+
+    @router.get("/api/runs/{run_id}/funnel")
+    def api_run_funnel(
+        run_id: str,
+        _user: str = Depends(check_auth),
+    ):
+        try:
+            result = get_run_funnel(_db_path(), run_id=run_id)
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_run_funnel failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="读取漏斗统计失败，请检查决策库状态") from None
+        if result is None:
+            raise HTTPException(status_code=404, detail="未找到指定运行批次")
+        return result
+
+    @router.get("/api/nodes")
+    def api_nodes(
+        run_id: str = Query("latest", max_length=64),
+        role: Literal["all", "winner", "standby", "rejected", "ip_mismatch", "attr_incomplete"] = "all",
+        reject_stage: str = Query("", max_length=64),
+        attr_status: str = Query("", max_length=32),
+        is_residential: Literal["all", "true", "false", "unknown"] = "all",
+        is_broadcast: Literal["all", "true", "false", "unknown"] = "all",
+        country: str = Query("", max_length=16),
+        asn: int | None = Query(None, ge=1),
+        score_min: int | None = Query(None, ge=0, le=100),
+        score_max: int | None = Query(None, ge=0, le=100),
+        unscored_only: bool = False,
+        source_id: str = Query("", max_length=64),
+        q: str = Query("", max_length=256),
+        page: int = Query(1, ge=1),
+        size: int = Query(50, ge=1, le=100),
+        _user: str = Depends(check_auth),
+    ):
+        try:
+            return query_nodes(
+                _db_path(),
+                run_id=run_id,
+                role=role,
+                reject_stage=reject_stage.strip(),
+                attr_status=attr_status.strip(),
+                is_residential=is_residential,
+                is_broadcast=is_broadcast,
+                country=country.strip(),
+                asn=asn,
+                score_min=score_min,
+                score_max=score_max,
+                unscored_only=unscored_only,
+                source_id=source_id.strip(),
+                q=q,
+                page=page,
+                size=size,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_nodes failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="读取节点列表失败，请检查决策库状态") from None
+
+    @router.get("/api/nodes/{config_id}")
+    def api_node_detail(
+        config_id: str,
+        run_id: str = Query("latest", max_length=64),
+        _user: str = Depends(check_auth),
+    ):
+        cfg = get_cfg()
+        threshold = cfg.data.get("purity_threshold", 15)
+        try:
+            result = get_node_detail(_db_path(), config_id, run_id=run_id, default_threshold=threshold)
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_node_detail failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="读取节点证据失败，请检查决策库状态") from None
+        if result is None:
+            raise HTTPException(status_code=404, detail="未找到指定节点决策记录")
+        return result
+
+    @router.post("/api/run/finish-preview")
+    def api_run_finish_preview(_user: str = Depends(check_auth)):
+        cfg = get_cfg()
+        state = get_state()
+        prev_count = _published_proxy_count(Path(cfg.output_path))
+        running = bool(state.running and state.progress is not None)
+        if running and state.progress is not None:
+            snap = state.progress.snapshot()
+            completed = int(snap.get("completed_nodes") or 0)
+            total = int(snap.get("total_nodes") or 0)
+            skipped = max(0, total - completed)
+        else:
+            completed = 0
+            total = 0
+            skipped = 0
+
+        guard_risk = False
+        warning = ""
+        if running:
+            if completed == 0:
+                guard_risk = True
+                warning = "尚无已完成检测的节点，提前结束将触发保护并保留原订阅。"
+            elif prev_count is not None and prev_count >= GUARD_MIN_PREVIOUS and completed < prev_count * GUARD_MIN_RATIO:
+                guard_risk = True
+                warning = f"已完成节点（{completed}）显著低于当前发布（{prev_count}），可能触发保护阈值。"
+            elif skipped > 0:
+                warning = f"提前结束将跳过剩余 {skipped} 个未检测节点，仅基于已完成节点筛选发布。"
+        else:
+            warning = "当前没有正在执行的检测任务。"
+
+        return {
+            "running": running,
+            "completed_nodes": completed,
+            "total_nodes": total,
+            "skipped_nodes": skipped,
+            "previous_published_proxies": prev_count,
+            "guard_risk": guard_risk,
+            "warning": warning,
+        }
+
+    @router.get("/api/exit-attributes")
+    def api_exit_attributes(
+        q: str = Query("", max_length=256),
+        country: str = Query("", max_length=16),
+        asn: int | None = Query(None, ge=1),
+        is_residential: Literal["all", "true", "false", "unknown"] = "all",
+        is_broadcast: Literal["all", "true", "false", "unknown"] = "all",
+        attr_status: str = Query("", max_length=32),
+        comparison: Literal["lt", "gt"] = "lt",
+        threshold: float | None = Query(None, ge=0, le=100),
+        page: int = Query(1, ge=1),
+        size: int = Query(20, ge=1, le=100),
+        _user: str = Depends(check_auth),
+    ):
+        try:
+            return list_merged_exit_attributes(
+                get_cfg(),
+                q=q,
+                country=country.strip(),
+                asn=asn,
+                is_residential=is_residential,
+                is_broadcast=is_broadcast,
+                attr_status=attr_status.strip(),
+                comparison=comparison,
+                threshold=threshold,
+                page=page,
+                size=size,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_exit_attributes failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="读取出口属性缓存失败，请稍后重试") from None
+
+    @router.post("/api/exit-attributes/clear-preview")
+    def api_exit_attributes_clear_preview(
+        payload: ExitAttributeClearIn,
+        _user: str = Depends(check_auth),
+    ):
+        norm = normalized_ip(payload.ip) if payload.ip is not None else None
+        if payload.scope == "ip" and not norm:
+            raise HTTPException(status_code=400, detail="请输入有效的出口 IPv4 或 IPv6 地址")
+        if payload.scope != "ip" and payload.ip is not None:
+            raise HTTPException(status_code=400, detail="仅按单 IP 清理时可指定 IP")
+        try:
+            return clear_preview(get_cfg(), payload.scope, norm)
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_exit_attributes_clear_preview failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="统计缓存影响范围失败，请稍后重试") from None
+
+    @router.post("/api/exit-attributes/clear")
+    def api_exit_attributes_clear(
+        payload: ExitAttributeClearIn,
+        _user: str = Depends(check_auth),
+    ):
+        norm = normalized_ip(payload.ip) if payload.ip is not None else None
+        if payload.scope == "ip" and not norm:
+            raise HTTPException(status_code=400, detail="请输入有效的出口 IPv4 或 IPv6 地址")
+        if payload.scope != "ip" and payload.ip is not None:
+            raise HTTPException(status_code=400, detail="仅按单 IP 清理时可指定 IP")
+        state = get_state()
+        if state.running or not state.lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="任务执行中，请在结束后清理缓存")
+        try:
+            return clear_exit_cache(get_cfg(), payload.scope, norm)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            log.warning("api_exit_attributes_clear failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="清理出口属性缓存失败，请检查文件权限后重试") from None
+        finally:
+            state.lock.release()
+
+    @router.post("/api/policy/preview")
+    def api_policy_preview(
+        payload: PolicyPreviewIn,
+        _user: str = Depends(check_auth),
+    ):
+        overrides = {k: v for k, v in payload.model_dump().items() if v is not None}
+        try:
+            return preview_policy_diff(_db_path(), get_cfg(), overrides)
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("api_policy_preview failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="策略差异预览失败，请检查决策库状态") from None
+
+    return router

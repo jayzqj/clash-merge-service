@@ -47,14 +47,16 @@ def list_ip_scores(directory: Path) -> list[dict]:
     if not path.exists():
         return []
     rows = {}
-    with closing(sqlite3.connect(path, timeout=2)) as database:
+    with closing(sqlite3.connect(path, timeout=5)) as database:
+        database.execute("PRAGMA journal_mode=WAL;")
+        database.execute("PRAGMA busy_timeout=5000;")
         for ip, field, method, score, country, stamp in database.execute(
-                "SELECT ip, metric, method, score, country, checked_at FROM scores ORDER BY checked_at DESC, ip"):
+                "SELECT ip, metric, method, score, country, checked_at FROM scores "
+                "WHERE metric='score' AND method='fraud-v1' ORDER BY checked_at DESC, ip"):
             row = rows.setdefault(ip, {"ip": ip, "updated": stamp, "names": []})
-            if field in METRICS and method == METRICS[field][3] and valid_score(field, score):
-                row[field] = score
-                if field == "score":
-                    row["country"] = valid_country_code(country)
+            if valid_score("score", score):
+                row["score"] = score
+                row["country"] = valid_country_code(country)
     return list(rows.values())
 
 
@@ -69,17 +71,21 @@ def changing_ip_scores(directory: Path, ip: str | None, scores=None, create=Fals
     if not path.exists():
         yield 0
         return
-    with closing(sqlite3.connect(path, timeout=2)) as database, database:
+    with closing(sqlite3.connect(path, timeout=5)) as database, database:
+        database.execute("PRAGMA journal_mode=WAL;")
+        database.execute("PRAGMA busy_timeout=5000;")
         database.execute("BEGIN EXCLUSIVE")
         if scores is not None:
             previous = {field: (value, method) for field, value, method in database.execute(
-                "SELECT metric, score, method FROM scores WHERE ip=?", (ip,))}
+                "SELECT metric, score, method FROM scores WHERE ip=? AND metric='score'", (ip,))}
             if create and previous:
                 raise CacheConflict("该出口已有评分，请直接编辑")
             if not create and not previous:
                 raise CacheConflict("该出口已删除，请刷新列表")
             stamp = now_cst().isoformat()
             for field, value in scores.items():
+                if field != "score":
+                    continue
                 method = METRICS[field][3]
                 if previous.get(field) == (value, method):
                     continue
@@ -92,10 +98,17 @@ def changing_ip_scores(directory: Path, ip: str | None, scores=None, create=Fals
                         (ip, field, method, value, stamp))
             yield 0
             return
+        has_attrs = database.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exit_attributes'"
+        ).fetchone() is not None
         if ip is None:
             deleted = database.execute("DELETE FROM scores")
+            if has_attrs:
+                database.execute("DELETE FROM exit_attributes")
         else:
             deleted = database.execute("DELETE FROM scores WHERE ip=?", (ip,))
+            if has_attrs:
+                database.execute("DELETE FROM exit_attributes WHERE ip=?", (ip,))
         yield deleted.rowcount
 
 
@@ -106,7 +119,9 @@ class ScoreCache:
         self._db = None
         self.failed = False
         try:
-            self._db = sqlite3.connect(directory / SCORE_DB, timeout=2, check_same_thread=False)
+            self._db = sqlite3.connect(directory / SCORE_DB, timeout=5, check_same_thread=False)
+            self._db.execute("PRAGMA journal_mode=WAL;")
+            self._db.execute("PRAGMA busy_timeout=5000;")
             self._db.execute("""CREATE TABLE IF NOT EXISTS scores (
                 ip TEXT NOT NULL, metric TEXT NOT NULL, method TEXT NOT NULL,
                 score INTEGER NOT NULL, country TEXT, checked_at TEXT NOT NULL,
@@ -193,17 +208,11 @@ class ScoreCache:
 
 
 def cache_counts(config, records: dict) -> dict:
-    enabled = {"purity": config.data.get("purity_enabled", True),
-               "cf": config.data.get("cloudflare_enabled", True)}
-    enabled["ig"] = enabled["cf"] and config.data.get("cloudflare_ig_enabled", True)
+    enabled = bool(config.data.get("purity_enabled", True))
     counts = {}
     for source, label in (("daily", "hit"), ("history", "fallback")):
-        all_nodes = set()
-        for field, (metric, _, _, _) in METRICS.items():
-            nodes = {key for key, record in records.items()
-                     if enabled[metric] and record.get("connected") and record.get(field + "_source") == source
-                     and (field == "score" or not record.get("country_rejected"))}
-            counts[f"{metric}_cache_{label}"] = len(nodes)
-            all_nodes.update(nodes)
-        counts[f"cache_{label}_nodes"] = len(all_nodes)
+        nodes = {key for key, record in records.items()
+                 if enabled and record.get("connected") and record.get("score_source") == source}
+        counts[f"purity_cache_{label}"] = len(nodes)
+        counts[f"cache_{label}_nodes"] = len(nodes)
     return counts

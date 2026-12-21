@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vue-tsc --noEmit && vite build && node bundle.mjs",
-    "check": "vue-tsc --noEmit && vite build && node bundle.mjs --check",
+    "build": "vue-tsc --noEmit && vite build",
+    "check": "vue-tsc --noEmit && vite build",
     "test": "vitest run"
   },
   "dependencies": {
