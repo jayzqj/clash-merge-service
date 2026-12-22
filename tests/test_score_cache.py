@@ -18,6 +18,8 @@ from fastapi.testclient import TestClient
 
 from app import pipeline, web
 from app.config import Config, DEFAULTS
+from app.exit_probe import ExitProbeCoordinator
+from app.fixed_exit import ExitHistory
 from app.ig import IGRiskClient
 from app.ippure import CF_SCORE_METHOD, CloudflareIPMismatch
 from app.merge import dedup_key
@@ -58,6 +60,42 @@ class Fixture:
 
 
 class CacheTests(Fixture, unittest.TestCase):
+    def test_ippure_mismatch_never_borrows_a_cached_score_or_attributes(self):
+        self.cfg.data.update(exit_verification="optional", exit_policy="any", purity_enabled=True)
+        checker = MihomoChecker(self.cfg)
+        checker.exit_history = ExitHistory(self.cfg)
+        checker.score_cache = self.stack.enter_context(closing(ScoreCache(self.root)))
+        checker.probe_coordinator = ExitProbeCoordinator(checker.score_cache, None)
+        proxy = node()
+        key = dedup_key(proxy)
+        ip = "1.1.1.1"
+        old = {"exit_ip": ip, "measured": True, "score": 23}
+        checker.score_cache._write(ip, "score", old)
+        apply_history(self.cfg, [proxy], {key: old})
+        checker.exit_history.local_ip = "8.8.8.8"
+        record = {"connected": True, "exit_samples": [[ip]],
+                  "ipquery": {"ip": ip, "country": "JP", "asn": 13335, "organization": "Test ISP"}}
+        mismatch = reply(json={"ip": "8.8.8.8", "fraudScore": 4, "countryCode": "US",
+                               "isResidential": True, "isBroadcast": False})
+        stale = {"status": "valid", "is_residential": True, "is_broadcast": False, "asn": 15169}
+        with patch.object(checker.probe_coordinator, "_read_cached_attr", return_value=stale), \
+                patch.object(checker, "_select"), patch.object(checker, "_info_once", return_value=mismatch):
+            checker._score_connected(checker, proxy, record)
+        self.assertEqual(record["attr_status"], "ip_mismatch")
+        self.assertIsNone(record.get("score"))
+        self.assertIsNone(record.get("is_residential"))
+        self.assertIsNone(record.get("is_broadcast"))
+        self.assertEqual((record["exit_ip"], record["country"], record["asn"]), (ip, "JP", 13335))
+        checker.exit_history.verify([proxy], {key: record})
+        self.assertTrue(record["fixed_exit"])
+        self.assertEqual(checker._backfill_purity({key: record}), 0)
+        for item in (record, {"connected": True, "exit_unverified": True},
+                     {"connected": True, "exit_local_only": True}):
+            result = apply_history(self.cfg, [proxy], {key: item})[key]
+            self.assertIsNone(result["score"])
+            self.assertEqual(result["score_source"], "none")
+        self.assertEqual(checker.score_cache.check(ip, "score")["score"], 23)
+
     def test_shared_exit_is_probed_once_across_concurrent_workers_and_restart(self):
         with closing(ScoreCache(self.root)) as cache:
             barrier = threading.Barrier(4)

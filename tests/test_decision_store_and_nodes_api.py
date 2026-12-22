@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from app import web
 from app.config import Config, DEFAULTS
 from app.decision_store import DecisionRecorder, get_node_detail, query_nodes, telemetry_path
-from app.fixed_exit import SITES, ExitHistory, sample_exit
+from app.fixed_exit import IPQUERY, SITES, ExitHistory, sample_exit
 from app.merge import config_id, dedup_key
 from app.pipeline import ServiceState, run_pipeline
 from app.progress import RunProgress
@@ -98,6 +98,21 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
                 tab = query_nodes(db, role=role, source_id=source)
                 self.assertEqual(len(tab["items"]), row[role])
                 self.assertEqual(tab["facets"]["by_role"][role], row[role])
+
+    def test_ipquery_observation_and_network_source_are_visible_on_nodes(self):
+        recorder = DecisionRecorder(self.cfg, kind="full", mode="shadow")
+        node = {"name": "JP", "type": "http", "server": "jp.example.com", "port": 443}
+        recorder.register_proxy(node, source_id="sub-alpha")
+        record = {"connected": True, "exit_ip": "1.1.1.1", "exit_ip_sites": {"1.1.1.1": [IPQUERY]},
+                  "network_source": "ipquery", "asn": 13335, "attr_status": "ip_mismatch"}
+        recorder.record_probe(node, record)
+        recorder.record_winner(node, record)
+        self.assertTrue(recorder.flush({"total_in": 1}, ok=True, publish_version=None))
+        db = telemetry_path(self.cfg.path)
+        detail = get_node_detail(db, config_id(node))
+        self.assertEqual(detail["exit"]["observations"][0]["source_group"], "ipquery")
+        self.assertEqual(detail["attributes"]["network_source"], "ipquery")
+        self.assertEqual(query_nodes(db, asn=13335)["items"][0]["network_source"], "ipquery")
 
     def test_protocol_requires_admin_and_exact_config(self):
         rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")

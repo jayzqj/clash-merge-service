@@ -217,6 +217,9 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
         key = dedup_key(proxy)
         rec = results.setdefault(key, {"measured": False, "attempts": 0})
         cached_key = _key(proxy)
+        if rec.get("exit_unverified") or rec.get("purity_ip_mismatch") or rec.get("exit_local_only"):
+            rec.update(score=None, score_source="none", measured=False)
+            continue
         cached = history.get(cached_key, {})
         exit_ip = normalized_ip(rec.get("exit_ip"))
         if exit_ip:

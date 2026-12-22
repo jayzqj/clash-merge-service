@@ -55,9 +55,9 @@ const modes = [
           <option value="optional">不强制验证 · 允许已测通的节点缺少出口 IP</option>
         </select>
         <small v-if="draft.exit_verification === 'strict'">至少两个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
-        <small v-else>接受本轮查询站、出口地区查询或 IPPure 实测返回的公网 IPv4 或 IPv6。历史缓存和入口地址不计入。</small>
+        <small v-else>优先使用 IPQuery 查询出口和地区，失败时通过其他站点复核。仅返回服务器本机地址的普通节点复核后仍会淘汰。</small>
         <small v-if="draft.exit_verification === 'optional'" :class="{ 'error-text': !draft.connectivity_enabled }">
-          必须开启独立连通性检测。无出口 IP 时，只有实际测通的节点可继续地区和评分筛选，豁免测速的节点仍需获取出口 IP。
+          必须开启独立连通性检测。未查到出口的实测可用节点标为未验证，继续后续筛选。豁免测速的节点仍需获取出口 IP。
         </small>
       </label>
       <label class="field wide mt-4">动态出口策略

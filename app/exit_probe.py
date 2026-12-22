@@ -293,8 +293,7 @@ class ExitProbeCoordinator:
             res = self._build_from_cache(
                 fallback_ip or dual.observed_ip or "",
                 fallback_family or dual.ip_family or "ipv4",
-                cached_score, cached_attr,
-                score_source="history" if cached_score[0] is not None else "none",
+                None, None, score_source="none",
                 attr_override_status="ip_mismatch",
                 error_reason=dual.error_reason,
             )

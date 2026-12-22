@@ -9,8 +9,9 @@ from curl_cffi import requests as curl_requests
 
 from app.config import DEFAULTS
 from app.ippure import CHROME_HEADERS
+from app.ippure_parser import parse_asn, parse_org
 from app.merge import config_id, dedup_key
-from app.names import country_from_name, is_racknerd
+from app.names import country_from_name, is_racknerd, valid_country_code
 from app.purity_history import _replace_history
 from app.schedule import now_cst
 
@@ -19,8 +20,9 @@ SITES = ('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipv4
 CN_SITES = ('https://ip.3322.net', 'https://ipv4.ddnspod.com')
 BACKUP_SITES = ('https://v4.ident.me', 'https://ipv4.ip.sb/ip')
 IPV6_SITES = ('https://api6.ipify.org', 'https://ipv6.icanhazip.com', 'https://ipv6.ip.sb/ip')
+IPQUERY = 'https://api.ipquery.io/?format=json'
 TRACE_SITES = {'trace': 'https://www.cloudflare.com/cdn-cgi/trace', 'ipsb': 'https://api.ip.sb/geoip'}
-KNOWN_SITES = frozenset((*SITES, *CN_SITES, *BACKUP_SITES, *IPV6_SITES, *TRACE_SITES.values(),
+KNOWN_SITES = frozenset((IPQUERY, *SITES, *CN_SITES, *BACKUP_SITES, *IPV6_SITES, *TRACE_SITES.values(),
                          DEFAULTS['purity_info_url']))
 DYNAMIC = '本轮出口变化'
 CHANGED = '历史出口变化'
@@ -70,6 +72,26 @@ def allows_rotation(policy, addresses):
         return False
     return all(len({ipaddress.ip_network((ip, prefix), strict=False) for ip in addresses
                     if (':' in ip) == ipv6}) <= 1 for ipv6, prefix in ((False, 24), (True, 64)))
+
+
+def requires_external_exit(verification, proxy, record):
+    return (verification in ('optional', 'relaxed')
+            and (not is_racknerd(proxy) or bool(record.get('front_key'))))
+
+
+def _ipquery_result(data):
+    if not isinstance(data, dict) or not (address := public_ip(data.get('ip'))):
+        return None
+    location = data.get('location')
+    isp = data.get('isp')
+    if not isinstance(isp, dict):
+        isp = {}
+    return {
+        'ip': address,
+        'country': valid_country_code(location.get('country_code')) if isinstance(location, dict) else None,
+        'asn': parse_asn(isp.get('asn')),
+        'organization': parse_org(isp.get('org')) or parse_org(isp.get('isp')),
+    }
 
 
 def repeated_sources(samples, exclude=None):
@@ -163,6 +185,8 @@ def sample_exit(checker, proxy):
     observations = checker.exit_round_observations = []
     round_counts: dict[str, int] = {}
     local = local_ipv4()
+    local_v6 = local_ipv6()
+    checker.ipquery_result = None
 
     def query(url):
         try:
@@ -171,10 +195,19 @@ def sample_exit(checker, proxy):
                 response = client.get(url)
                 if response.status_code != 200:
                     return None, f'HTTP {response.status_code}'
-                address = public_ip(response.text)
-                if not address or (':' in address) != ipv6:
+                if url == IPQUERY:
+                    try:
+                        result = _ipquery_result(response.json())
+                    except ValueError:
+                        return None, '无效地址'
+                    address = result['ip'] if result else None
+                    if address and address not in (local, local_v6):
+                        checker.ipquery_result = result
+                else:
+                    address = public_ip(response.text)
+                if not address or (url != IPQUERY and (':' in address) != ipv6):
                     return None, '无效地址'
-                return address, '本机地址' if address == local else '有效'
+                return address, '本机地址' if address in (local, local_v6) else '有效'
         except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError, ValueError) as error:
             if isinstance(error, (TimeoutError, httpx.TimeoutException)):
                 return None, '超时'
@@ -205,8 +238,18 @@ def sample_exit(checker, proxy):
     except (httpx.HTTPError, OSError, ValueError):
         return []
     with ThreadPoolExecutor(max_workers=len(SITES)) as pool:
-        first = collect(SITES)
         policy = getattr(checker, 'exit_policy', 'subnet')
+        if getattr(checker, 'exit_verification', 'strict') in ('relaxed', 'optional') and not is_racknerd(proxy):
+            primary = collect([IPQUERY])
+            if policy == 'any':
+                if checker.ipquery_result:
+                    return [primary]
+                fallback = collect(SITES[:2])
+                if any(ip and ip != local for ip in fallback):
+                    return [primary + fallback]
+                retry = collect((*SITES[:2], IPV6_SITES[0]))
+                return [primary + fallback, [None, *retry]]
+        first = collect(SITES)
         addresses = set(first) - {None, local}
         if len(addresses) > 1 and not allows_rotation(policy, addresses):
             return [first]
@@ -255,8 +298,29 @@ class ExitHistory:
         config = {field: value for field, value in proxy.items() if field not in ('sub_tag', 'x-toolall-mihomo')}
         return hashlib.sha256(dedup_key(config).encode()).hexdigest()
 
-    def known_dynamic(self, proxy):
+    def _previous(self, proxy, record):
         entry = self.entries.get(self.identity(proxy))
+        if not entry or not requires_external_exit(self.verification, proxy, record):
+            return entry
+        local = {self.local_ip, self.local_v6}
+        if not isinstance(entry, dict):
+            return None if entry in local else entry
+        # Older versions could persist the server's IP as a second exit after an IPPure mismatch.
+        known = self.history_ips(entry)
+        sites = entry.get('ip_sites', {})
+        if local.isdisjoint(known) and local.isdisjoint(sites):
+            return entry
+        external = known - local
+        if not external and known:
+            return None
+        clean = dict(entry, ips=sorted(external),
+                     ip_sites={ip: urls for ip, urls in sites.items() if ip not in local})
+        if external != known and len(external) == 1:
+            clean['status'] = 'fixed'
+        return clean
+
+    def known_dynamic(self, proxy):
+        entry = self._previous(proxy, {})
         return self.dynamic(entry) and not allows_rotation(self.policy, self.history_ips(entry))
 
     @staticmethod
@@ -300,6 +364,7 @@ class ExitHistory:
         samples = [[public_ip(ip) for ip in row] for row in record.get('exit_samples', [])]
         addresses = {address for row in samples for address in row if address}
         relaxed = self.verification in ('relaxed', 'optional')
+        external_only = requires_external_exit(self.verification, proxy, record)
         if relaxed:
             for value, urls in record.get('exit_ip_sites', {}).items():
                 if (address := public_ip(value)) and KNOWN_SITES.intersection(urls):
@@ -310,7 +375,7 @@ class ExitHistory:
                 addresses.add(address)
             if not addresses:
                 return UNKNOWN, []
-            if not is_racknerd(proxy) or record.get('front_key'):
+            if external_only:
                 addresses.difference_update((self.local_ip, self.local_v6))
                 if not addresses:
                     return UNKNOWN, []
@@ -325,7 +390,7 @@ class ExitHistory:
             probes.intersection_update(addresses)
         else:
             addresses.update(probes)
-        previous = self.entries.get(self.identity(proxy))
+        previous = self._previous(proxy, record)
         local = self.local_ip
         if local in addresses and (len(addresses) > 1 or record.get('front_key')):
             addresses.remove(local)
@@ -333,6 +398,9 @@ class ExitHistory:
                 return UNKNOWN, sorted(addresses)
         observed = sorted(addresses)
         mismatch_ip = public_ip(record.get('purity_mismatch_ip'))
+        local_mismatch = bool(mismatch_ip and external_only and mismatch_ip in (self.local_ip, self.local_v6))
+        if local_mismatch or (mismatch_ip and relaxed and self.policy == 'any' and (':' in mismatch_ip) != is_v6):
+            mismatch_ip = None
         if mismatch_ip:
             if (':' in mismatch_ip) != is_v6:
                 return DYNAMIC, sorted(addresses | {mismatch_ip})
@@ -341,7 +409,7 @@ class ExitHistory:
                 return DYNAMIC, sorted(check_addrs)
             addresses = check_addrs
             observed = sorted(addresses)
-        elif (len(addresses) > 1 or record.get('purity_ip_mismatch')) and not allows_rotation(self.policy, addresses):
+        elif (len(addresses) > 1 or (record.get('purity_ip_mismatch') and not local_mismatch)) and not allows_rotation(self.policy, addresses):
             return DYNAMIC, observed
         known = self.history_ips(previous)
         history = {ip for ip in known if (':' in ip) == is_v6}
@@ -362,7 +430,11 @@ class ExitHistory:
             key = dedup_key(proxy)
             record = records.get(key, {})
             identity = self.identity(proxy)
-            previous = self.entries.get(identity)
+            previous = self._previous(proxy, record)
+            if previous is None:
+                self.entries.pop(identity, None)
+            else:
+                self.entries[identity] = previous
             sources = previous.get('ip_sites', {}) if isinstance(previous, dict) else {}
             if self.dynamic(previous):
                 previous = 'changed'
@@ -380,6 +452,15 @@ class ExitHistory:
             record['observed_ips'] = observed
             if record.get('exit_only'):
                 record['connected'] = reason is None
+            if (reason == UNKNOWN and not observed and requires_external_exit(self.verification, proxy, record)
+                    and any(o.get('status') == 'local_ip' for o in snapshot_obs)):
+                record['exit_error'] = '多站复核仅返回服务器本机 IP'
+                record['exit_local_only'] = True
+                record['exit_lookup'] = 'failed'
+                record['exit_ip_only'] = False
+                record.pop('exit_ip', None)
+                record['exit_rejection'] = UNKNOWN
+                continue
             if (reason == UNKNOWN and self.verification == 'optional' and not observed
                     and record.get('connected') and not record.get('connectivity_skipped')
                     and not record.get('exit_only') and not any(ip for row in samples for ip in row)
@@ -408,7 +489,7 @@ class ExitHistory:
                     )
                     for stale_key in (
                         'score', 'measured', 'score_source',
-                        'is_residential', 'is_broadcast', 'asn', 'as_organization',
+                        'is_residential', 'is_broadcast', 'asn', 'as_organization', 'network_source',
                         'attr_status', 'attr_checked_at', 'attr_expires_at', 'attr_error_reason',
                     ):
                         record.pop(stale_key, None)

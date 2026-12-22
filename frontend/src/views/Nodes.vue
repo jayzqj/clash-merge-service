@@ -708,6 +708,7 @@ onUnmounted(() => {
                       </span>
                     </div>
                     <small v-if="row.asn || row.as_organization" class="truncate max-w-[220px]">
+                      <span v-if="row.network_source === 'ipquery'">IPQuery · </span>
                       {{ row.asn ? `AS${row.asn}` : '' }}{{ row.asn && row.as_organization ? ' · ' : '' }}{{ row.as_organization || '' }}
                     </small>
                   </td>

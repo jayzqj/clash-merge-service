@@ -24,7 +24,8 @@ from app.config import DEFAULTS
 from app.attribute_filter import filter_by_attributes
 from app.attribute_store import ExitAttributeStore
 from app.exit_probe import ExitProbeCoordinator
-from app.fixed_exit import CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site, best_per_exit, local_ipv4, public_ipv4, sample_exit
+from app.fixed_exit import (CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site,
+                            best_per_exit, local_ipv4, local_ipv6, public_ip, public_ipv4, requires_external_exit, sample_exit)
 from app.dialer import is_backend, is_http, is_udp
 from app.ippure import CHROME_HEADERS, INFO_HEADERS
 from app.ippure_parser import parse_ippure_dual
@@ -222,6 +223,7 @@ class ExitLane:
     def __init__(self, checker, port):
         self.checker = checker
         self.exit_policy = checker.exit_policy
+        self.exit_verification = checker.exit_verification
         self.port = port
         self.group = "MERGE-EXIT-" + secrets.token_hex(8)
         self.password = secrets.token_hex(16)
@@ -259,6 +261,7 @@ class MihomoChecker:
         self.cfg = config
         self.exit_only = not config.connectivity_enabled
         self.exit_policy = config.data.get('exit_policy', 'subnet')
+        self.exit_verification = config.data.get('exit_verification', 'strict')
         self.exit_history = None
         self.included_countries = frozenset(config.data.get("included_countries", []))
         self.custom_front_key = None
@@ -498,6 +501,10 @@ class MihomoChecker:
     def _exit_trace(self, proxy, record=None):
         if record is None:
             record = {}
+        primary = record.get("ipquery")
+        if primary and primary["country"] and primary["ip"] == record.get("exit_ip"):
+            record["exit_lookup"] = "ipquery"
+            return primary["ip"], primary["country"]
         record["exit_lookup"] = "failed"
         try:
             self._select(str(proxy["name"]))
@@ -505,31 +512,39 @@ class MihomoChecker:
             record["exit_error"] = f"切换节点失败 ({type(exc).__name__})"
             return None, None
         samples = {ip for row in record.get("exit_samples", []) for ip in row if ip}
+        external_only = requires_external_exit(self.exit_verification, proxy, record)
+        local_addresses = {local_ipv4(), local_ipv6()} if external_only else set()
+        samples -= local_addresses
         ipv6 = any(':' in ip for ip in samples)
+        if external_only and record.get("exit_ip"):
+            ipv6 = ':' in record["exit_ip"]
         ipv4 = not ipv6 and (is_racknerd(proxy) or (
             self.cfg.data.get("purity_enabled", True) and self.info_url == DEFAULTS["purity_info_url"]))
-        address, country, error = self._query_exit("trace", ipv4)
-        add_site(record.setdefault('exit_ip_sites', {}), address, TRACE_SITES['trace'])
-        if ipv6 and address and ':' not in address:
-            address, country, error = None, None, '返回了 IPv4'
-        local = local_ipv4() if samples else None
-        if local and address == local and (samples - {local} or record.get("front_key")):
-            address, country, error = None, None, "返回服务器本机 IP"
-        if country:
-            record["exit_lookup"] = "trace"
-            return address, country
-        backup, country, backup_error = self._query_exit("ipsb", ipv4)
-        add_site(record['exit_ip_sites'], backup, TRACE_SITES['ipsb'])
-        if ipv6 and backup and ':' not in backup:
-            backup, country, backup_error = None, None, '返回了 IPv4'
-        if local and backup == local and (samples - {local} or record.get("front_key")):
-            backup, country, backup_error = None, None, "返回服务器本机 IP"
-        if country:
-            record["exit_lookup"] = "ipsb"
-            return backup, country
-        record["exit_error"] = f"Trace {error} / ip.sb {backup_error}"
-        record["exit_ip_only"] = bool(address or backup)
-        return address or backup, None
+        local = local_ipv4() if samples and not external_only else None
+        if local and (samples - {local} or record.get("front_key")):
+            local_addresses.add(local)
+        selected = record.get("exit_ip") if external_only else None
+        errors = []
+        for provider, url in TRACE_SITES.items():
+            address, country, error = self._query_exit(provider, ipv4)
+            add_site(record.setdefault('exit_ip_sites', {}), address, url)
+            if address and address in local_addresses:
+                error = "返回服务器本机 IP"
+            elif ipv6 and address and ':' not in address:
+                error = "返回了 IPv4"
+            elif external_only and not public_ip(address):
+                error = error or "缺少有效公网 IP"
+            elif external_only and selected and address and selected != address:
+                error = "出口地址不一致"
+            elif address and country:
+                record["exit_lookup"] = provider
+                return address, country
+            elif address and not selected:
+                selected = address
+            errors.append(f"{'Trace' if provider == 'trace' else 'ip.sb'} {error}")
+        record["exit_error"] = " / ".join(errors)
+        record["exit_ip_only"] = bool(selected)
+        return selected, None
 
     def _probe_once(self, proxy, url, timeout):
         """One sample only; retries must never turn one sample into multiple votes."""
@@ -713,8 +728,8 @@ class MihomoChecker:
                 if dual.status == "ip_mismatch":
                     return {
                         **empty,
-                        "exit_ip": dual.observed_ip,
-                        "ip_family": dual.ip_family,
+                        "exit_ip": exit_ip,
+                        "purity_mismatch_ip": dual.observed_ip,
                         "attr_status": "ip_mismatch",
                         "attr_error_reason": dual.error_reason,
                         "purity_ip_mismatch": True,
@@ -777,18 +792,18 @@ class MihomoChecker:
     def _score_connected(self, checker, proxy, record):
         mode = self.cfg.purity_attr_mode
         enabled = bool(self.cfg.data.get("purity_enabled", True)) and mode != "exit_only"
-        sampled_v6 = next((ip for row in record.get('exit_samples', []) for ip in row if ip and ':' in ip), None)
-        sampled_v4 = next((ip for row in record.get('exit_samples', []) for ip in row if ip and ':' not in ip), None)
-        is_relaxed = self.cfg.data.get('exit_verification', 'strict') in ('relaxed', 'optional')
-        relaxed_v4 = None
+        is_relaxed = self.exit_verification in ('relaxed', 'optional')
+        external_only = requires_external_exit(self.exit_verification, proxy, record)
+        ignored = {local_ipv4(), local_ipv6()} if external_only else set()
+        sampled = [ip for row in record.get('exit_samples', []) for ip in row if ip and ip not in ignored]
+        sampled_v6 = next((ip for ip in sampled if ':' in ip), None)
+        sampled_v4 = next((ip for ip in sampled if ':' not in ip), None)
         if is_relaxed:
-            local_ip = local_ipv4()
-            for value, urls in (record.get('exit_ip_sites') or {}).items():
-                cand = public_ipv4(value)
-                if cand and (is_racknerd(proxy) and not record.get('front_key') or cand != local_ip):
-                    relaxed_v4 = cand
-                    break
-        preferred_v4 = relaxed_v4 or (sampled_v4 if not sampled_v6 else None)
+            sites = [ip for value in record.get('exit_ip_sites', {})
+                     if (ip := public_ip(value)) and ip not in ignored]
+            sampled_v4 = next((ip for ip in sites if ':' not in ip), sampled_v4)
+            sampled_v6 = next((ip for ip in sites if ':' in ip), sampled_v6)
+        preferred_v4 = sampled_v4 if is_relaxed or not sampled_v6 else None
         target_v6 = None if preferred_v4 else sampled_v6
         if target_v6:
             record['exit_ip'] = target_v6
@@ -801,27 +816,32 @@ class MihomoChecker:
                 address, location = checker._exit_trace(proxy, record)
             if address:
                 record["trace_ip"] = address
-                if not (relaxed_v4 and ":" in address):
+                if not is_relaxed or not record.get("exit_ip") or address == record["exit_ip"]:
                     record.update(exit_ip=address, country=location)
             if mode == "exit_only":
                 record["attr_status"] = "disabled"
             self.progress(units=1)
-        elif (self.probe_coordinator or self.score_cache) and enabled:
+        elif enabled and (self.probe_coordinator or self.score_cache or external_only):
             with self.timings.measure("exit"):
                 trace_ip, location = checker._exit_trace(proxy, record)
             record['trace_ip'] = trace_ip
-            if preferred_v4:
+            if is_relaxed:
+                address = preferred_v4 or target_v6 or trace_ip
+            elif preferred_v4:
                 address = preferred_v4 if (not trace_ip or ':' in trace_ip) else trace_ip
-            elif not is_relaxed and target_v6:
+            elif target_v6:
                 address = target_v6 if (not trace_ip or ':' not in trace_ip) else trace_ip
             else:
                 address = trace_ip or target_v6 or sampled_v4
+            if not address and external_only:
+                record.update(attr_status="failed", score_error="未取得外部出口 IP")
+                return
             if address:
                 record['exit_ip'] = address
             if address and self.exit_history is not None and self._reject_before_scoring(proxy, record):
                 return
 
-            use_v6 = bool(address and ':' in address and target_v6)
+            use_v6 = bool(address and ':' in address and (target_v6 or is_relaxed))
 
             def query_score():
                 if use_v6:
@@ -832,22 +852,28 @@ class MihomoChecker:
                 record.update(self.probe_coordinator.probe_dual(
                     address, query_score, enabled=enabled, verified_ipv6=use_v6,
                 ))
-            else:
+            elif self.score_cache:
                 record.update(self.score_cache.check(address, "score", query_score, enabled=enabled))
+            else:
+                record.update(query_score())
             if address and not record.get("exit_ip"):
                 record["exit_ip"] = address
-            if trace_ip and trace_ip == record.get("exit_ip") and not record.get("country"):
+            if trace_ip and trace_ip == record.get("exit_ip") and (record.get("exit_lookup") == "ipquery" or not record.get("country")):
                 record["country"] = location
         elif enabled:
             if target_v6:
                 record.update(checker.check_one(proxy, exit_ip=target_v6, verified_ipv6=True))
-            elif relaxed_v4 or sampled_v4:
-                record.update(checker.check_one(proxy, exit_ip=relaxed_v4 or sampled_v4))
+            elif sampled_v4:
+                record.update(checker.check_one(proxy, exit_ip=sampled_v4))
             else:
                 record.update(checker.check_one(proxy))
         else:
             if mode == "exit_only":
                 record["attr_status"] = "disabled"
+        primary = record.get("ipquery")
+        if (primary and primary["ip"] == record.get("exit_ip") and not record.get("asn")
+                and not record.get("as_organization") and (primary["asn"] or primary["organization"])):
+            record.update(asn=primary["asn"], as_organization=primary["organization"], network_source="ipquery")
         observed = record.pop('purity_observed_ip', None)
         if record.get('measured') and self.info_url == DEFAULTS['purity_info_url']:
             observed = record.get('exit_ip')
@@ -879,6 +905,9 @@ class MihomoChecker:
         if isinstance(round_obs, list) and round_obs:
             record['exit_round_observations'] = list(round_obs)
         record["exit_samples"] = samples
+        ipquery = getattr(channel, "ipquery_result", None)
+        if isinstance(ipquery, dict):
+            record["ipquery"] = ipquery
         if record.get("exit_only"):
             record["exit_elapsed_ms"] = round(elapsed * 1000, 3)
             record["exit_successes"] = sum(bool(address) for row in samples for address in row)
@@ -1281,6 +1310,7 @@ class MihomoChecker:
         ip_only = sum(item["ip_only"] for item in errors)
         self.summary.update({
             "exit_lookup_total": sum(lookups.values()),
+            "exit_ipquery_success": lookups["ipquery"],
             "exit_trace_success": lookups["trace"],
             "exit_ipsb_success": lookups["ipsb"],
             "exit_lookup_failed": lookups["failed"],
@@ -1295,6 +1325,8 @@ class MihomoChecker:
             return 0
         count = 0
         for record in results.values():
+            if record.get("purity_ip_mismatch") or record.get("exit_unverified"):
+                continue
             if not record.get("connected") or not record.get("exit_ip") or record.get("country_rejected"):
                 continue
             if record.get("score") is not None and record.get("score_source") != "history":

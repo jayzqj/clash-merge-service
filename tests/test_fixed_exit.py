@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote
 
-from app.fixed_exit import CN_SITES, IPV6_SITES, SITES, CHANGED, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ipv4, sample_exit
+from app.fixed_exit import (CN_SITES, IPQUERY, IPV6_SITES, SITES, CHANGED, DYNAMIC, UNKNOWN,
+                            ExitHistory, best_per_exit, public_ipv4, sample_exit)
 from app.merge import dedup_key
 from app.converter import exclude_match_name
 from app.output_names import append_ipv4_names
@@ -62,6 +63,112 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(history.entries)
         cfg = Config(data={**DEFAULTS, 'exit_verification': 'optional', 'connectivity_enabled': False})
         self.assertTrue(any('独立连通性' in error for error in cfg.validate()))
+
+    def test_ipquery_first_reuses_matching_country_and_network(self):
+        cfg = Config(dict(DEFAULTS, exit_verification='optional', exit_policy='any',
+                          purity_enabled=False), self.cfg.path)
+        checker = MihomoChecker(cfg)
+        checker.exit_history = ExitHistory(cfg)
+        for ip in ('8.8.8.8', '2606:4700::1'):
+            with self.subTest(ip=ip), patch.object(checker, '_select'), \
+                    patch.object(checker, '_score_session') as session, patch.object(checker, '_query_exit') as trace:
+                get = session.return_value.__enter__.return_value.get
+                get.return_value.status_code = 200
+                get.return_value.json.return_value = {
+                    'ip': ip, 'location': {'country_code': 'jp'},
+                    'isp': {'asn': 'AS15169', 'org': 'Test ISP'}, 'risk': {'risk_score': 99},
+                }
+                record = dict(connected=True)
+                self.assertIsNone(checker._precheck_exit(checker, self.node, record))
+                checker._score_connected(checker, self.node, record)
+                checker.exit_history.verify([self.node], {dedup_key(self.node): record})
+                get.assert_called_once_with(IPQUERY)
+                trace.assert_not_called()
+                self.assertEqual((record['exit_lookup'], record['country'], record['exit_ip']), ('ipquery', 'JP', ip))
+                self.assertEqual((record['network_source'], record['asn'], record['as_organization']),
+                                 ('ipquery', 15169, 'Test ISP'))
+                self.assertIsNone(record.get('score'))
+                self.assertEqual(record['exit_observations'][0]['site_url'], IPQUERY)
+
+    @patch('app.fixed_exit.local_ipv4', return_value='8.8.8.8')
+    def test_ipquery_bad_or_local_response_uses_independent_sites(self, local):
+        checker = MagicMock(exit_verification='optional', exit_policy='any')
+        get = checker._score_session.return_value.__enter__.return_value.get
+        for response, status in (
+            (SimpleNamespace(status_code=429), 'http_err'),
+            (SimpleNamespace(status_code=200, json=lambda: []), 'invalid'),
+            (SimpleNamespace(status_code=200, json=lambda: {'ip': '10.0.0.1'}), 'invalid'),
+            (SimpleNamespace(status_code=200, json=lambda: {'ip': local.return_value}), 'local_ip'),
+            (TimeoutError(), 'timeout'),
+        ):
+            def query(url):
+                if url == IPQUERY:
+                    if isinstance(response, Exception):
+                        raise response
+                    return response
+                return SimpleNamespace(status_code=200, text='1.1.1.1')
+
+            with self.subTest(status=status):
+                get.side_effect = query
+                samples = sample_exit(checker, self.node)
+                self.assertIsNone(checker.ipquery_result)
+                self.assertEqual(checker.exit_round_observations[0]['status'], status)
+                self.assertEqual(samples[0][1:], ['1.1.1.1', '1.1.1.1'])
+                self.assertEqual(set(checker.exit_site_stats), {IPQUERY, *SITES[:2]})
+
+    def test_ipquery_retries_empty_backup_round_and_keeps_ipv4_priority(self):
+        checker = MagicMock(exit_verification='optional', exit_policy='any')
+        get = checker._score_session.return_value.__enter__.return_value.get
+        replies = {SITES[0]: iter(['bad', '1.1.1.1']), IPV6_SITES[0]: iter(['2606:4700::1'])}
+
+        def query(url):
+            if url not in replies:
+                raise TimeoutError()
+            return SimpleNamespace(status_code=200, text=next(replies[url]))
+
+        get.side_effect = query
+        self.cfg.data = {'exit_verification': 'optional', 'exit_policy': 'any'}
+        samples = sample_exit(checker, self.node)
+        self.assertEqual(self.verify(samples)['exit_ip'], '1.1.1.1')
+        self.assertEqual(checker.exit_site_stats[SITES[0]], {'无效地址': 1, '有效': 1})
+        self.assertEqual(checker.exit_site_stats[IPQUERY], {'超时': 1})
+
+    def test_optional_rejects_local_only_but_keeps_missing_after_real_connectivity(self):
+        self.cfg.data = {'exit_verification': 'optional', 'exit_policy': 'any'}
+        history = ExitHistory(self.cfg)
+        history.local_ip = '8.8.8.8'
+        for record in (dict(connected=True, exit_samples=[['8.8.8.8', None]]),
+                       dict(connected=True, front_key='front', exit_ip_sites={'8.8.8.8': [IPQUERY]})):
+            history.verify([self.node], {dedup_key(self.node): record})
+            self.assertEqual(record['exit_rejection'], UNKNOWN)
+            self.assertTrue(record['exit_local_only'])
+            self.assertFalse(record.get('exit_unverified'))
+            self.assertNotIn('exit_ip', record)
+        self.assertTrue(self.verify([[None, None]])['exit_unverified'])
+
+    def test_local_ippure_mismatch_does_not_poison_current_or_past_exit(self):
+        self.cfg.data = {'exit_verification': 'optional', 'exit_policy': 'fixed'}
+        history = ExitHistory(self.cfg)
+        local = history.local_ip = '8.8.8.8'
+        external = '1.1.1.1'
+        identity = history.identity(self.node)
+        history.entries[identity] = dict(status='changed', ips=[local, external],
+                                         ip_sites={local: [SITES[1]], external: [SITES[0]]})
+        self.assertFalse(history.known_dynamic(self.node))
+        record = dict(connected=True, front_key='front', exit_ip=external, exit_samples=[[external]],
+                      purity_ip_mismatch=True, purity_mismatch_ip=local)
+        history.verify([self.node], {dedup_key(self.node): record})
+        self.assertTrue(record['fixed_exit'])
+        self.assertEqual(record['observed_ips'], [external])
+        self.assertEqual(history.entries[identity]['ip_sites'], {external: [SITES[0]]})
+        self.assertEqual(history.evaluate(self.node, dict(exit_samples=[['9.9.9.9']]))[0], CHANGED)
+        history.policy = 'subnet'
+        self.assertEqual(history.evaluate(self.node, dict(exit_samples=[['9.9.9.9']]))[0], CHANGED)
+        history.policy = 'any'
+        record = dict(exit_samples=[[external]], purity_ip_mismatch=True, purity_mismatch_ip='2606:4700::1')
+        self.assertEqual(history.evaluate(self.node, record), (None, [external]))
+        history.verification = 'strict'
+        self.assertEqual(history.evaluate(self.node, record)[0], DYNAMIC)
 
     def test_independent_sessions_and_public_addresses(self):
         checker = MagicMock()

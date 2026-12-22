@@ -102,6 +102,7 @@ export interface Report {
   exit_error_groups?: { reason: string; count: number }[]
   exit_error_nodes?: number
   exit_lookup_total?: number
+  exit_ipquery_success?: number
   exit_site_stats?: Record<string, Record<string, number>>
   cn_exit_attempted?: number
   cn_exit_recovered?: number
@@ -330,6 +331,7 @@ export interface NodeListItem {
   is_broadcast: boolean | null
   asn: number | null
   as_organization: string | null
+  network_source?: string | null
   decision_role: DecisionRole
   standby_rank: number | null
   reject_stage: string | null
@@ -445,6 +447,7 @@ export interface NodeDetailResponse {
     is_broadcast: boolean | null
     asn: number | null
     as_organization: string | null
+    network_source?: string | null
     country_code: string | null
     checked_at?: string | null
     expires_at?: string | null

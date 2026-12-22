@@ -324,11 +324,11 @@ function shortSite(url: string) {
                 </dd>
               </div>
               <div>
-                <dt>ASN</dt>
+                <dt>ASN{{ detail.attributes.network_source === 'ipquery' ? '（IPQuery）' : '' }}</dt>
                 <dd class="mono tabular">{{ detail.attributes.asn != null ? `AS${detail.attributes.asn}` : '未知' }}</dd>
               </div>
               <div>
-                <dt>运营商</dt>
+                <dt>运营商{{ detail.attributes.network_source === 'ipquery' ? '（IPQuery）' : '' }}</dt>
                 <dd class="break-words">{{ detail.attributes.as_organization || '未知' }}</dd>
               </div>
               <div>

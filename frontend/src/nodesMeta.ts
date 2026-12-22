@@ -120,7 +120,7 @@ export function observationStatusBadge(status?: string | null): BadgeInfo {
   switch (status) {
     case 'ok': return { label: '一致', tone: 'good' }
     case 'ip_mismatch': return { label: '不匹配', tone: 'danger' }
-    case 'local_ip': return { label: '内网 IP', tone: 'danger' }
+    case 'local_ip': return { label: '本机 IP', tone: 'danger' }
     case 'invalid': return { label: '无效', tone: 'danger' }
     case 'timeout': return { label: '超时', tone: 'amber' }
     case 'http_err': return { label: 'HTTP 异常', tone: 'danger' }
@@ -131,6 +131,7 @@ export function observationStatusBadge(status?: string | null): BadgeInfo {
 export function sourceGroupLabel(group?: string | null): string {
   switch (group) {
     case 'primary_v4': return '主站 IPv4'
+    case 'ipquery': return 'IPQuery 主查询'
     case 'cn_v4': return '大陆站 IPv4'
     case 'backup_v4': return '备用站 IPv4'
     case 'v6': return 'IPv6 站'

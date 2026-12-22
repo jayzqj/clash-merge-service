@@ -77,9 +77,10 @@ const groups = computed(() => {
       ...Object.entries(result.exit_site_stats ?? {}).map(([url, counts]) => [
         url.replace('https://', ''), Object.entries(counts).map(([reason, count]) => `${reason} ${count}`).join(' · ')
       ])
-    ], note: '各站按节点最后一次链路检测中的请求次数统计，包含两轮采样。补测通过仅表示通过出口验证，后续仍需地区复核和去重。' },
+    ], note: '各站按节点最后一次链路检测中的实际请求次数统计。通过出口验证后仍需地区复核和去重。' },
     { title: '出口 IP 与地区查询', icon: 'pulse', rows: [
       ['查询节点', result.exit_lookup_total],
+      ['IPQuery 成功', result.exit_ipquery_success],
       ['Cloudflare Trace 成功', result.exit_trace_success],
       ['ip.sb 补回', result.exit_ipsb_success],
       ['最终查询失败', result.exit_lookup_failed],

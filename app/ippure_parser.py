@@ -71,22 +71,22 @@ class IppureDualResult:
     error_reason: str | None = None
 
 
-def _parse_asn(value: object) -> int | None:
+def parse_asn(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     if type(value) is int:
-        return value if value > 0 else None
+        return value if 0 < value <= 0xFFFFFFFF else None
     if isinstance(value, str):
         text = value.strip()
         if text.upper().startswith("AS"):
             text = text[2:].strip()
-        if text.isdigit():
+        if len(text) <= 10 and text.isascii() and text.isdigit():
             num = int(text)
-            return num if num > 0 else None
+            return num if 0 < num <= 0xFFFFFFFF else None
     return None
 
 
-def _parse_org(value: object) -> str | None:
+def parse_org(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
@@ -157,8 +157,8 @@ def parse_ippure_dual(
     # Track B: strict IPPure field whitelist; missing booleans remain None
     is_residential = _parse_bool(data.get("isResidential"))
     is_broadcast = _parse_bool(data.get("isBroadcast"))
-    asn = _parse_asn(data.get("asn"))
-    as_organization = _parse_org(data.get("asOrganization"))
+    asn = parse_asn(data.get("asn"))
+    as_organization = parse_org(data.get("asOrganization"))
     country_code = valid_country_code(data.get("countryCode"))
 
     attr_status = "valid" if (is_residential is not None and is_broadcast is not None) else "partial"

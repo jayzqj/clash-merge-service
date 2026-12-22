@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS publish_decisions (
     is_broadcast     INTEGER,
     asn              INTEGER,
     as_organization  TEXT,
+    network_source   TEXT,
     attr_checked_at  TEXT,
     attr_expires_at  TEXT,
     attr_error_reason TEXT,
@@ -322,6 +323,7 @@ def init_db(path: Path) -> sqlite3.Connection:
             ("attr_checked_at", "TEXT"),
             ("attr_expires_at", "TEXT"),
             ("attr_error_reason", "TEXT"),
+            ("network_source", "TEXT"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE publish_decisions ADD COLUMN {col_name} {col_type}")
@@ -354,6 +356,8 @@ def prune_old_runs(conn: sqlite3.Connection, keep_runs: int) -> int:
 
 def source_group_for_url(url: str) -> str:
     lower = (url or "").lower()
+    if "api.ipquery.io" in lower:
+        return "ipquery"
     if "ippure" in lower:
         return "ippure"
     if "cdn-cgi/trace" in lower:
@@ -472,6 +476,7 @@ class DecisionRecorder:
             "is_broadcast": _bool_int(rec.get("is_broadcast")),
             "asn": rec.get("asn") if type(rec.get("asn")) is int and rec.get("asn") > 0 else None,
             "as_organization": str(rec.get("as_organization"))[:128] if rec.get("as_organization") else None,
+            "network_source": rec.get("network_source"),
             "attr_checked_at": rec.get("attr_checked_at"),
             "attr_expires_at": rec.get("attr_expires_at"),
             "attr_error_reason": str(rec.get("attr_error_reason"))[:128] if rec.get("attr_error_reason") else None,
@@ -480,7 +485,8 @@ class DecisionRecorder:
             "standby_rank": standby_rank,
             "winner_config_id": winner_config_id,
             "reject_stage": stage,
-            "reject_reason": str(reason or stage)[:256],
+            "reject_reason": str(rec["exit_error"] if stage == "fixed_exit" and rec.get("exit_local_only")
+                                 else reason or stage)[:256],
             "tie_break_basis": tie_break_basis,
             "front_config_id": front_config_id,
             "assigned_groups": "[]",
@@ -517,7 +523,9 @@ class DecisionRecorder:
             "delay_ms": delay_int,
             "exit_elapsed_ms": elapsed_flt,
             "connected": 1 if record.get("connected") else 0,
-            "error_reason": str(record.get("connectivity_error") or record.get("exit_rejection") or "")[:256] or None,
+            "error_reason": str(record.get("connectivity_error") or
+                                (record.get("exit_local_only") and record.get("exit_error")) or
+                                record.get("exit_rejection") or "")[:256] or None,
         }
         # Capture site observations (prefers snapshot preserved by ExitHistory.verify())
         wrote_obs = False
@@ -591,6 +599,7 @@ class DecisionRecorder:
             "is_broadcast": _bool_int(record.get("is_broadcast")),
             "asn": record.get("asn") if type(record.get("asn")) is int and record.get("asn") > 0 else None,
             "as_organization": str(record.get("as_organization"))[:128] if record.get("as_organization") else None,
+            "network_source": record.get("network_source"),
             "attr_checked_at": record.get("attr_checked_at"),
             "attr_expires_at": record.get("attr_expires_at"),
             "attr_error_reason": str(record.get("attr_error_reason"))[:128] if record.get("attr_error_reason") else None,
@@ -703,7 +712,7 @@ class DecisionRecorder:
                             run_id, config_id, probe_id, display_name, protocol,
                             exit_ip, ip_family, exit_status, country_code,
                             purity_score, purity_source, attr_status,
-                            is_residential, is_broadcast, asn, as_organization,
+                            is_residential, is_broadcast, asn, as_organization, network_source,
                             attr_checked_at, attr_expires_at, attr_error_reason,
                             exit_group_key, decision_role, standby_rank,
                             winner_config_id, reject_stage, reject_reason,
@@ -712,7 +721,7 @@ class DecisionRecorder:
                             :run_id, :config_id, :probe_id, :display_name, :protocol,
                             :exit_ip, :ip_family, :exit_status, :country_code,
                             :purity_score, :purity_source, :attr_status,
-                            :is_residential, :is_broadcast, :asn, :as_organization,
+                            :is_residential, :is_broadcast, :asn, :as_organization, :network_source,
                             :attr_checked_at, :attr_expires_at, :attr_error_reason,
                             :exit_group_key, :decision_role, :standby_rank,
                             :winner_config_id, :reject_stage, :reject_reason,
@@ -1021,6 +1030,7 @@ def query_nodes(
                 "is_broadcast": _int_bool(r["is_broadcast"]),
                 "asn": r["asn"],
                 "as_organization": r["as_organization"],
+                "network_source": r["network_source"] if "network_source" in r.keys() else None,
                 "decision_role": r["decision_role"],
                 "standby_rank": r["standby_rank"],
                 "reject_stage": r["reject_stage"],
@@ -1177,6 +1187,7 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
                 "is_broadcast": _int_bool(row["is_broadcast"]),
                 "asn": row["asn"],
                 "as_organization": row["as_organization"],
+                "network_source": row["network_source"] if "network_source" in row_keys else None,
                 "country_code": row["country_code"],
                 "checked_at": attr_checked_at,
                 "expires_at": attr_expires_at,
