@@ -17,6 +17,7 @@ import {
 } from '@/nodesMeta'
 import Icon from '@/components/icons/Icon.vue'
 import NodeProtocol from './NodeProtocol.vue'
+import NodeDelay from './NodeDelay.vue'
 
 const props = defineProps<{
   detail: NodeDetailResponse | null
@@ -124,6 +125,7 @@ function shortSite(url: string) {
             <h2 class="text-base font-bold break-words leading-snug">{{ detail.node.display_name }}</h2>
             <div class="flex flex-wrap items-center gap-2 mt-1.5 text-xs text-[var(--muted)]">
               <span class="chip mono">{{ detail.node.protocol }}</span>
+              <NodeDelay :run-id="detail.run_id" :node="detail.node" :probe="detail.probe" />
               <span v-if="detail.node.transport" class="chip mono">{{ detail.node.transport }}</span>
               <span class="mono tabular break-all">{{ detail.node.server_masked }}</span>
             </div>
@@ -163,9 +165,9 @@ function shortSite(url: string) {
         :config-id="detail.node.config_id"
       />
 
-      <section v-if="detail.probe?.targets?.length" class="evidence-section" aria-label="连通性检测">
+      <section v-if="detail.probe?.targets?.length" class="evidence-section" aria-label="批次连通性检测">
         <div class="section-head">
-          <h3>连通性检测</h3>
+          <h3>批次连通性检测</h3>
           <span class="text-xs text-[var(--muted)]">单个目标至少成功 {{ detail.probe.targets[0].required }} 次</span>
         </div>
         <div v-for="(target, index) in detail.probe.targets" :key="index" class="mt-2 text-xs">

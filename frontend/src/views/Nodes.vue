@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, watch } from 'vue'
 import {
   api,
   ApiError,
@@ -31,8 +31,10 @@ import Icon from '@/components/icons/Icon.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import NodeEvidenceDrawer from '@/components/NodeEvidenceDrawer.vue'
+import NodeDelay from '@/components/NodeDelay.vue'
 
 const props = defineProps<{ config: Config; running: boolean }>()
+provide('nodeRetests', reactive(new Map()))
 
 const runs = ref<RunSummary[]>([])
 const runsLoading = ref(false)
@@ -647,7 +649,7 @@ onUnmounted(() => {
             <table class="nodes-table tabular" aria-label="节点与实测出口列表">
               <thead>
                 <tr>
-                  <th>节点 / 协议</th>
+                  <th>节点 / 协议 / 延迟</th>
                   <th>实测出口</th>
                   <th>纯净度（轨道 A）</th>
                   <th>出口属性（轨道 B）</th>
@@ -670,6 +672,7 @@ onUnmounted(() => {
                     <div class="font-medium text-[var(--ink)] break-words">{{ row.display_name }}</div>
                     <div class="flex flex-wrap items-center gap-1.5 mt-1">
                       <span class="chip mono">{{ row.protocol }}</span>
+                      <NodeDelay :run-id="activeRunId" :node="row" />
                       <span class="text-xs mono text-[var(--muted)]">{{ row.server_masked }}</span>
                       <span v-if="row.has_mcii_source" class="badge blue">MCII</span>
                     </div>
@@ -728,16 +731,16 @@ onUnmounted(() => {
 
           <!-- 窄屏：紧凑信息卡片列表 -->
           <div v-else class="mobile-cards">
-            <button
+            <article
               v-for="row in items"
               :key="row.config_id"
-              type="button"
               class="mobile-card text-left"
-              @click="selectNode(row.config_id)"
             >
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
-                  <div class="font-semibold text-sm text-[var(--ink)] break-words">{{ row.display_name }}</div>
+                  <button type="button" class="card-select font-semibold text-sm text-[var(--ink)] break-words text-left" @click="selectNode(row.config_id)">
+                    {{ row.display_name }}
+                  </button>
                   <div class="text-xs mono text-[var(--muted)] mt-0.5">
                     {{ row.protocol }} · {{ row.exit_ip || '无实测出口' }}
                   </div>
@@ -747,6 +750,7 @@ onUnmounted(() => {
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5 mt-2.5">
+                <NodeDelay :run-id="activeRunId" :node="row" />
                 <span class="chip mono tabular">纯净度 {{ row.purity_score != null ? row.purity_score : '—' }}</span>
                 <span class="badge" :class="residentialBadge(row.is_residential, isAttrDisabled(row)).tone">
                   {{ residentialBadge(row.is_residential, isAttrDisabled(row)).label }}
@@ -759,7 +763,7 @@ onUnmounted(() => {
               <p v-if="row.reject_reason || row.tie_break_basis" class="hint mt-2 text-xs">
                 {{ row.reject_reason || row.tie_break_basis }}
               </p>
-            </button>
+            </article>
           </div>
 
           <div v-if="!listError && total > 0" class="pager">
@@ -996,10 +1000,16 @@ onUnmounted(() => {
   flex-direction: column;
 }
 .mobile-card {
+  position: relative;
   width: 100%;
   padding: 14px var(--pad);
   border-bottom: 1px solid var(--line-soft);
   background: transparent;
+}
+.card-select::after {
+  content: '';
+  position: absolute;
+  inset: 0;
 }
 .mobile-card:hover {
   background: var(--surface-hover);

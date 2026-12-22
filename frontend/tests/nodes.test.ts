@@ -216,6 +216,69 @@ describe('#nodes 节点与出口工作区', () => {
     vi.restoreAllMocks()
   })
 
+  it('点击延迟单独重测，在列表与证据抽屉同步结果并保留批次记录', async () => {
+    const items = [
+      { ...sampleNodes.items[0], connectivity_passed: true, delay_ms: 428 },
+      { ...sampleNodes.items[1], connectivity_passed: false, delay_ms: null }
+    ]
+    const retestUrl = `/api/nodes/${items[1].config_id}/retest?run_id=${sampleNodes.run_id}`
+    let finish!: (response: Response) => void
+    request.mockImplementation((url: string) => {
+      if (url.startsWith('/api/runs')) return json(sampleRuns)
+      if (url.startsWith('/api/nodes?')) return json({ ...sampleNodes, items })
+      if (url === retestUrl) return new Promise<Response>(resolve => { finish = resolve })
+      return json({ ...sampleDetail, probe: { ...sampleDetail.probe, connected: false, delay_ms: null, successes: 0 } })
+    })
+    const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
+    await flushPromises()
+    const delays = wrapper.findAll('tbody .node-delay')
+    expect(delays.map(button => button.text())).toEqual(['428 ms', '失败'])
+    await delays[1].trigger('click')
+    expect(request).toHaveBeenLastCalledWith(retestUrl, expect.objectContaining({ method: 'POST' }))
+    expect(delays[1].text()).toBe('测速中…')
+    expect(delays[1].attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="track-a-purity"]').exists()).toBe(false)
+    await wrapper.findAll('tbody tr.node-row')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.node-delay:disabled')).toHaveLength(2)
+    finish(json({ connected: true, delay_ms: 493, targets: sampleDetail.probe?.targets }))
+    await flushPromises()
+    const buttons = wrapper.findAll('.node-delay')
+    expect(buttons.slice(1).map(button => button.text())).toEqual(['重测 493 ms', '重测 493 ms'])
+    expect(buttons[1].attributes('title')).toContain('www.gstatic.com 3/3')
+    expect(wrapper.text()).toContain('批次连通性检测')
+    expect(wrapper.text()).toContain('未连通')
+    request.mockResolvedValueOnce(json({ detail: '重测繁忙' }, 429))
+    await buttons[2].trigger('click')
+    await flushPromises()
+    expect(toasts.value.at(-1)?.message).toContain('重测繁忙')
+    expect(delays[1].text()).toBe('重测 493 ms')
+    wrapper.unmount()
+  })
+
+  it('手机端未测速节点可独立重测，结果只属于点击时的批次', async () => {
+    window.innerWidth = 390
+    let runId = sampleNodes.run_id
+    request.mockImplementation((url: string) => {
+      if (url.startsWith('/api/runs')) return json(sampleRuns)
+      if (url.includes('/retest?')) return json({ connected: false, delay_ms: null, targets: [] })
+      return json({ ...sampleNodes, run_id: runId })
+    })
+    const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
+    await flushPromises()
+    const delay = wrapper.get('.mobile-card .node-delay')
+    expect(delay.text()).toBe('未测速')
+    await delay.trigger('click')
+    await flushPromises()
+    expect(delay.text()).toBe('重测 失败')
+    expect(request.mock.calls.filter(([url]) => url.startsWith('/api/nodes/'))).toHaveLength(1)
+    runId = '20261220-210000-newest'
+    await wrapper.findAll('button').find(btn => btn.text().trim() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.mobile-card .node-delay').text()).toBe('未测速')
+    wrapper.unmount()
+  })
+
   it('收起时可直接复制完整 JSON 和协议链接', async () => {
     const node = { name: 'JP', type: 'vless', uuid: 'sample-id', port: 443, tls: true, 'ws-opts': { path: '/test' } }
     const link = 'vless://sample-id@example.org:443?type=ws&path=%2Ftest#JP'

@@ -20,6 +20,7 @@ from app.fixed_exit import IPQUERY, SITES, ExitHistory, sample_exit
 from app.merge import config_id, dedup_key
 from app.pipeline import ServiceState, run_pipeline
 from app.progress import RunProgress
+from app.purity import MihomoChecker, retest_node
 
 SECRET_PW = "SECRET_PW_991"
 SECRET_UUID = "SECRET-UUID-882"
@@ -113,6 +114,77 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["exit"]["observations"][0]["source_group"], "ipquery")
         self.assertEqual(detail["attributes"]["network_source"], "ipquery")
         self.assertEqual(query_nodes(db, asn=13335)["items"][0]["network_source"], "ipquery")
+
+    def test_retest_uses_original_front_and_preserves_run_evidence(self):
+        rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
+        node = {"name": "JP", "type": "http", "server": "jp.example.com", "port": 443, "password": SECRET_PW}
+        front = {"name": "front", "type": "vless", "server": "a.example.com", "port": 443, "uuid": SECRET_UUID}
+        skipped = dict(front, name="skipped", port=555)
+        rec.record_source_refs([("alpha", [node, front, skipped])])
+        rec.record_probe(node, {"connected": False, "connectivity_attempts": 3}, front_chain_cids=[config_id(front)])
+        rec.record_rejection(node, "connectivity")
+        rec.record_probe(front, {"connected": True, "connectivity_attempts": 3, "delay_ms": 428})
+        rec.record_winner(front, {})
+        rec.record_probe(skipped, {"connected": True, "connectivity_skipped": True})
+        rec.record_winner(skipped, {})
+        self.assertTrue(rec.flush({}, ok=True))
+        db = telemetry_path(self.cfg.path)
+        before = query_nodes(db)["items"]
+        rows = {r["display_name"]: r for r in before}
+        self.assertEqual(rows["front"]["delay_ms"], 428)
+        self.assertIs(rows["JP"]["connectivity_passed"], False)
+        self.assertIsNone(rows["skipped"]["connectivity_passed"])
+        self.out_path.parent.mkdir(exist_ok=True)
+        self.out_path.write_text(yaml.safe_dump({"proxies": [front]}))
+        snapshot = self.root / "node-review" / "latest.json"
+        snapshot.parent.mkdir(exist_ok=True)
+        snapshot.write_text(json.dumps({"rows": [{"proxy": node}]}))
+        url = f"/api/nodes/{config_id(node)}/retest?run_id={rec.run_id}"
+        with TestClient(web.app, headers={"X-Requested-With": "XMLHttpRequest"}) as client, \
+                patch.object(web, "CFG", self.cfg), patch.object(web, "_admin_password", "pw123"), \
+                patch("app.api_nodes.retest_node", return_value={"connected": True, "delay_ms": 320, "targets": []}) as probe:
+            self.assertEqual(client.post(url).status_code, 401)
+            client.auth = (web.ADMIN_USER, "pw123")
+            response = client.post(url)
+            self.assertEqual(response.json()["delay_ms"], 320)
+            self.assertNotIn(SECRET_PW, response.text)
+            probe.assert_called_once_with(self.cfg, node, front)
+            self.assertEqual(query_nodes(db)["items"], before)
+            self.out_path.write_text(yaml.safe_dump({"proxies": [dict(front, uuid="other")]}))
+            self.assertEqual(client.post(url).status_code, 409)
+            snapshot.write_text(json.dumps({"rows": [{"proxy": dict(node, password="other")}]}))
+            self.assertEqual(client.post(url).status_code, 404)
+            self.assertEqual(probe.call_count, 1)
+
+    def test_retest_isolated_median_fallback_failure_and_cleanup(self):
+        node = {"name": "JP", "type": "anytls", "server": "jp.example.com", "port": 443}
+        self.cfg.data.update(connectivity_rounds=3, connectivity_enabled=False)
+        workdirs = []
+
+        def start(checker, proxies):
+            self.assertEqual(proxies, [node])
+            self.assertNotEqual(checker.controller_port, checker.mixed_port)
+            self.assertTrue(checker.cfg.connectivity_enabled)
+            self.assertNotEqual(checker.workdir, self.root)
+            workdirs.append(checker.workdir)
+            checker.proc = SimpleNamespace(poll=lambda: 0 if len(workdirs) == 3 else None)
+            return True
+
+        with patch.object(MihomoChecker, "start", start), patch.object(MihomoChecker, "stop") as stop, \
+                patch.object(MihomoChecker, "_probe_once", side_effect=[None] * 3 + [220, 100, 130] + [None] * 12), \
+                patch.object(MihomoChecker, "confirm_http_success", return_value={"JP"}), \
+                patch("app.purity.STOPPING.wait", return_value=False):
+            result = retest_node(self.cfg, node)
+            self.assertEqual(result["delay_ms"], 130)
+            self.assertEqual([t["successes"] for t in result["targets"]], [0, 3])
+            failed = retest_node(self.cfg, node)
+            self.assertFalse(failed["connected"])
+            self.assertIsNone(failed["delay_ms"])
+            with self.assertRaises(RuntimeError):
+                retest_node(self.cfg, node)
+            self.assertEqual(stop.call_count, 3)
+        self.assertFalse(self.cfg.connectivity_enabled)
+        self.assertFalse(any(path.exists() for path in workdirs))
 
     def test_protocol_requires_admin_and_exact_config(self):
         rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")

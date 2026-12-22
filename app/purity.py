@@ -13,6 +13,7 @@ import time
 import secrets
 import socket
 import statistics
+import tempfile
 import threading
 from collections import Counter
 from contextlib import ExitStack
@@ -20,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 from curl_cffi import CurlOpt, requests as curl_requests
-from app.config import DEFAULTS
+from app.config import Config, DEFAULTS
 from app.attribute_filter import filter_by_attributes
 from app.attribute_store import ExitAttributeStore
 from app.exit_probe import ExitProbeCoordinator
@@ -254,6 +255,30 @@ class ExitLane:
         scheme = 'socks5' if ipv4 else 'socks5h'
         proxy = f"{scheme}://{self.username}:{self.password}@127.0.0.1:{self.port}"
         return self.checker._score_session(timeout, headers, ipv4, proxy=proxy)
+
+
+def retest_node(cfg, proxy, front=None):
+    """Measure one chain with the same majority rule, isolated from scheduled workers."""
+    with tempfile.TemporaryDirectory(prefix="clash-retest-") as workdir:
+        with socket.socket() as mixed, socket.socket() as controller:
+            mixed.bind(("127.0.0.1", 0))
+            controller.bind(("127.0.0.1", 0))
+            data = dict(cfg.data, connectivity_enabled=True, purity_delay_screen=False,
+                        mihomo_workdir=workdir, mihomo_mixed_port=mixed.getsockname()[1],
+                        mihomo_controller_port=controller.getsockname()[1])
+        checker = MihomoChecker(Config(data, cfg.path))
+        checker.check_front = front
+        try:
+            if not checker.start([proxy]):
+                raise RuntimeError("检测内核启动失败")
+            delay = checker.check_connection(proxy)
+            if checker.proc.poll() is not None or checker._sampling_stopped():
+                raise RuntimeError("检测内核中途退出")
+            samples = checker.connection_samples[proxy["name"]]
+            return {"connected": delay is not None, "delay_ms": delay,
+                    "targets": samples["connectivity_targets"]}
+        finally:
+            checker.stop()
 
 
 class MihomoChecker:

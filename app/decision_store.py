@@ -991,13 +991,16 @@ def query_nodes(
 
         offset = (safe_page - 1) * safe_size
         rows = conn.execute(
-            f"""SELECT d.*, ci.server_masked,
+            f"""SELECT d.*, ci.server_masked, cp.delay_ms,
+                       CASE WHEN cp.exit_only = 0 AND cp.connectivity_skipped = 0 AND cp.attempts > 0
+                            THEN cp.connected END AS connectivity_passed,
                        (SELECT COUNT(DISTINCT sr.source_id) FROM source_refs sr
                         WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id) AS source_count,
                        (SELECT MAX(CASE WHEN sr.source_origin = 'upstream_mcii' THEN 1 ELSE 0 END)
                         FROM source_refs sr WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id) AS has_mcii
                 FROM publish_decisions d
                 LEFT JOIN config_identities ci ON ci.config_id = d.config_id
+                LEFT JOIN chain_probes cp ON cp.probe_id = d.probe_id
                 WHERE {where}
                 ORDER BY
                     CASE d.decision_role WHEN 'winner' THEN 0 WHEN 'standby' THEN 1 ELSE 2 END,
@@ -1019,6 +1022,8 @@ def query_nodes(
                 "display_name": r["display_name"],
                 "protocol": r["protocol"],
                 "server_masked": r["server_masked"] or "",
+                "delay_ms": r["delay_ms"],
+                "connectivity_passed": _int_bool(r["connectivity_passed"]),
                 "exit_ip": r["exit_ip"],
                 "ip_family": r["ip_family"],
                 "exit_status": r["exit_status"],

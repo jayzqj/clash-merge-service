@@ -1,9 +1,10 @@
-"""Read-only node/run replay API and early-finish preview endpoint (Stage 1 Wave 1A)."""
+"""Node evidence, single-node connectivity checks and policy previews."""
 from __future__ import annotations
 
 import json
 import logging
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -24,28 +25,73 @@ from app.decision_store import (
     query_nodes,
     telemetry_path,
 )
+from app.dialer import is_backend, is_udp
 from app.merge import config_id as proxy_id
 from app.pipeline import GUARD_MIN_PREVIOUS, GUARD_MIN_RATIO, _published_proxy_count
+from app.purity import retest_node
+from app.review import restriction
 from app.score_cache import normalized_ip
 from app.v2rayn import UnsupportedNode, share_link
 
 log = logging.getLogger(__name__)
 
 
+def _snapshot_proxies(cfg, published):
+    if published:
+        doc = yaml.load(Path(cfg.output_path).read_bytes(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        return doc["proxies"]
+    snapshot = cfg.path.parent / "node-review" / "latest.json"
+    rows = json.loads(snapshot.read_bytes())["rows"]
+    return (row["proxy"] for row in rows)
+
+
 def _protocol_fields(cfg, node):
     # Name and dialer-proxy are outside the digest. Keep the snapshot's
     # chain reference and use the selected decision's display name.
-    if node["decision_role"] == "winner":
-        doc = yaml.load(Path(cfg.output_path).read_bytes(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
-        proxies = doc["proxies"]
-    else:
-        snapshot = cfg.path.parent / "node-review" / "latest.json"
-        rows = json.loads(snapshot.read_bytes())["rows"]
-        proxies = (row["proxy"] for row in rows)
-    for proxy in proxies:
+    for proxy in _snapshot_proxies(cfg, node["decision_role"] == "winner"):
         if proxy_id(proxy) == node["config_id"]:
             return dict(proxy, name=node["display_name"] or proxy.get("name"))
     return None
+
+
+def _retest_chain(cfg, detail):
+    node = detail["node"]
+    probe = detail.get("probe") or {}
+    chain = probe.get("front_chain") or []
+    if len(chain) > 1:
+        raise HTTPException(409, "该批次记录了多级前置，无法还原测速链路")
+    front_id = chain[0] if chain else node.get("front_config_id")
+    wanted = {node["config_id"]}
+    if front_id:
+        wanted.add(front_id)
+    found = {}
+    # A node can move between the published and rejected sets after this run.
+    published = node["decision_role"] == "winner"
+    for use_output in (published, not published):
+        try:
+            for proxy in _snapshot_proxies(cfg, use_output):
+                cid = proxy_id(proxy)
+                if cid in wanted:
+                    found[cid] = proxy
+                    if found.keys() == wanted:
+                        break
+        except FileNotFoundError:
+            continue
+        if found.keys() == wanted:
+            break
+    if front_id and front_id not in found and cfg.check_front and proxy_id(cfg.check_front) == front_id:
+        found[front_id] = cfg.check_front
+    if node["config_id"] not in found:
+        raise HTTPException(404, "当前快照中找不到该批次的节点配置")
+    proxy = dict(found[node["config_id"]], name=node["display_name"])
+    front = found.get(front_id)
+    for item in found.values():
+        if reason := restriction(item):
+            raise HTTPException(422, f"{reason}，无法重测")
+    needs_front = is_backend(proxy) and not is_udp(proxy)
+    if (front_id and not front) or needs_front != bool(front):
+        raise HTTPException(409, "无法还原该节点的前置链路，请重新执行整轮检测")
+    return proxy, front
 
 
 class ExitAttributeClearIn(BaseModel):
@@ -72,6 +118,7 @@ def create_nodes_router(
     check_auth: Callable,
 ) -> APIRouter:
     router = APIRouter()
+    retest_slots = threading.BoundedSemaphore(3)
 
     def _db_path() -> Path:
         return telemetry_path(get_cfg().path)
@@ -160,6 +207,24 @@ def create_nodes_router(
         if result is None:
             raise HTTPException(status_code=404, detail="未找到指定节点决策记录")
         return result
+
+    @router.post("/api/nodes/{config_id}/retest")
+    def api_node_retest(
+        config_id: str,
+        run_id: str = Query(..., min_length=1, max_length=64),
+        _user: str = Depends(check_auth),
+    ):
+        detail = api_node_detail(config_id, run_id, _user)
+        if not retest_slots.acquire(blocking=False):
+            raise HTTPException(429, "正在重测多个节点，请稍后再试")
+        try:
+            cfg = get_cfg()
+            proxy, front = _retest_chain(cfg, detail)
+            return retest_node(cfg, proxy, front)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, yaml.YAMLError):
+            raise HTTPException(503, "无法完成重测，请检查节点配置和检测内核") from None
+        finally:
+            retest_slots.release()
 
     @router.post("/api/nodes/{config_id}/protocol")
     def api_node_protocol(

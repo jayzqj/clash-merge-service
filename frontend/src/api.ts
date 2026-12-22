@@ -316,6 +316,8 @@ export type TriStateFilter = 'all' | 'true' | 'false' | 'unknown'
 export type AttrStatus = 'valid' | 'partial' | 'expired' | 'failed' | 'disabled' | 'ip_mismatch'
 
 export interface NodeListItem {
+  delay_ms?: number | null
+  connectivity_passed?: boolean | null
   config_id: string
   display_name: string
   protocol: string
@@ -417,6 +419,12 @@ export interface NodeProbeInfo {
   exit_elapsed_ms?: number | null
   connected?: boolean
   error_reason?: string | null
+}
+
+export interface NodeRetest {
+  connected: boolean
+  delay_ms: number | null
+  targets: NonNullable<NodeProbeInfo['targets']>
 }
 
 export interface NodeDetailResponse {
