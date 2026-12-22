@@ -124,7 +124,7 @@ const roleTabs = computed<{ id: NodeRoleFilter; label: string; count?: number }[
     (byRole.winner ?? 0) + (byRole.standby ?? 0) + (byRole.rejected ?? 0)
   )
   return [
-    { id: 'all', label: '全部', count: allCount || undefined },
+    { id: 'all', label: '全部', count: allCount },
     { id: 'winner', label: '已发布主选', count: byRole.winner },
     { id: 'standby', label: '同出口候补', count: byRole.standby },
     { id: 'rejected', label: '已淘汰', count: byRole.rejected },
@@ -132,6 +132,22 @@ const roleTabs = computed<{ id: NodeRoleFilter; label: string; count?: number }[
     { id: 'attr_incomplete', label: '属性待补充', count: byRole.attr_incomplete ?? byAttr.partial }
   ]
 })
+
+const sourceRows = computed(() => {
+  const names = new Map(props.config.subscriptions.map(src => [src.id, src.name || src.id]))
+  const counts = new Map(facets.value.by_source?.map(row => [row.source_id, row]))
+  for (const id of counts.keys()) {
+    if (!names.has(id)) names.set(id, id)
+  }
+  if (sourceId.value && !names.has(sourceId.value)) names.set(sourceId.value, sourceId.value)
+  return Array.from(names, ([id, name]) => ({ id, name, counts: counts.get(id) }))
+})
+
+function selectSourceRole(id: string, tab: NodeRoleFilter) {
+  if (sourceId.value === id && role.value === tab) void loadNodes(1)
+  sourceId.value = id
+  role.value = tab
+}
 
 const validRoles = ['all', 'winner', 'standby', 'rejected', 'ip_mismatch', 'attr_incomplete']
 const validTriStates = ['all', 'true', 'false', 'unknown']
@@ -520,10 +536,10 @@ onUnmounted(() => {
             </option>
           </select>
 
-          <select v-if="config.subscriptions.length" v-model="sourceId" aria-label="订阅来源筛选">
+          <select v-if="sourceRows.length" v-model="sourceId" aria-label="订阅来源筛选">
             <option value="">来源：全部</option>
-            <option v-for="src in config.subscriptions" :key="src.id" :value="src.id">
-              {{ src.name || src.id }}
+            <option v-for="src in sourceRows" :key="src.id" :value="src.id">
+              {{ src.name }}（{{ src.counts?.all ?? 0 }}）
             </option>
           </select>
 
@@ -581,6 +597,33 @@ onUnmounted(() => {
             重置筛选
           </button>
         </div>
+        <details v-if="sourceRows.length && facets.by_source" class="source-summary">
+          <summary>按来源统计</summary>
+          <div class="overflow-x-auto">
+            <table class="tabular" aria-label="各来源节点统计">
+              <thead>
+                <tr>
+                  <th scope="col">来源</th>
+                  <th v-for="tab in roleTabs" :key="tab.id" scope="col">{{ tab.label }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="src in sourceRows" :key="src.id" :class="{ selected: src.id === sourceId }">
+                  <th scope="row">{{ src.name }}</th>
+                  <td v-for="tab in roleTabs" :key="tab.id">
+                    <button
+                      type="button"
+                      :aria-label="`${src.name} ${tab.label} ${src.counts?.[tab.id] ?? 0} 个`"
+                      :aria-pressed="src.id === sourceId && tab.id === role"
+                      @click="selectSourceRole(src.id, tab.id)"
+                    >{{ src.counts?.[tab.id] ?? 0 }}</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="py-2 text-xs text-[var(--muted)]">同一节点在每个来源内只计一次。出口不匹配、属性待补充可与主选、候补或淘汰重叠。</p>
+        </details>
       </section>
 
       <div v-if="listError" class="alert mb-4" role="alert">
@@ -810,6 +853,37 @@ onUnmounted(() => {
   background: var(--neutral-bg);
   color: var(--neutral-ink);
 }
+.source-summary {
+  border-top: 1px solid var(--line-soft);
+  padding: 0 var(--pad);
+  font-size: 13px;
+}
+.source-summary summary {
+  padding: 12px 0;
+  cursor: pointer;
+  color: var(--good-ink);
+  font-weight: 600;
+}
+.source-summary table { width: 100%; white-space: nowrap; }
+.source-summary th, .source-summary td {
+  padding: 4px 10px;
+  text-align: right;
+  border-bottom: 1px solid var(--line-soft);
+}
+.source-summary th:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+  text-align: left;
+  max-width: min(32vw, 300px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.source-summary thead th { color: var(--muted); padding-block: 10px; }
+.source-summary button { min-width: 40px; padding: 6px 8px; border-radius: 6px; }
+.source-summary .selected > *, .source-summary button:hover { background: var(--green-soft); }
+.source-summary button:hover { text-decoration: underline; }
+.source-summary button[aria-pressed=true] { color: var(--good-ink); font-weight: 700; outline: 1px solid var(--green-border); }
 .nodes-filters {
   display: flex;
   flex-wrap: wrap;

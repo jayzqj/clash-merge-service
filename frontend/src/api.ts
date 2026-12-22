@@ -342,6 +342,7 @@ export interface NodeListItem {
 
 export interface NodesFacets {
   by_role: Record<string, number>
+  by_source?: Array<{ source_id: string } & Record<NodeRoleFilter, number>>
   by_attr_status: Record<string, number>
   countries: { code: string; count: number }[]
 }

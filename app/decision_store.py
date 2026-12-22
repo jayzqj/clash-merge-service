@@ -850,6 +850,15 @@ def _source_summary(conn: sqlite3.Connection, run_id: str, config_id: str) -> tu
     return len(distinct_sources), has_mcii
 
 
+_ROLE_CONDITIONS = {
+    "winner": "d.decision_role = 'winner'",
+    "standby": "d.decision_role = 'standby'",
+    "rejected": "d.decision_role = 'rejected'",
+    "ip_mismatch": "d.attr_status = 'ip_mismatch'",
+    "attr_incomplete": "(d.attr_status IS NULL OR d.attr_status IN ('partial', 'failed', 'expired'))",
+}
+
+
 def query_nodes(
     db_path: Path,
     *,
@@ -876,6 +885,7 @@ def query_nodes(
         "facets": {
             "by_role": {"all": 0, "winner": 0, "standby": 0, "rejected": 0, "ip_mismatch": 0, "attr_incomplete": 0},
             "by_attr_status": {},
+            "by_source": [],
             "countries": [],
         },
         "items": [],
@@ -890,29 +900,6 @@ def query_nodes(
         run_row = conn.execute("SELECT mode FROM runs WHERE run_id = ?", (resolved,)).fetchone()
         mode = run_row["mode"] if run_row else None
 
-        # Facets across entire run (before pagination/filter narrowing)
-        role_rows = conn.execute(
-            "SELECT decision_role, COUNT(*) AS cnt FROM publish_decisions WHERE run_id = ? GROUP BY decision_role",
-            (resolved,),
-        ).fetchall()
-        role_counts = {r["decision_role"]: r["cnt"] for r in role_rows}
-        mismatch_cnt = conn.execute(
-            "SELECT COUNT(*) FROM publish_decisions WHERE run_id = ? AND attr_status = 'ip_mismatch'",
-            (resolved,),
-        ).fetchone()[0]
-        incomplete_cnt = conn.execute(
-            "SELECT COUNT(*) FROM publish_decisions WHERE run_id = ? "
-            "AND (attr_status IS NULL OR attr_status IN ('partial', 'failed', 'expired'))",
-            (resolved,),
-        ).fetchone()[0]
-        by_role = {
-            "all": sum(role_counts.values()),
-            "winner": role_counts.get("winner", 0),
-            "standby": role_counts.get("standby", 0),
-            "rejected": role_counts.get("rejected", 0),
-            "ip_mismatch": int(mismatch_cnt),
-            "attr_incomplete": int(incomplete_cnt),
-        }
         attr_rows = conn.execute(
             "SELECT COALESCE(attr_status, 'unknown') AS st, COUNT(*) AS cnt FROM publish_decisions WHERE run_id = ? GROUP BY st",
             (resolved,),
@@ -928,14 +915,6 @@ def query_nodes(
         clauses = ["d.run_id = ?"]
         params: list[Any] = [resolved]
 
-        if role and role != "all":
-            if role in ("winner", "standby", "rejected"):
-                clauses.append("d.decision_role = ?")
-                params.append(role)
-            elif role == "ip_mismatch":
-                clauses.append("d.attr_status = 'ip_mismatch'")
-            elif role == "attr_incomplete":
-                clauses.append("(d.attr_status IS NULL OR d.attr_status IN ('partial', 'failed', 'expired'))")
         if reject_stage:
             clauses.append("d.reject_stage = ?")
             params.append(reject_stage)
@@ -967,11 +946,6 @@ def query_nodes(
             if score_max is not None:
                 clauses.append("d.purity_score <= ?")
                 params.append(int(score_max))
-        if source_id:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM source_refs sr WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id AND sr.source_id = ?)"
-            )
-            params.append(source_id)
         if q and q.strip():
             like = f"%{q.strip()}%"
             clauses.append(
@@ -979,11 +953,32 @@ def query_nodes(
             )
             params.extend([like] * 6)
 
-        where = " AND ".join(clauses)
-        total = conn.execute(
-            f"SELECT COUNT(*) FROM publish_decisions d LEFT JOIN config_identities ci ON ci.config_id = d.config_id WHERE {where}",
+        # Count each configuration once per source, even with multiple aliases.
+        counts = ", ".join(f"COUNT(CASE WHEN {condition} THEN 1 END) AS {key}"
+                           for key, condition in _ROLE_CONDITIONS.items())
+        base = "publish_decisions d LEFT JOIN config_identities ci ON ci.config_id = d.config_id"
+        by_source = [dict(row) for row in conn.execute(
+            f"""SELECT sr.source_id, COUNT(*) AS 'all', {counts}
+                FROM {base}
+                JOIN (SELECT DISTINCT config_id, source_id FROM source_refs WHERE run_id = ?) sr
+                  ON sr.config_id = d.config_id
+                WHERE {" AND ".join(clauses)}
+                GROUP BY sr.source_id ORDER BY COUNT(*) DESC, sr.source_id""",
+            [resolved, *params],
+        )]
+        if source_id:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM source_refs sr WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id AND sr.source_id = ?)"
+            )
+            params.append(source_id)
+        by_role = dict(conn.execute(
+            f"""SELECT COUNT(*) AS 'all', {counts} FROM {base} WHERE {" AND ".join(clauses)}""",
             params,
-        ).fetchone()[0]
+        ).fetchone())
+        total = by_role.get(role, by_role["all"])
+        if role in _ROLE_CONDITIONS:
+            clauses.append(_ROLE_CONDITIONS[role])
+        where = " AND ".join(clauses)
 
         offset = (safe_page - 1) * safe_size
         rows = conn.execute(
@@ -1043,6 +1038,7 @@ def query_nodes(
             "size": safe_size,
             "facets": {
                 "by_role": by_role,
+                "by_source": by_source,
                 "by_attr_status": by_attr_status,
                 "countries": countries,
             },

@@ -75,6 +75,30 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             conn.close()
 
+    def test_source_counts_match_filtered_tabs_across_aliases_and_pages(self):
+        rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
+        shared = {"name": "JP one", "type": "http", "server": "a.example.com", "port": 443}
+        other = dict(shared, name="JP two", port=444)
+        rec.record_source_refs([("alpha", [shared, dict(shared, name="alias"), other]), ("beta", [shared])])
+        rec.record_rejection(shared, "connectivity", record={"attr_status": "ip_mismatch"})
+        rec.record_rejection(other, "connectivity", record={"attr_status": "partial"})
+        self.assertTrue(rec.flush({"total_in": 4}, ok=True, publish_version=None))
+        db = telemetry_path(self.cfg.path)
+        result = query_nodes(db, role="winner", source_id="beta", size=1)
+        self.assertEqual(result["total"], 0)
+        counts = {row["source_id"]: row for row in result["facets"]["by_source"]}
+        self.assertEqual(counts["alpha"]["all"], 2)
+        self.assertEqual(counts["beta"]["all"], 1)
+        self.assertEqual(counts["alpha"]["ip_mismatch"], 1)
+        self.assertEqual(counts["alpha"]["attr_incomplete"], 1)
+        self.assertEqual(query_nodes(db)["total"], 2)
+        self.assertEqual(query_nodes(db, q="two", source_id="beta")["facets"]["by_role"]["all"], 0)
+        for source, row in counts.items():
+            for role in result["facets"]["by_role"]:
+                tab = query_nodes(db, role=role, source_id=source)
+                self.assertEqual(len(tab["items"]), row[role])
+                self.assertEqual(tab["facets"]["by_role"][role], row[role])
+
     def test_protocol_requires_admin_and_exact_config(self):
         rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
         node = {"name": "JP", "type": "vless", "server": "jp.example.com", "port": 443, "uuid": SECRET_UUID}

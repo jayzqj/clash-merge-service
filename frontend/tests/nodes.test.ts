@@ -247,6 +247,27 @@ describe('#nodes 节点与出口工作区', () => {
     expect(wrapper.text()).not.toContain('sample-id')
   })
 
+  it('按来源统计可直接切换列表来源与角色，空来源显示零', async () => {
+    const counts = { all: 1, winner: 0, standby: 0, rejected: 1, ip_mismatch: 1, attr_incomplete: 0 }
+    request.mockImplementation((url: string) => {
+      if (url.startsWith('/api/runs')) return json(sampleRuns)
+      const source = new URL(url, location.origin).searchParams.get('source_id')
+      const by_role = source ? counts : sampleNodes.facets.by_role
+      return json({ ...sampleNodes, facets: { ...sampleNodes.facets, by_role, by_source: [{ source_id: 'sub-1', ...counts }] } })
+    })
+    const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
+    await flushPromises()
+    expect(wrapper.get('[aria-label="线路 0 全部 0 个"]').text()).toBe('0')
+    await wrapper.get('[aria-label="本地节点 已淘汰 1 个"]').trigger('click')
+    await flushPromises()
+    const params = new URL(request.mock.calls.at(-1)![0], location.origin).searchParams
+    expect(params.get('source_id')).toBe('sub-1')
+    expect(params.get('role')).toBe('rejected')
+    expect(params.get('page')).toBe('1')
+    expect(wrapper.findAll('.role-count').map(el => el.text())).toEqual(['1', '0', '0', '1', '1', '0'])
+    wrapper.unmount()
+  })
+
   it('无历史批次时显示友好空状态并提供执行入口', async () => {
     request.mockImplementation((url: string) => {
       if (url.startsWith('/api/runs')) return json({ items: [] })
