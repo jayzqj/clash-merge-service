@@ -1,11 +1,13 @@
 """Read-only node/run replay API and early-finish preview endpoint (Stage 1 Wave 1A)."""
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from pathlib import Path
 from typing import Callable, Literal
 
+import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,10 +24,26 @@ from app.decision_store import (
     query_nodes,
     telemetry_path,
 )
+from app.merge import config_id as proxy_id, dedup_key
 from app.pipeline import GUARD_MIN_PREVIOUS, GUARD_MIN_RATIO, _published_proxy_count
 from app.score_cache import normalized_ip
 
 log = logging.getLogger(__name__)
+
+
+def _protocol_fields(cfg, node):
+    # Only fields covered by the decision digest can be verified across runs.
+    if node["decision_role"] == "winner":
+        doc = yaml.load(Path(cfg.output_path).read_bytes(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        proxies = doc["proxies"]
+    else:
+        snapshot = cfg.path.parent / "node-review" / "latest.json"
+        rows = json.loads(snapshot.read_bytes())["rows"]
+        proxies = (row["proxy"] for row in rows)
+    for proxy in proxies:
+        if proxy_id(proxy) == node["config_id"]:
+            return json.loads(dedup_key(proxy))
+    return None
 
 
 class ExitAttributeClearIn(BaseModel):
@@ -140,6 +158,23 @@ def create_nodes_router(
         if result is None:
             raise HTTPException(status_code=404, detail="未找到指定节点决策记录")
         return result
+
+    @router.post("/api/nodes/{config_id}/protocol")
+    def api_node_protocol(
+        config_id: str,
+        run_id: str = Query(..., min_length=1, max_length=64),
+        _user: str = Depends(check_auth),
+    ):
+        detail = api_node_detail(config_id, run_id, _user)
+        try:
+            fields = _protocol_fields(get_cfg(), detail["node"])
+        except FileNotFoundError:
+            fields = None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError):
+            raise HTTPException(503, "读取协议配置失败，请稍后重试") from None
+        if fields is None:
+            raise HTTPException(404, "当前快照中已找不到与该批次完全匹配的节点配置")
+        return fields
 
     @router.post("/api/run/finish-preview")
     def api_run_finish_preview(_user: str = Depends(check_auth)):

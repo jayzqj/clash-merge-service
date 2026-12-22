@@ -75,6 +75,27 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             conn.close()
 
+    def test_protocol_requires_admin_and_exact_config(self):
+        rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
+        node = {"name": "JP", "type": "vless", "server": "jp.example.com", "port": 443, "uuid": SECRET_UUID}
+        rec.register_proxy(node, source_id="sub-alpha")
+        rec.record_rejection(node, "connectivity", "连通性失败")
+        self.assertTrue(rec.flush({"total_in": 1}, ok=True, publish_version=None))
+        snapshot = self.root / "node-review" / "latest.json"
+        snapshot.parent.mkdir(exist_ok=True)
+        other = dict(node, uuid="different")
+        snapshot.write_text(json.dumps({"rows": [{"proxy": other}, {"proxy": node}]}))
+        url = f"/api/nodes/{config_id(node)}/protocol?run_id={rec.run_id}"
+        with TestClient(web.app, headers={"X-Requested-With": "XMLHttpRequest"}) as client, \
+                patch.object(web, "CFG", self.cfg), patch.object(web, "_admin_password", "pw123"):
+            self.assertEqual(client.post(url).status_code, 401)
+            client.auth = (web.ADMIN_USER, "pw123")
+            response = client.post(url)
+            self.assertEqual(response.json()["uuid"], SECRET_UUID)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            snapshot.write_text(json.dumps({"rows": [{"proxy": other}]}))
+            self.assertEqual(client.post(url).status_code, 404)
+
     def test_schema_excludes_unreturned_fields_and_preserves_null_booleans(self):
         rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
         p_true = {"name": "🇺🇸 TrueRes", "type": "vless", "server": "a.example.com", "port": 443, "uuid": SECRET_UUID}

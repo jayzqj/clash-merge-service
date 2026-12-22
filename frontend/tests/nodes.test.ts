@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Nodes from '@/views/Nodes.vue'
+import NodeProtocol from '@/components/NodeProtocol.vue'
 import { routeQuery, toasts } from '@/state'
 import type { NodeDetailResponse, NodesListResponse, RunsResponse } from '@/api'
 import { fixture, json } from './fixtures'
@@ -209,6 +210,20 @@ describe('#nodes 节点与出口工作区', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+  })
+
+  it('按需查看协议参数，收起后移除认证信息', async () => {
+    request.mockImplementation(() => json({ uuid: 'sample-id', tls: false, 'ws-opts': { path: '/test' } }))
+    const wrapper = mount(NodeProtocol, { props: { runId: 'run1', configId: 'node1' } })
+    expect(request).not.toHaveBeenCalled()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(request).toHaveBeenCalledWith('/api/nodes/node1/protocol?run_id=run1', expect.objectContaining({ method: 'POST' }))
+    expect(wrapper.text()).toContain('sample-id')
+    expect(wrapper.text()).toContain('false')
+    expect(wrapper.text()).toContain('/test')
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.text()).not.toContain('sample-id')
   })
 
   it('无历史批次时显示友好空状态并提供执行入口', async () => {

@@ -16,6 +16,7 @@ import {
   sourceGroupLabel
 } from '@/nodesMeta'
 import Icon from '@/components/icons/Icon.vue'
+import NodeProtocol from './NodeProtocol.vue'
 
 const props = defineProps<{
   detail: NodeDetailResponse | null
@@ -155,6 +156,12 @@ function shortSite(url: string) {
           </div>
         </div>
       </section>
+
+      <NodeProtocol
+        :key="detail.run_id + detail.node.config_id"
+        :run-id="detail.run_id"
+        :config-id="detail.node.config_id"
+      />
 
       <!-- 2. 实测出口与多站两轮观测 -->
       <section class="evidence-section" aria-label="实测出口与多站观测">
