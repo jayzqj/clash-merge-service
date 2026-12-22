@@ -28,7 +28,8 @@ class StabilityTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.cfg = Config(copy.deepcopy(DEFAULTS), Path(self.temp.name)/'config.json')
-        self.cfg.data.update(mihomo_workdir=self.temp.name, notify_enabled=False)
+        self.cfg.data.update(mihomo_workdir=self.temp.name, notify_enabled=False,
+                             connectivity_url="https://www.gstatic.com/generate_204")
 
     def test_strict_majority_three_and_five_samples_no_early_pass(self):
         for count, responses, kept in [(3,[10,None,None],False),(3,[10,None,30],True),
@@ -38,6 +39,7 @@ class StabilityTests(unittest.TestCase):
                 checker=MihomoChecker(self.cfg)
                 with patch('app.purity.STOPPING.wait',return_value=False), \
                      patch.object(checker,'_batch_once',side_effect=[{'normal':d} if d else {} for d in responses]) as batch, \
+                     patch.object(checker, 'confirm_http_success', return_value={'normal'}), \
                      patch.object(checker,'_probe_once',side_effect=responses) as probe:
                     passed=checker.connection_batch([node()],individual=individual)
                 self.assertEqual('normal' in passed,kept)
@@ -49,6 +51,7 @@ class StabilityTests(unittest.TestCase):
         checker=MihomoChecker(self.cfg)
         with patch('app.purity.STOPPING.wait',return_value=False), \
              patch.object(checker,'_batch_once',side_effect=httpx.ConnectError('fixture')), \
+             patch.object(checker, 'confirm_http_success', return_value={'normal'}), \
              patch.object(checker,'_probe_once',side_effect=[20,None]) as probe:
             self.assertEqual(checker.connection_batch([node()]),{})
         self.assertEqual(probe.call_count,2)

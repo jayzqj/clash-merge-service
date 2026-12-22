@@ -163,6 +163,24 @@ function shortSite(url: string) {
         :config-id="detail.node.config_id"
       />
 
+      <section v-if="detail.probe?.targets?.length" class="evidence-section" aria-label="连通性检测">
+        <div class="section-head">
+          <h3>连通性检测</h3>
+          <span class="text-xs text-[var(--muted)]">单个目标至少成功 {{ detail.probe.targets[0].required }} 次</span>
+        </div>
+        <div v-for="(target, index) in detail.probe.targets" :key="index" class="mt-2 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="break-all">{{ index ? '备用' : '主测' }} · {{ target.host }}</span>
+            <span class="badge tabular" :class="target.successes >= target.required ? 'good' : 'danger'">
+              {{ target.successes }}/{{ target.attempts }} 次成功
+            </span>
+          </div>
+          <p v-for="(count, reason) in target.failures" :key="reason" class="mt-1 text-[var(--muted)]">
+            {{ reason }} × {{ count }}
+          </p>
+        </div>
+      </section>
+
       <!-- 2. 实测出口与多站两轮观测 -->
       <section class="evidence-section" aria-label="实测出口与多站观测">
         <div class="section-head">

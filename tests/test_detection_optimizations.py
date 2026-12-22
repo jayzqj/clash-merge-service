@@ -129,6 +129,29 @@ class DetectionTests(unittest.TestCase):
             self.assertEqual(score.call_count, 12)
             self.assertEqual(stop.call_count, 8)
 
+    def test_fallback_only_rechecks_failed_members_and_keeps_votes_separate(self):
+        checker = self.checker
+        checker.cfg.data.update(connectivity_rounds=3, purity_delay_screen=True, connectivity_batch_size=10)
+        nodes = [{"name": name} for name in ("ok", "rescued", "failed")]
+        probes = []
+
+        def probe(node, url, timeout):
+            self.assertEqual(url, "https://www.gstatic.com/generate_204")
+            name = node["name"]
+            probes.append(name)
+            return {"rescued": [20, None, 40], "failed": [10, None, None]}[name][probes.count(name) - 1]
+
+        with patch("app.purity.STOPPING.wait", return_value=False), \
+             patch.object(checker, "_batch_once", side_effect=[
+                 {"ok": 7, "failed": 8}, {"ok": 7}, {"ok": 7}]), \
+             patch.object(checker, "_probe_once", side_effect=probe), \
+             patch.object(checker, "confirm_http_success", return_value={"rescued", "failed"}):
+            self.assertEqual(checker.connection_batch(nodes), {"ok": 7, "rescued": 30})
+        self.assertCountEqual(probes, ["rescued", "failed"] * 3)
+        for name, expected in (("ok", [3]), ("rescued", [0, 2]), ("failed", [1, 1])):
+            targets = checker.connection_samples[name]["connectivity_targets"]
+            self.assertEqual([target["successes"] for target in targets], expected)
+
     def test_failed_stage_does_not_replace_publication(self):
         self.output.write_bytes(b"previous")
         self.config.data.update(subscriptions=[{"id": "fixture", "url": "https://example.invalid/sub"}],

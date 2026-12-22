@@ -401,6 +401,13 @@ export interface NodeProbeInfo {
   ip_family?: 'ipv4' | 'ipv6' | null
   exit_only?: boolean
   connectivity_skipped?: boolean
+  targets?: Array<{
+    host: string
+    attempts: number
+    successes: number
+    required: number
+    failures: Record<string, number>
+  }>
   attempts?: number
   successes?: number
   delay_ms?: number | null

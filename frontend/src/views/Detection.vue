@@ -96,6 +96,7 @@ const modes = [
       <div v-if="draft.connectivity_enabled" class="fields">
         <label class="field wide">测试地址
           <input v-model="draft.connectivity_url" name="connectivity_url" type="url" required pattern="https?://.+" maxlength="2048" spellcheck="false" />
+          <small v-if="draft.connectivity_url !== 'https://www.gstatic.com/generate_204'">主测未达标时，用 www.gstatic.com/generate_204 按相同轮数独立复测。任一目标达标即可通过。</small>
         </label>
         <label class="field">单次超时（毫秒）
           <input v-model="draft.connectivity_timeout_ms" name="connectivity_timeout_ms" type="number" min="1000" max="30000" required />

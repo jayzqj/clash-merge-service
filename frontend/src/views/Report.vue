@@ -87,7 +87,7 @@ const groups = computed(() => {
       ['取得 IP 但缺少地区', result.exit_missing_country]
     ], note: '仅在主接口未返回完整 IP 和地区时使用 ip.sb。统计包含评分时的出口查询，地区筛选结果另计。' },
     { title: '检测与评分', icon: 'pulse', rows: [
-      ['连通性规则', exitOnly ? '仅验证出口可用性，未单独测速' : result.connectivity_rounds ? `每条链路检测 ${result.connectivity_rounds} 次，至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
+      ['连通性规则', exitOnly ? '仅验证出口可用性，未单独测速' : result.connectivity_rounds ? `每个目标检测 ${result.connectivity_rounds} 次，任一目标至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
       ['出口验证', result.exit_verification ? { strict: '严格验证', relaxed: '宽松验证', optional: '不强制验证' }[result.exit_verification] : null],
       ['动态出口', result.exit_policy ? { fixed: '严格固定', subnet: '允许同网段变化', any: '不限制变化' }[result.exit_policy] : null],
       ['无出口 IP 继续筛选', result.exit_verification === 'optional' ? result.exit_unverified_count : null],

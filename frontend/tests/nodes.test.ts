@@ -144,6 +144,10 @@ const sampleDetail: NodeDetailResponse = {
   },
   probe: {
     probe_id: 'probe-1',
+    targets: [
+      { host: 'cp.cloudflare.com', successes: 0, attempts: 3, required: 2, failures: { 'HTTP 成功状态未确认': 3 } },
+      { host: 'www.gstatic.com', successes: 3, attempts: 3, required: 2, failures: {} }
+    ],
     chain_id: 'c'.repeat(64),
     front_chain: [],
     core_version: 'mihomo 1.19.0',
@@ -306,6 +310,8 @@ describe('#nodes 节点与出口工作区', () => {
     await flushPromises()
 
     // 验证物理分栏双轨卡片
+    expect(wrapper.text()).toContain('备用 · www.gstatic.com')
+    expect(wrapper.text()).toContain('HTTP 成功状态未确认 × 3')
     const trackA = wrapper.get('[data-testid="track-a-purity"]')
     const trackB = wrapper.get('[data-testid="track-b-attributes"]')
     expect(trackA.text()).toContain('IPPure 纯净度')

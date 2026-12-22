@@ -79,8 +79,13 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
         rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
         node = {"name": "JP", "type": "vless", "server": "jp.example.com", "port": 443, "uuid": SECRET_UUID}
         rec.register_proxy(node, source_id="sub-alpha")
+        targets = [{"host": "test.example", "successes": 0, "attempts": 3, "required": 2,
+                    "failures": {"未获得有效延迟": 3}}]
+        rec.record_probe(node, {"connectivity_targets": targets})
         rec.record_rejection(node, "connectivity", "连通性失败")
         self.assertTrue(rec.flush({"total_in": 1}, ok=True, publish_version=None))
+        detail = get_node_detail(telemetry_path(self.cfg.path), config_id(node))
+        self.assertEqual(detail["probe"]["targets"], targets)
         snapshot = self.root / "node-review" / "latest.json"
         snapshot.parent.mkdir(exist_ok=True)
         other = dict(node, uuid="different")

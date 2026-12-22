@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS chain_probes (
     ip_family            TEXT,
     exit_only            INTEGER NOT NULL DEFAULT 0,
     connectivity_skipped INTEGER NOT NULL DEFAULT 0,
+    targets_json         TEXT,
     attempts             INTEGER NOT NULL DEFAULT 0,
     successes            INTEGER NOT NULL DEFAULT 0,
     delay_ms             INTEGER,
@@ -312,6 +313,8 @@ def init_db(path: Path) -> sqlite3.Connection:
     conn = _connect(path)
     try:
         conn.executescript(SCHEMA_SQL)
+        if "targets_json" not in {row[1] for row in conn.execute("PRAGMA table_info(chain_probes)")}:
+            conn.execute("ALTER TABLE chain_probes ADD COLUMN targets_json TEXT")
         existing_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(publish_decisions)").fetchall()
         }
@@ -508,6 +511,7 @@ class DecisionRecorder:
             "ip_family": ip_family_of(exit_ip),
             "exit_only": 1 if record.get("exit_only") else 0,
             "connectivity_skipped": 1 if record.get("connectivity_skipped") else 0,
+            "targets_json": json.dumps(record.get("connectivity_targets", []), ensure_ascii=False),
             "attempts": int(record.get("connectivity_attempts") or 0),
             "successes": int(record.get("connectivity_successes") or 0),
             "delay_ms": delay_int,
@@ -676,11 +680,11 @@ class DecisionRecorder:
                     conn.executemany(
                         """INSERT OR REPLACE INTO chain_probes (
                             probe_id, run_id, config_id, chain_id, front_chain_json,
-                            core_version, ip_family, exit_only, connectivity_skipped,
+                            core_version, ip_family, exit_only, connectivity_skipped, targets_json,
                             attempts, successes, delay_ms, exit_elapsed_ms, connected, error_reason
                         ) VALUES (
                             :probe_id, :run_id, :config_id, :chain_id, :front_chain_json,
-                            :core_version, :ip_family, :exit_only, :connectivity_skipped,
+                            :core_version, :ip_family, :exit_only, :connectivity_skipped, :targets_json,
                             :attempts, :successes, :delay_ms, :exit_elapsed_ms, :connected, :error_reason
                         )""",
                         list(self._probes.values()),
@@ -1097,6 +1101,7 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
                     "ip_family": pr["ip_family"],
                     "exit_only": bool(pr["exit_only"]),
                     "connectivity_skipped": bool(pr["connectivity_skipped"]),
+                    "targets": json.loads(pr["targets_json"] or "[]") if "targets_json" in pr.keys() else [],
                     "attempts": pr["attempts"],
                     "successes": pr["successes"],
                     "delay_ms": pr["delay_ms"],

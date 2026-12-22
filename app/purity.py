@@ -47,6 +47,7 @@ UDP_TYPES = ("hysteria2", "tuic", "wireguard")
 INFO_TIMEOUT = 30
 
 DELAY_URL = "https://cp.cloudflare.com/generate_204"
+FALLBACK_URL = "https://www.gstatic.com/generate_204"
 MAX_EXIT_LANES = 4
 MAX_FRONT_CANDIDATES = 8
 RACKNERD_PROTOCOL_PRIORITY = {"tuic": 0, "anytls": 1, "hysteria2": 2, "vless": 3}
@@ -530,10 +531,8 @@ class MihomoChecker:
         record["exit_ip_only"] = bool(address or backup)
         return address or backup, None
 
-    def _probe_once(self, proxy):
+    def _probe_once(self, proxy, url, timeout):
         """One sample only; retries must never turn one sample into multiple votes."""
-        url = str(self.cfg.data.get("connectivity_url") or DELAY_URL)
-        timeout = int(self.cfg.data.get("connectivity_timeout_ms", 10000))
         if not self._sampling_stopped():
             try:
                 r = httpx.get(self._controller("/proxies/" + quote(str(proxy["name"]), safe="") + "/delay"),
@@ -541,10 +540,14 @@ class MihomoChecker:
                               params={"url": url, "timeout": timeout, "expected": "200-299"}, timeout=timeout / 1000 + 5, trust_env=False)
                 r.raise_for_status()
                 delay = r.json().get("delay")
-                if type(delay) is int and delay > 0 and proxy["name"] in self.confirm_http_success(url, [proxy["name"]]):
+                if type(delay) is int and delay > 0:
                     return delay
+            except httpx.TimeoutException:
+                return "检测请求超时"
+            except httpx.HTTPStatusError as exc:
+                return "检测请求超时" if exc.response.status_code == 504 else "内核测速失败"
             except (httpx.HTTPError, ValueError):
-                pass
+                return "内核请求异常"
         return None
 
     def check_connection(self, proxy):
@@ -577,42 +580,74 @@ class MihomoChecker:
 
     def _sample(self, proxies, group):
         url = str(self.cfg.data.get("connectivity_url") or DELAY_URL)
-        timeout = int(self.cfg.data.get("connectivity_timeout_ms", 10000))
         rounds = int(self.cfg.data.get("connectivity_rounds", 3))
+        passed = self._sample_target(proxies, group, url, rounds)
+        if url == FALLBACK_URL or self._sampling_stopped():
+            return passed
+        failed = [p for p in proxies if p["name"] not in passed]
+        if failed:
+            self.progress(add_total=len(failed) * rounds)
+            # A fixed Mihomo group would also retest the successful members.
+            fallback_group = group if len(failed) == len(proxies) else None
+            passed.update(self._sample_target(failed, fallback_group, FALLBACK_URL, rounds))
+        return passed
+
+    def _sample_target(self, proxies, group, url, rounds):
+        timeout = int(self.cfg.data.get("connectivity_timeout_ms", 10000))
         required = rounds // 2 + 1
         samples = {p["name"]: [] for p in proxies}
+        failures = {name: Counter() for name in samples}
         individual = group is None
         for index in range(rounds):
             if self._sampling_stopped():
                 break
             if index and (STOPPING.wait(0.5) or self._sampling_stopped()):
                 break
-            passed = {}
+            results = {}
             try:
                 if individual:
                     with ThreadPoolExecutor(max_workers=min(8, max(1, len(proxies)))) as pool:
-                        delays = list(pool.map(self._probe_once, proxies))
-                    passed = {p["name"]: d for p, d in zip(proxies, delays) if d is not None}
+                        delays = list(pool.map(lambda p: self._probe_once(p, url, timeout), proxies))
+                    results = {p["name"]: d for p, d in zip(proxies, delays)}
+                    valid = [name for name, delay in results.items() if type(delay) is int]
+                    if valid:
+                        alive = self.confirm_http_success(url, valid)
+                        for name in valid:
+                            if name not in alive:
+                                results[name] = "HTTP 成功状态未确认"
                 else:
-                    passed = self._batch_once(proxies, url, timeout, group)
-            except (httpx.HTTPError, ValueError, TypeError):
+                    results = self._batch_once(proxies, url, timeout, group)
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                message = "检测请求超时" if isinstance(exc, httpx.TimeoutException) else "内核请求异常"
+                results = dict.fromkeys(samples, message)
                 if not individual:
                     self.batch_stats.failed()
                 # This sample failed. Switch subsequent samples to individual
                 # requests without giving the failed sample extra chances.
                 individual = True
-            for p in proxies:
-                samples[p["name"]].append(passed.get(p["name"]))
+            for name, values in samples.items():
+                result = results.get(name)
+                if type(result) is int and result > 0:
+                    values.append(result)
+                else:
+                    values.append(None)
+                    failures[name][result or "未获得有效延迟"] += 1
             self.progress(units=len(proxies), samples=len(proxies),
                           phase="后置链路采样" if self.check_front else "连通性采样")
-        self.connection_samples.update({
-            name: {"connectivity_attempts": len(values),
-                   "connectivity_successes": sum(v is not None for v in values),
-                   "connectivity_required": required, "connectivity_samples_ms": values}
-            for name, values in samples.items()})
-        return {name: round(statistics.median([v for v in values if v is not None]))
-                for name, values in samples.items()
-                if len(values) == rounds and sum(v is not None for v in values) >= required}
+        passed = {}
+        for name, values in samples.items():
+            delays = [v for v in values if v is not None]
+            record = self.connection_samples.setdefault(name, {"connectivity_targets": []})
+            record["connectivity_targets"].append({
+                "host": urlsplit(url).hostname, "attempts": len(values), "required": required,
+                "successes": len(delays), "failures": dict(failures[name]),
+            })
+            # Existing ranking and availability fields describe one target only.
+            record.update(connectivity_attempts=len(values), connectivity_successes=len(delays),
+                          connectivity_required=required, connectivity_samples_ms=values)
+            if len(values) == rounds and len(delays) >= required:
+                passed[name] = round(statistics.median(delays))
+        return passed
 
     def _batch_once(self, proxies, url, timeout, group):
         r = httpx.get(self._controller(f"/group/{group}/delay"),
@@ -623,8 +658,9 @@ class MihomoChecker:
         r.raise_for_status()
         data = r.json()
         http_ok = self.confirm_http_success(url, [p["name"] for p in proxies])
-        return {p["name"]: data[p["name"]] for p in proxies
-                if p["name"] in http_ok and type(data.get(p["name"])) is int and data[p["name"]] > 0}
+        return {name: data[name] if name in http_ok else "HTTP 成功状态未确认"
+                for name in (p["name"] for p in proxies)
+                if type(data.get(name)) is int and data[name] > 0}
 
     def check_one(self, proxy, attempts=2, timeout=10, exit_ip=None, *, verified_ipv6=False):
         """Dual-track IPPure lookup. Missing fraudScore does NOT drop valid exit attributes."""
