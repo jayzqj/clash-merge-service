@@ -132,6 +132,8 @@ export interface Report {
   protocol_kept?: number
   connectivity_enabled?: boolean
   connectivity_passed?: number
+  connectivity_retested?: number
+  connectivity_recovered?: number
   exit_history_kept?: number
   fixed_exit_kept?: number
   exit_verification?: Config['exit_verification']
@@ -408,6 +410,7 @@ export interface NodeProbeInfo {
   connectivity_skipped?: boolean
   targets?: Array<{
     host: string
+    retest?: boolean
     attempts: number
     successes: number
     required: number

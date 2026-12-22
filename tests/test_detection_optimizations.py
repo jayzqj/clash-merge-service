@@ -18,6 +18,7 @@ from app.config import Config, DEFAULTS
 from app.fetcher import FetchError
 from app.merge import dedup_key
 from app.mihomo_yaml import dump_mihomo
+from app.progress import RunProgress
 from app.purity import MihomoChecker, SELECTOR_GROUP
 
 
@@ -151,6 +152,105 @@ class DetectionTests(unittest.TestCase):
         for name, expected in (("ok", [3]), ("rescued", [0, 2]), ("failed", [1, 1])):
             targets = checker.connection_samples[name]["connectivity_targets"]
             self.assertEqual([target["successes"] for target in targets], expected)
+
+    def test_automatic_retest_restarts_failed_nodes_and_keeps_votes_separate(self):
+        self.config.data.update(purity_workers=1, connectivity_batch_size=10, connectivity_rounds=3,
+                                purity_delay_screen=True, connectivity_skip_keywords=["JP4"])
+        nodes = self.nodes[:5]
+        progress = RunProgress()
+        self.checker.progress = progress.update
+        starts = []
+
+        def start(worker, shard):
+            worker.proc = Mock()
+            worker.proc.poll.return_value = None
+            starts.append(([p["name"] for p in shard], worker.cfg.connectivity_batch_size))
+            return True
+
+        # JP1 has one vote per target. JP2 has zero. JP3 never reaches a majority.
+        fallback = {"JP1": iter([9, None, None]), "JP2": iter([None] * 3), "JP3": iter([9, None, None])}
+        retest = {"JP1": iter([12, None, 20]), "JP2": iter([None] * 3 + [30, 20, 40]),
+                  "JP3": iter([9, None, None] * 2)}
+
+        def probe(worker, node, url, timeout):
+            samples = fallback if worker.cfg.data["purity_delay_screen"] else retest
+            return next(samples[node["name"]])
+
+        with patch.object(MihomoChecker, "start", start), patch("app.purity.stop_process"), \
+                patch("app.purity.STOPPING.wait", return_value=False), \
+                patch.object(MihomoChecker, "_batch_once", side_effect=[
+                    {"JP0": 8, "JP1": 9, "JP3": 9}, {"JP0": 8}, {"JP0": 8}]), \
+                patch.object(MihomoChecker, "_probe_once", probe), \
+                patch.object(MihomoChecker, "confirm_http_success", return_value=set(retest)), \
+                patch.object(self.checker, "_score_connected") as score:
+            results = self.checker.check_all(nodes)
+        self.assertEqual(starts, [([p["name"] for p in nodes], 10), (["JP1", "JP2", "JP3"], 2)])
+        self.assertCountEqual([call.args[1]["name"] for call in score.call_args_list], ["JP0", "JP1", "JP2", "JP4"])
+        passed, zero, failed = [results[dedup_key(p)] for p in nodes[1:4]]
+        self.assertEqual((passed["delay_ms"], zero["delay_ms"]), (16, 30))
+        self.assertEqual([t["successes"] for t in passed["connectivity_targets"]], [1, 1, 2])
+        self.assertEqual([t.get("retest", False) for t in zero["connectivity_targets"]], [False, False, True, True])
+        self.assertEqual([t["successes"] for t in failed["connectivity_targets"]], [1, 1, 1, 1])
+        self.assertFalse(failed["connected"])
+        self.assertEqual((failed["connectivity_successes"], failed["connectivity_attempts"]), (1, 3))
+        self.assertEqual(self.checker.summary["connectivity_retested"], 3)
+        self.assertEqual(self.checker.summary["connectivity_recovered"], 2)
+        self.assertEqual(progress.completed_nodes, len(nodes))
+        self.assertEqual(progress.total, progress.done)
+        self.assertEqual(progress.samples, 36)
+
+    def test_backend_retests_once_on_last_front_after_failover(self):
+        self.config.data.update(purity_workers=1, connectivity_rounds=3, purity_delay_screen=True)
+        front, backup = self.nodes[:2]
+        backend = dict(self.nodes[2], type="http")
+        starts = []
+
+        def start(worker, shard):
+            worker.proc = Mock()
+            worker.proc.poll.return_value = None
+            starts.append((worker.check_front, worker.cfg.data["purity_delay_screen"]))
+            return True
+
+        progress = RunProgress()
+        self.checker.progress = progress.update
+        with patch.object(MihomoChecker, "start", start), patch("app.purity.stop_process"), \
+                patch("app.purity.STOPPING.wait", return_value=False), \
+                patch.object(MihomoChecker, "_batch_once", side_effect=[{"JP0": 9, "JP1": 20}] * 3 + [{}] * 12), \
+                patch.object(MihomoChecker, "_probe_once", return_value=30), \
+                patch.object(MihomoChecker, "confirm_http_success", return_value={"JP2"}), \
+                patch.object(self.checker, "_score_connected"):
+            results = self.checker.check_all([front, backup, backend])
+        self.assertEqual(starts, [(None, True), (front, True), (backup, True), (backup, False)])
+        self.assertEqual(results[dedup_key(backend)]["front_key"], dedup_key(backup))
+        self.assertTrue(results[dedup_key(backend)]["connected"])
+        self.assertEqual(self.checker.summary["connectivity_recovered"], 1)
+        self.assertEqual(progress.completed_nodes, 3)
+        self.assertEqual(progress.done, progress.total)
+
+    def test_early_finish_excludes_pending_retests_and_keeps_completed_nodes(self):
+        self.config.data.update(purity_workers=1, connectivity_rounds=3, purity_delay_screen=True)
+        passed, pending = self.nodes[:2]
+        progress = RunProgress()
+        self.checker.progress = progress.update
+        self.checker.finish_requested = progress.finish_requested
+
+        def start(worker, shard):
+            worker.proc = Mock()
+            worker.proc.poll.return_value = None
+            if not worker.cfg.data["purity_delay_screen"]:
+                self.assertEqual(shard, [pending])
+                self.assertTrue(progress.request_finish(progress.run_id))
+            return True
+
+        with patch.object(MihomoChecker, "start", start), patch("app.purity.stop_process"), \
+                patch("app.purity.STOPPING.wait", return_value=False), \
+                patch.object(MihomoChecker, "_batch_once", return_value={"JP0": 7}), \
+                patch.object(MihomoChecker, "_probe_once", return_value=None), \
+                patch.object(self.checker, "_score_connected"):
+            results = self.checker.check_all([passed, pending])
+        self.assertEqual(set(results), {dedup_key(passed)})
+        self.assertEqual(progress.completed_nodes, 1)
+        self.assertEqual(self.checker.summary["connectivity_retested"], 0)
 
     def test_failed_stage_does_not_replace_publication(self):
         self.output.write_bytes(b"previous")

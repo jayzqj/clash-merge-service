@@ -97,6 +97,8 @@ const groups = computed(() => {
       ['IPv6 出口节点', result.ipv6_named],
       ['实际批次', !exitOnly && result.purity_delay_screen ? `共 ${field('connectivity_batches')} 批（含链路重试） · 最大一批 ${field('connectivity_batch_max')} 个` : null],
       ['批量请求异常', !exitOnly && result.purity_delay_screen ? `${field('connectivity_batch_errors')} 次` : null],
+      ['淘汰前自动复测', !exitOnly && result.purity_delay_screen && result.connectivity_retested != null
+        ? `共 ${result.connectivity_retested} 个 · 恢复连通 ${field('connectivity_recovered')} 个` : null],
       ['直连各次成功数', result.connectivity_direct_successes?.length ? `${result.connectivity_direct_successes.join(' / ')}（每次 ${result.connectivity_direct_sampled} 个，不含豁免和后置链路）` : null],
       ['连通性', exitOnly ? null : result.connectivity_passed == null ? result.kind !== 'reapply' && result.ok ? '此记录没有独立连通性结果' : null : `通过 ${result.connectivity_passed} / ${field('connectivity_total')} · 排除 ${field('connectivity_excluded')}`],
       ['出口预验证排除', result.exit_precheck_rejected],

@@ -91,7 +91,7 @@ const modes = [
         <p class="mt-1">不测指定地址的成功率和延迟。开启去重时优先保留有效响应更多、复核更快的节点。</p>
       </div>
       <OptionRow v-if="draft.connectivity_enabled" v-model="draft.purity_delay_screen" name="purity_delay_screen" label="批量检测连通性">
-        开启后每个检测进程分批采样，关闭后逐个检测。两种方式都要求多数采样通过。
+        开启后分批采样，失败节点会在淘汰前降低并发逐个复测一轮。每轮独立判断，同一目标须通过多数采样。
       </OptionRow>
       <div v-if="draft.connectivity_enabled" class="fields">
         <label class="field wide">测试地址

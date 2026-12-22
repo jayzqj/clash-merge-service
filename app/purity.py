@@ -51,6 +51,7 @@ INFO_TIMEOUT = 30
 DELAY_URL = "https://cp.cloudflare.com/generate_204"
 FALLBACK_URL = "https://www.gstatic.com/generate_204"
 MAX_EXIT_LANES = 4
+RETEST_BATCH_SIZE = 2
 MAX_FRONT_CANDIDATES = 8
 RACKNERD_PROTOCOL_PRIORITY = {"tuic": 0, "anytls": 1, "hysteria2": 2, "vless": 3}
 
@@ -999,8 +1000,13 @@ class MihomoChecker:
             futures = [pool.submit(run, channel) for channel in checker.exit_lanes]
             return {key: record for future in as_completed(futures) for key, record in future.result().items()}
 
-    def _check_shard(self, shard, worker_id, front=None, stage=None, *, synchronize=True):
-        checker = MihomoChecker(self.cfg, worker_id=worker_id)
+    def _check_shard(self, shard, worker_id, front=None, stage=None, *, synchronize=True, retest=False):
+        cfg = self.cfg
+        if retest:
+            # Use individual delay requests in a fresh core, with fewer in flight.
+            cfg = Config(dict(cfg.data, purity_delay_screen=False,
+                              connectivity_batch_size=min(RETEST_BATCH_SIZE, cfg.connectivity_batch_size)), cfg.path)
+        checker = MihomoChecker(cfg, worker_id=worker_id)
         checker.purity_cooldown = self.purity_cooldown
         checker.score_cache = self.score_cache
         checker.attr_store = self.attr_store
@@ -1039,7 +1045,7 @@ class MihomoChecker:
             passed = {}
             sampled = 0
             processed = 0
-            batch_size = self.cfg.connectivity_batch_size
+            batch_size = cfg.connectivity_batch_size
             score_units = self._score_units()
 
             def probe_batch(offset):
@@ -1089,7 +1095,9 @@ class MihomoChecker:
                 else:
                     rec["connectivity_error"] = f"连通性 {rec.get('connectivity_successes', 0)}/{rec.get('connectivity_attempts', 0)} 次通过，未达到严格多数"
                 results[dedup_key(p)] = rec
-                self.progress(units=score_units, nodes=int(front is None or connected),
+                # A failed direct node only finishes after its final sample round.
+                complete = connected or (front is None and (retest or not self._needs_retest(rec)))
+                self.progress(units=score_units, nodes=int(complete),
                               phase="节点评分" if score_units and connected and not rec.get("exit_precheck_rejected") else None)
             log.info("worker %d: connectivity passed %d/%d, skipped %d; front=%s", worker_id,
                      len(passed), sampled, len(skipped), front.get("name") if front else "direct")
@@ -1102,17 +1110,17 @@ class MihomoChecker:
                 self._workers.pop(worker_id, None)
             checker.stop()
 
-    def _run_stage(self, proxies, front=None):
+    def _run_stage(self, proxies, front=None, *, retest=False):
         if not proxies:
             return {}
         workers = max(1, min(self.cfg.purity_workers, len(proxies)))
         if workers == 1:
-            return self._check_shard(proxies, 0, front)
+            return self._check_shard(proxies, 0, front, retest=retest)
         stage = threading.Barrier(workers)
         results = {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
             try:
-                futures = [pool.submit(self._check_shard, shard, worker_id, front, stage)
+                futures = [pool.submit(self._check_shard, shard, worker_id, front, stage, retest=retest)
                            for worker_id, shard in enumerate(_shard(proxies, workers))]
                 for future in as_completed(futures):
                     results.update(future.result())
@@ -1120,6 +1128,35 @@ class MihomoChecker:
                 stage.abort()
                 raise
         return results
+
+    def _needs_retest(self, record):
+        return (not self.exit_only and self.cfg.data.get("purity_delay_screen", True)
+                and not record.get("connected") and bool(record.get("connectivity_targets")))
+
+    def _retest_failed(self, proxies, results, units, front=None):
+        """Retry once after the batch workers have stopped. Each target votes independently."""
+        failed = {}
+        for proxy in proxies:
+            key = dedup_key(proxy)
+            if self._needs_retest(results.get(key, {})):
+                failed[key] = proxy
+        if not failed:
+            return 0
+        # Unfinished retries follow the usual early-finish path, like pending backend checks.
+        initial = {key: results.pop(key)["connectivity_targets"] for key in failed}
+        if self._sampling_stopped():
+            return 0
+        self.progress(add_total=len(failed) * units, phase="淘汰前自动复测")
+        checked = self._run_stage(list(failed.values()), front, retest=True)
+        for key, record in checked.items():
+            targets = record["connectivity_targets"]
+            for target in targets:
+                target["retest"] = True
+            record["connectivity_targets"] = initial[key] + targets
+        results.update(checked)
+        recovered = sum(record["connected"] for record in checked.values())
+        log.info("connectivity retest: passed %d/%d, chained=%s", recovered, len(checked), front is not None)
+        return len(checked)
 
     def _check_backends(self, backends, candidates, units):
         def attempt(pending, fronts, worker_id=None, stage=None):
@@ -1240,6 +1277,7 @@ class MihomoChecker:
         if direct:
             with self.timings.measure("direct"):
                 results.update(self._run_stage(direct))
+                self._retest_failed(direct, results, units)
         if self.cancel_requested.is_set():
             return {}
         if self.exit_history is not None and (direct or excluded):
@@ -1309,6 +1347,9 @@ class MihomoChecker:
         if backends and candidates and not self.finish_requested.is_set():
             with self.timings.measure("chain"):
                 checked, pending, attempts, fronts_tried = self._check_backends(backends, candidates, units)
+                # Only retry after exhausting front failover, on the last tested chain.
+                attempts += self._retest_failed(pending, checked, units, candidates[-1])
+                pending = [p for p in pending if not checked.get(dedup_key(p), {}).get("connected")]
             results.update(checked)
         self.summary.update(backend_attempts=attempts, backend_fronts_tried=fronts_tried)
         if self.cancel_requested.is_set():
@@ -1325,6 +1366,10 @@ class MihomoChecker:
             results.setdefault(dedup_key(p), {"connected": False, "connectivity_attempts": 0,
                                "connectivity_error": "本轮没有测通的前置节点，无法验证后置链路",
                                "measured": False, "score": None, "attempts": 0})
+        retested = [record for record in results.values()
+                    if any(target.get("retest") for target in record.get("connectivity_targets", []))]
+        self.summary.update(connectivity_retested=len(retested),
+                            connectivity_recovered=sum(record["connected"] for record in retested))
         self.summary["purity_backfilled"] = self._backfill_purity(results)
         self.summary['exit_history_skipped'] = sum(bool(record.get('exit_history_skipped')) for record in results.values())
         self.summary['exit_early_conflicts'] = sum(bool(record.get('exit_early_conflict')) for record in results.values())

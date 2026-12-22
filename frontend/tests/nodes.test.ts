@@ -227,7 +227,14 @@ describe('#nodes 节点与出口工作区', () => {
       if (url.startsWith('/api/runs')) return json(sampleRuns)
       if (url.startsWith('/api/nodes?')) return json({ ...sampleNodes, items })
       if (url === retestUrl) return new Promise<Response>(resolve => { finish = resolve })
-      return json({ ...sampleDetail, probe: { ...sampleDetail.probe, connected: false, delay_ms: null, successes: 0 } })
+      const targets = [
+        { host: 'cp.cloudflare.com', successes: 1, attempts: 3, required: 2, failures: {} },
+        { host: 'www.gstatic.com', successes: 1, attempts: 3, required: 2, failures: {} }
+      ]
+      return json({ ...sampleDetail, probe: {
+        ...sampleDetail.probe, connected: false, delay_ms: null, successes: 1,
+        targets: [...targets, ...targets.map(target => ({ ...target, retest: true }))]
+      } })
     })
     const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
     await flushPromises()
@@ -247,6 +254,8 @@ describe('#nodes 节点与出口工作区', () => {
     expect(buttons.slice(1).map(button => button.text())).toEqual(['重测 493 ms', '重测 493 ms'])
     expect(buttons[1].attributes('title')).toContain('www.gstatic.com 3/3')
     expect(wrapper.text()).toContain('批次连通性检测')
+    expect(wrapper.text()).toContain('自动复测 · cp.cloudflare.com')
+    expect(wrapper.text()).toContain('自动复测 · www.gstatic.com')
     expect(wrapper.text()).toContain('未连通')
     request.mockResolvedValueOnce(json({ detail: '重测繁忙' }, 429))
     await buttons[2].trigger('click')

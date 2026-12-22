@@ -859,6 +859,7 @@ describe('配置视图', () => {
     status.value = { ...idle(), last_run: {
       ok: true, started_at: '08:00', purity_delay_screen: true, purity_workers: 4,
       connectivity_batch_size: 35, connectivity_batches: 11, connectivity_batch_max: 33, connectivity_batch_errors: 2,
+      connectivity_retested: 12, connectivity_recovered: 3,
       exit_lookup_total: 18, exit_trace_success: 12, exit_ipsb_success: 4, exit_lookup_failed: 2,
       exit_missing_ip: 1, exit_missing_country: 1,
       exit_error_groups: [{ reason: 'Trace Timeout / ip.sb HTTP 403', count: 2 }], exit_error_nodes: 2,
@@ -868,6 +869,7 @@ describe('配置视图', () => {
     expect(wrapper.text()).toContain('每进程每批最多 35 个 · 4 个并行进程')
     expect(wrapper.text()).toContain('共 11 批（含链路重试） · 最大一批 33 个')
     expect(wrapper.text()).toContain('批量请求异常2 次')
+    expect(wrapper.text()).toContain('淘汰前自动复测共 12 个 · 恢复连通 3 个')
     expect(wrapper.text()).toContain('ip.sb 补回4')
     expect(wrapper.text()).toContain('取得 IP 但缺少地区1')
     expect(wrapper.text()).toContain('Trace Timeout / ip.sb HTTP 403')
@@ -875,6 +877,7 @@ describe('配置视图', () => {
     status.value = { ...idle(), last_run: { ok: true, started_at: '09:00' } }
     await nextTick()
     expect(wrapper.text()).not.toContain('实际批次')
+    expect(wrapper.text()).not.toContain('淘汰前自动复测')
     expect(wrapper.text()).not.toContain('ip.sb 补回')
   })
 

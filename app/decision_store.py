@@ -176,6 +176,8 @@ _METRIC_KEYS = (
     "connectivity_total",
     "connectivity_passed",
     "connectivity_excluded",
+    "connectivity_retested",
+    "connectivity_recovered",
     "connectivity_kept",
     "fixed_exit_excluded",
     "fixed_exit_kept",
