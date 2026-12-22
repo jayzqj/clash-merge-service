@@ -24,15 +24,17 @@ from app.decision_store import (
     query_nodes,
     telemetry_path,
 )
-from app.merge import config_id as proxy_id, dedup_key
+from app.merge import config_id as proxy_id
 from app.pipeline import GUARD_MIN_PREVIOUS, GUARD_MIN_RATIO, _published_proxy_count
 from app.score_cache import normalized_ip
+from app.v2rayn import UnsupportedNode, share_link
 
 log = logging.getLogger(__name__)
 
 
 def _protocol_fields(cfg, node):
-    # Only fields covered by the decision digest can be verified across runs.
+    # Name and dialer-proxy are outside the digest. Keep the snapshot's
+    # chain reference and use the selected decision's display name.
     if node["decision_role"] == "winner":
         doc = yaml.load(Path(cfg.output_path).read_bytes(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         proxies = doc["proxies"]
@@ -42,7 +44,7 @@ def _protocol_fields(cfg, node):
         proxies = (row["proxy"] for row in rows)
     for proxy in proxies:
         if proxy_id(proxy) == node["config_id"]:
-            return json.loads(dedup_key(proxy))
+            return dict(proxy, name=node["display_name"] or proxy.get("name"))
     return None
 
 
@@ -163,6 +165,7 @@ def create_nodes_router(
     def api_node_protocol(
         config_id: str,
         run_id: str = Query(..., min_length=1, max_length=64),
+        format: Literal["json", "link"] = "json",
         _user: str = Depends(check_auth),
     ):
         detail = api_node_detail(config_id, run_id, _user)
@@ -174,6 +177,15 @@ def create_nodes_router(
             raise HTTPException(503, "读取协议配置失败，请稍后重试") from None
         if fields is None:
             raise HTTPException(404, "当前快照中已找不到与该批次完全匹配的节点配置")
+        if format == "link":
+            try:
+                return {"link": share_link(fields)}
+            except UnsupportedNode as exc:
+                if str(exc) == "chain":
+                    raise HTTPException(422, "此节点依赖前置代理，请复制 JSON 并保留对应的前置配置") from None
+                raise HTTPException(422, "协议链接无法完整表达此配置，请复制 JSON") from None
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                raise HTTPException(422, "节点参数有误，无法生成协议链接，请复制 JSON 核对") from None
         return fields
 
     @router.post("/api/run/finish-preview")

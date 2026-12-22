@@ -92,6 +92,13 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
             client.auth = (web.ADMIN_USER, "pw123")
             response = client.post(url)
             self.assertEqual(response.json()["uuid"], SECRET_UUID)
+            self.assertEqual(response.json()["name"], "JP")
+            link = client.post(url + "&format=link").json()["link"]
+            self.assertTrue(link.startswith(f"vless://{SECRET_UUID}@jp.example.com:443?"))
+            self.assertTrue(link.endswith("#JP"))
+            snapshot.write_text(json.dumps({"rows": [{"proxy": dict(node, **{"dialer-proxy": "front"})}]}))
+            self.assertEqual(client.post(url).json()["dialer-proxy"], "front")
+            self.assertEqual(client.post(url + "&format=link").status_code, 422)
             self.assertEqual(response.headers["cache-control"], "no-store")
             snapshot.write_text(json.dumps({"rows": [{"proxy": other}]}))
             self.assertEqual(client.post(url).status_code, 404)

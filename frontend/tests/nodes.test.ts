@@ -212,6 +212,23 @@ describe('#nodes 节点与出口工作区', () => {
     vi.restoreAllMocks()
   })
 
+  it('收起时可直接复制完整 JSON 和协议链接', async () => {
+    const node = { name: 'JP', type: 'vless', uuid: 'sample-id', port: 443, tls: true, 'ws-opts': { path: '/test' } }
+    const link = 'vless://sample-id@example.org:443?type=ws&path=%2Ftest#JP'
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    request.mockImplementation((url: string) => json(url.endsWith('&format=link') ? { link } : node))
+    const wrapper = mount(NodeProtocol, { props: { runId: 'run1', configId: 'node1' } })
+    const buttons = wrapper.findAll('button')
+    await buttons.find(button => button.text() === '复制 JSON')!.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(JSON.stringify(node, null, 2))
+    await buttons.find(button => button.text() === '复制协议链接')!.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenLastCalledWith(link)
+    expect(wrapper.text()).not.toContain(node.uuid)
+  })
+
   it('按需查看协议参数，收起后移除认证信息', async () => {
     request.mockImplementation(() => json({ uuid: 'sample-id', tls: false, 'ws-opts': { path: '/test' } }))
     const wrapper = mount(NodeProtocol, { props: { runId: 'run1', configId: 'node1' } })
