@@ -28,7 +28,7 @@ import ipaddress
 import json
 import re
 
-from app.names import country_allowed, country_from_name, resolved_country
+from app.names import country_allowed, country_from_name, initial_country_decision, resolved_country
 
 IP_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _NUMERIC_LABEL = re.compile(r"(?:0x[0-9a-f]*|[0-9]+)")
@@ -204,15 +204,15 @@ def merge_proxies(sources: list[tuple[str, list[dict]]],
     for source_id, proxies in sources:
         for p in proxies:
             stats["total_in"] += 1
-            country = country_from_name(str(p.get("name", "")))
-            if country is None:
-                stats["country_unknown"] += 1
-            elif included_countries and country not in included_countries:
+            allowed, country = initial_country_decision(str(p.get("name", "")), included_countries)
+            if not allowed:
                 stats["country_excluded"] += 1
                 stats["initial_rejections"]["地区初筛"].append(str(p.get('name', '')))
                 if review is not None:
                     review.add('地区初筛', p)
                 continue
+            if country is None:
+                stats["country_unknown"] += 1
             if source_id not in trusted and internal_server(str(p.get("server", ""))):
                 stats["internal_server_excluded"] += 1
                 stats["initial_rejections"]["内网地址"].append(str(p.get('name', '')))

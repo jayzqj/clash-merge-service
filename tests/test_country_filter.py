@@ -14,8 +14,16 @@ from app.config import Config, DEFAULTS
 from app.fetcher import FetchError
 from app.ippure import CF_SCORE_METHOD
 from app.merge import dedup_key, merge_proxies
-from app.names import CC_TO_CN, country_from_name, flag_for_cc, has_country_flag, normalize_name
-from app.purity import MihomoChecker
+from app.names import (
+    CC_TO_CN,
+    countries_in_name,
+    country_from_name,
+    flag_for_cc,
+    has_country_flag,
+    initial_country_decision,
+    normalize_name,
+)
+from app.purity import MihomoChecker, build_mihomo_config
 
 
 def node(name, port, protocol="vless"):
@@ -73,6 +81,79 @@ class CountryNames(unittest.TestCase):
         self.assertEqual(country_from_name(normalize_name("未标注", "MO")), "MO")
         self.assertFalse(has_country_flag(normalize_name("未知", "ZZ")))
         self.assertFalse(has_country_flag("🇯🇵🇸🇬"))
+
+    def test_mainland_fallback_and_tight_code_boundaries(self):
+        for name, expected in (
+            ("大陆优化 SG01", "SG"),
+            ("大陆直连 Tokyo", "JP"),
+            ("中国大陆优化 SG01", "SG"),
+            ("中国大陆 深圳", "CN"),
+            ("中國大陸", "CN"),
+            ("大陆 深圳", "CN"),
+            ("No.1 专线", None),
+            ("NO.1 专线", None),
+            ("5th 专线", None),
+            ("My-VIP-01", None),
+            ("ID:1024", None),
+            ("ID#8", None),
+            ("ID=42", None),
+            ("Built-in", None),
+            ("VIP (in)", None),
+            ("Try it", None),
+            ("at 100M", None),
+            ("[no01]", "NO"),
+            ("[in01]", "IN"),
+            ("jp01", "JP"),
+            ("NO-01", "NO"),
+            ("ID-01", "ID"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(country_from_name(name), expected)
+        self.assertEqual(normalize_name("大陆 深圳"), "🇨🇳 中国大陆 深圳")
+        self.assertEqual(normalize_name("中國大陸 深圳"), "🇨🇳 中国大陆 深圳")
+
+    def test_multi_country_and_directional_initial_country_decision(self):
+        self.assertEqual(countries_in_name("🇭🇰->🇺🇸 家宽落地"), ["HK", "US"])
+        self.assertEqual(countries_in_name("HK -> US"), ["HK", "US"])
+        self.assertEqual(countries_in_name("港美专线"), ["HK", "US"])
+        self.assertEqual(countries_in_name("沪日 IEPL"), ["CN", "JP"])
+        self.assertEqual(countries_in_name("大陆优化 SG01"), ["SG"])
+        self.assertEqual(countries_in_name("中国移动 日本"), ["JP"])
+        self.assertEqual(countries_in_name("大陆 -> SG01"), ["CN", "SG"])
+
+        # Multi-country / transit routes overlapping included countries are kept for exit verification.
+        self.assertEqual(initial_country_decision("🇭🇰->🇺🇸 家宽落地", {"US"}), (True, None))
+        self.assertEqual(initial_country_decision("HK -> US", {"US"}), (True, None))
+        self.assertEqual(initial_country_decision("港美专线", {"US"}), (True, None))
+        self.assertEqual(initial_country_decision("沪日 IEPL", {"JP"}), (True, None))
+        self.assertEqual(initial_country_decision("HK -> 家宽落地", {"US"}), (True, None))
+
+        # Single matching country stays directly tagged; unrelated routes are still rejected.
+        self.assertEqual(initial_country_decision("大陆优化 SG01", {"SG"}), (True, "SG"))
+        self.assertEqual(initial_country_decision("大陆直连 Tokyo", {"JP"}), (True, "JP"))
+        self.assertEqual(initial_country_decision("🇬🇧->🇩🇪", {"US"}), (False, "GB"))
+        self.assertEqual(initial_country_decision("香港", {"US"}), (False, "HK"))
+        self.assertEqual(initial_country_decision("港美专线", {"JP"}), (False, "HK"))
+
+        # Unrestricted included set keeps country_from_name result.
+        self.assertEqual(initial_country_decision("🇭🇰->🇺🇸 家宽落地", set()), (True, "HK"))
+
+        # Verify merge_proxies keeps transit/false-positive-prone nodes without early rejection.
+        nodes = [
+            node("大陆优化 SG01", 1),
+            node("🇭🇰->🇺🇸 家宽落地", 2),
+            node("港美专线", 3),
+            node("No.1 专线", 4),
+            node("5th 专线", 5),
+            node("Built-in", 6),
+            node("🇬🇧->🇩🇪", 7),
+            node("香港", 8),
+        ]
+        merged, stats = merge_proxies([("fixture", nodes)], included_countries={"US", "SG"})
+        self.assertEqual([n["port"] for n in merged], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(stats["country_excluded"], 2)
+        self.assertEqual(stats["country_unknown"], 5)
+        self.assertEqual(stats["country_kept"], 6)
 
 
 class CountryOutput(unittest.IsolatedAsyncioTestCase):
@@ -311,6 +392,53 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(record["score"])
         self.assertEqual(record["country"], "JP")
         self.assertEqual(record["attr_status"], "partial")
+
+    def test_domain_backend_uses_original_key_before_ipv4_preference(self):
+        backend = dict(node("出口", 443), server="gateway.invalid")
+        keys = {dedup_key(backend)}
+        with self.assertRaisesRegex(ValueError, "前置"):
+            build_mihomo_config([backend], None, 1, 2, backend_keys=keys)
+        doc = build_mihomo_config([backend], "入口", 1, 2, backend_keys=keys)
+        self.assertEqual(doc["proxies"][0]["ip-version"], "ipv4-prefer")
+        self.assertEqual(doc["proxies"][0]["dialer-proxy"], "入口")
+        self.assertEqual(keys, {dedup_key(backend)})
+
+    async def test_custom_and_source_backends_keep_only_their_measured_front(self):
+        self.cfg.data.update(backend_keywords=["住宅", "日本"], exit_dedup_enabled=True)
+        self.cfg.data["subscriptions"][1]["backend"] = True
+        front, loser = node("入口", 1), node("备用", 2)
+        custom = node("住宅", 3)
+        source = dict(node("出口", 4), server="gateway.invalid")
+        orphan = node("失效", 5)
+        self.fetch.side_effect = [[front, loser, custom, dict(source, name="别名")], [source, orphan]]
+        records = {}
+        for p, ip, target in [(front, 1, None), (loser, 1, None), (custom, 3, front),
+                              (source, 4, front), (orphan, 5, loser)]:
+            records[dedup_key(p)] = {
+                "connected": True, "measured": True, "country": "JP", "score": p["port"],
+                "fixed_exit": True, "exit_ip": f"8.8.8.{ip}", "delay_ms": p["port"] * 50,
+                "front_key": dedup_key(target) if target else None,
+            }
+        with patch.object(MihomoChecker, "check_all", return_value=records):
+            report = await pipeline.run_pipeline(self.cfg, self.state)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["chain_final_excluded"], 1)
+        doc = self.write.await_args.args[1]
+        nodes = {p["port"]: p for p in doc["proxies"]}
+        self.assertEqual(set(nodes), {1, 3, 4})
+        name = nodes[1]["name"]
+        self.assertIn("【本轮前置-2】", name)
+        self.assertNotIn("dialer-proxy", nodes[1])
+        for port in (3, 4):
+            self.assertEqual(nodes[port]["dialer-proxy"], name)
+        self.assertEqual(pipeline.published_fronts(doc, backend_keywords=(), backend_keys={
+            dedup_key(custom), dedup_key(source)}), [name])
+        Path(self.cfg.output_path).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+        reapplied = await pipeline.reapply_rules(self.cfg, self.state)
+        self.assertTrue(reapplied["ok"], reapplied)
+        updated = {p["port"]: p for p in self.write.await_args.args[1]["proxies"]}
+        for port in (3, 4):
+            self.assertEqual(updated[port]["dialer-proxy"], updated[1]["name"])
 
     async def test_renamed_keyword_exclusion_removes_dependent_backend(self):
         front, backend = node("入口", 1), node("JP-静态1", 2)

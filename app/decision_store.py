@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from app.fixed_exit import entry_route_group
 from app.merge import safe_config_summary
 
 log = logging.getLogger(__name__)
@@ -118,6 +119,7 @@ CREATE TABLE IF NOT EXISTS publish_decisions (
     attr_expires_at  TEXT,
     attr_error_reason TEXT,
     exit_group_key   TEXT,
+    entry_group_id   TEXT,
     decision_role    TEXT NOT NULL,
     standby_rank     INTEGER,
     winner_config_id TEXT,
@@ -326,6 +328,7 @@ def init_db(path: Path) -> sqlite3.Connection:
             ("attr_expires_at", "TEXT"),
             ("attr_error_reason", "TEXT"),
             ("network_source", "TEXT"),
+            ("entry_group_id", "TEXT"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE publish_decisions ADD COLUMN {col_name} {col_type}")
@@ -404,6 +407,8 @@ class DecisionRecorder:
         self.kind = kind
         self.mode = mode or getattr(cfg, "purity_attr_mode", "shadow")
         self.run_id = run_id or new_run_id()
+        # Only equality within this run is needed. Never persist the key.
+        self._entry_key = secrets.token_bytes(32)
         self.started_at = now_iso()
         self.policy = _sanitized_policy(getattr(cfg, "data", {}))
         self._disabled = False
@@ -449,6 +454,15 @@ class DecisionRecorder:
                 self.register_proxy(p, source_id=source_id, source_type=s_type,
                                     source_origin=s_origin, upstream_exit_ip=up_ip)
 
+    def _group_fields(self, proxy: dict, exit_group_key: str | None) -> dict:
+        group = entry_route_group(proxy).encode("utf-8")
+        entry_id = hashlib.blake2b(group, key=self._entry_key, digest_size=16).hexdigest()
+        if exit_group_key and exit_group_key.count("|") >= 2:
+            # entry_subnet keys also contain the raw network or domain.
+            protocol, exit_ip, _ = exit_group_key.split("|", 2)
+            exit_group_key = f"{protocol}|{exit_ip}|{entry_id}"
+        return {"entry_group_id": entry_id, "exit_group_key": exit_group_key}
+
     def record_rejection(self, proxy: dict, stage: str, reason: str = "", *,
                          record: dict | None = None, exit_group_key: str | None = None,
                          standby_rank: int | None = None, winner_config_id: str | None = None,
@@ -482,7 +496,7 @@ class DecisionRecorder:
             "attr_checked_at": rec.get("attr_checked_at"),
             "attr_expires_at": rec.get("attr_expires_at"),
             "attr_error_reason": str(rec.get("attr_error_reason"))[:128] if rec.get("attr_error_reason") else None,
-            "exit_group_key": exit_group_key,
+            **self._group_fields(proxy, exit_group_key),
             "decision_role": "standby" if stage == "exit_dedup" else "rejected",
             "standby_rank": standby_rank,
             "winner_config_id": winner_config_id,
@@ -605,7 +619,7 @@ class DecisionRecorder:
             "attr_checked_at": record.get("attr_checked_at"),
             "attr_expires_at": record.get("attr_expires_at"),
             "attr_error_reason": str(record.get("attr_error_reason"))[:128] if record.get("attr_error_reason") else None,
-            "exit_group_key": tm.get("exit_group_key"),
+            **self._group_fields(proxy, tm.get("exit_group_key")),
             "decision_role": "winner",
             "standby_rank": tm.get("standby_rank", 0),
             "winner_config_id": cid,
@@ -716,7 +730,7 @@ class DecisionRecorder:
                             purity_score, purity_source, attr_status,
                             is_residential, is_broadcast, asn, as_organization, network_source,
                             attr_checked_at, attr_expires_at, attr_error_reason,
-                            exit_group_key, decision_role, standby_rank,
+                            exit_group_key, entry_group_id, decision_role, standby_rank,
                             winner_config_id, reject_stage, reject_reason,
                             tie_break_basis, front_config_id, assigned_groups
                         ) VALUES (
@@ -725,7 +739,7 @@ class DecisionRecorder:
                             :purity_score, :purity_source, :attr_status,
                             :is_residential, :is_broadcast, :asn, :as_organization, :network_source,
                             :attr_checked_at, :attr_expires_at, :attr_error_reason,
-                            :exit_group_key, :decision_role, :standby_rank,
+                            :exit_group_key, :entry_group_id, :decision_role, :standby_rank,
                             :winner_config_id, :reject_stage, :reject_reason,
                             :tie_break_basis, :front_config_id, :assigned_groups
                         )""",

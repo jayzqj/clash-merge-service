@@ -22,15 +22,38 @@ def _quote(value) -> str:
     return quote(str(value), safe="")
 
 
+def _normalize_mport(value) -> str:
+    if isinstance(value, (list, tuple)):
+        raw = ",".join(str(part).strip() for part in value)
+    else:
+        raw = str(value).strip()
+    if not raw:
+        raise UnsupportedNode("invalid")
+    for part in raw.split(","):
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not all(b.isascii() and b.isdigit() for b in bounds):
+                raise UnsupportedNode("invalid")
+            start, end = int(bounds[0]), int(bounds[1])
+            if not 1 <= start <= end <= 65535:
+                raise UnsupportedNode("invalid")
+        else:
+            if not part.isascii() or not part.isdigit() or not 1 <= int(part) <= 65535:
+                raise UnsupportedNode("invalid")
+    return raw
+
+
 def _transport(node: dict) -> dict:
     network = node.get("network") or "tcp"
     query = {"type": network}
     if network == "ws":
         opts = node.get("ws-opts") or {}
         headers = opts.get("headers") or {}
-        if (set(opts) - {"path", "headers"}
+        if (set(opts) - {"path", "headers", "v2ray-http-upgrade"}
                 or any(key.lower() != "host" for key in headers)):
             raise UnsupportedNode("transport")
+        if opts.get("v2ray-http-upgrade"):
+            query["type"] = "httpupgrade"
         query["path"] = opts.get("path") or "/"
         query["host"] = next(iter(headers.values()), "")
     elif network == "grpc":
@@ -69,22 +92,34 @@ def share_link(node: dict) -> str:
     if protocol not in {"ss", "socks5", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls"}:
         raise UnsupportedNode("protocol")
     # These require settings that the selected share-link formats cannot carry.
+    smux = node.get("smux")
+    if smux is True or (isinstance(smux, dict) and bool(smux.get("enabled"))):
+        raise UnsupportedNode("options")
     if any(node.get(key) for key in (
-            "plugin", "smux", "packet-encoding", "ports", "port-range",
-            "ip-version", "interface-name", "routing-mark", "tfo",
+            "plugin", "interface-name", "routing-mark",
             "certificate", "private-key", "ech-opts")):
         raise UnsupportedNode("options")
+    mport_raw = node.get("ports") if node.get("ports") not in (None, "") else node.get("port-range")
+    if mport_raw not in (None, "") and protocol != "hysteria2":
+        raise UnsupportedNode("options")
+    mport = _normalize_mport(mport_raw) if (protocol == "hysteria2" and mport_raw not in (None, "")) else None
     if node.get("fingerprint") and protocol != "hysteria2":
         raise UnsupportedNode("tls")
     if node.get("reality-opts") and protocol != "vless":
         raise UnsupportedNode("tls")
     server = str(node["server"])
-    port = int(node["port"])
-    if not server or not 1 <= port <= 65535:
+    if not server:
         raise UnsupportedNode("invalid")
+    raw_port = node.get("port")
+    if raw_port is None and protocol == "hysteria2" and mport:
+        port = None
+    else:
+        port = int(node["port"])
+        if not 1 <= port <= 65535:
+            raise UnsupportedNode("invalid")
     if ":" in server and not server.startswith("["):
         server = f"[{server}]"
-    address = f"{server}:{port}"
+    address = f"{server}:{port}" if port is not None else server
     name = str(node.get("name") or protocol)
     query = {}
     if protocol == "ss":
@@ -131,6 +166,8 @@ def share_link(node: dict) -> str:
                                    ("fingerprint", "pinSHA256")):
                 if node.get(source):
                     query[target] = node[source]
+            if mport:
+                query["mport"] = mport
         elif protocol == "tuic":
             if (node.get("token") or node.get("disable-sni")
                     or node.get("reduce-rtt") or node.get("udp-relay-mode") not in (None, "native")):

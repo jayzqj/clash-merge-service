@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 UDP_TYPES = {"hysteria", "hysteria2", "tuic", "wireguard"}
 CURRENT_FRONT_KEYWORD = "本轮前置"
+DEFAULT_BACKEND_KEYWORDS: tuple[str, ...] = ("静态",)
 
 
 def front_group_from_ini(ini) -> str:
@@ -53,12 +54,25 @@ def is_http(proxy: dict) -> bool:
     return str(proxy.get("type", "")).lower() == "http"
 
 
-def is_static(proxy: dict) -> bool:
-    return "静态" in str(proxy.get("name", ""))
+def is_static(proxy: dict, keywords: tuple[str, ...] | list[str] = DEFAULT_BACKEND_KEYWORDS) -> bool:
+    name = str(proxy.get("name", "")).casefold()
+    return any(k.strip().casefold() in name for k in keywords if isinstance(k, str) and k.strip())
 
 
-def is_backend(proxy: dict) -> bool:
-    return is_http(proxy) or is_static(proxy)
+def is_backend(
+    proxy: dict,
+    keywords: tuple[str, ...] | list[str] = DEFAULT_BACKEND_KEYWORDS,
+    backend_keys: set[str] | frozenset[str] | None = None,
+) -> bool:
+    if proxy.get("_backend_source") is True:
+        return True
+    if is_http(proxy) or is_static(proxy, keywords):
+        return True
+    if backend_keys:
+        from app.merge import dedup_key
+        if dedup_key(proxy) in backend_keys:
+            return True
+    return False
 
 
 def is_udp(proxy: dict) -> bool:
@@ -66,12 +80,18 @@ def is_udp(proxy: dict) -> bool:
             or (proxy.get('type') == 'mieru' and str(proxy.get('transport', '')).upper() == 'UDP'))
 
 
-def inject_dialer(proxies: list[dict], front_group: str = FRONT_GROUP) -> dict:
+def inject_dialer(
+    proxies: list[dict],
+    front_group: str = FRONT_GROUP,
+    *,
+    backend_keywords: tuple[str, ...] | list[str] = DEFAULT_BACKEND_KEYWORDS,
+    backend_keys: set[str] | frozenset[str] | None = None,
+) -> dict:
     """Mutate proxy dicts in place. Returns counts."""
     stats = {"backend_total": 0, "backend_tcp_injected": 0,
              "backend_udp_no_dialer": 0, "front_or_ordinary": 0}
     for p in proxies:
-        if not is_backend(p):
+        if not is_backend(p, backend_keywords, backend_keys):
             stats["front_or_ordinary"] += 1
             p.pop("dialer-proxy", None)
             continue
@@ -85,7 +105,13 @@ def inject_dialer(proxies: list[dict], front_group: str = FRONT_GROUP) -> dict:
     return stats
 
 
-def fill_backend_groups(doc: dict, proxies: list[dict]) -> dict:
+def fill_backend_groups(
+    doc: dict,
+    proxies: list[dict],
+    *,
+    backend_keywords: tuple[str, ...] | list[str] = DEFAULT_BACKEND_KEYWORDS,
+    backend_keys: set[str] | frozenset[str] | None = None,
+) -> dict:
     """Replace the REJECT placeholder in backend groups with the
     backend node names. HTTP nodes belong exclusively to these groups
     regardless of their dialer configuration. A backend group is any group whose
@@ -94,7 +120,7 @@ def fill_backend_groups(doc: dict, proxies: list[dict]) -> dict:
     ``🎯 链式代理后置分组``) keeps working. Returns
     {group_name: member_count}."""
     http_names = {proxy["name"] for proxy in proxies if is_http(proxy)}
-    backend_names = [proxy["name"] for proxy in proxies if is_backend(proxy)]
+    backend_names = [proxy["name"] for proxy in proxies if is_backend(proxy, backend_keywords, backend_keys)]
     filled: dict[str, int] = {}
     groups = doc.setdefault("proxy-groups", [])
     if http_names and not any("后置分组" in group["name"] for group in groups):

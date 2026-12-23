@@ -304,10 +304,17 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
         chal = httpx.Response(403, request=httpx.Request("GET", checker.info_url),
                               headers={"cf-mitigated": "challenge"}, text="challenge")
         with patch.object(checker, "_select"), patch.object(checker, "_info_once", return_value=chal):
-            checker.check_one(p, exit_ip="1.1.1.55")
+            coordinator = ExitProbeCoordinator(None, None, cooldown=checker.purity_cooldown)
+            result = coordinator.probe_dual("1.1.1.55", lambda: checker.check_one(p, exit_ip="1.1.1.55"))
+        self.assertTrue(result.get("rate_limited"))
         rem = checker.purity_cooldown.remaining("1.1.1.55")
         self.assertIsNotNone(rem)
+        self.assertTrue(rem["rate_limited"])
         self.assertGreater(rem["seconds"], 0)
+
+        cooldown = checker.purity_cooldown
+        cooldown.failed("8.8.8.8", {"source": "评分接口", "status": 503, "retry_after": "30"})
+        self.assertFalse(cooldown.remaining("8.8.8.8")["rate_limited"])
 
     def test_10_final_7_dual_stack_relaxed_isolation(self):
         # P1 #1: relaxed mode with 1 IPv4 site + IPv6 samples prefers IPv4 and strips mismatched IPv6 attributes on verify()

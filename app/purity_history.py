@@ -28,6 +28,11 @@ def _key(proxy: dict) -> str:
     return hashlib.sha256(dedup_key(proxy).encode("utf-8")).hexdigest()
 
 
+def _rate_limited(record: dict) -> bool:
+    cooldown = record.get("score_cooldown") or {}
+    return bool(record.get("rate_limited") or cooldown.get("rate_limited"))
+
+
 def _valid_score(score) -> bool:
     return type(score) is int and 0 <= score <= 100
 
@@ -210,6 +215,7 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
             rec["score"] = None
             rec["score_source"] = "none"
         return results
+    purity_enabled = bool(cfg.data.get("purity_enabled", True))
     history = load_history(cfg)
     now = datetime.now(timezone.utc).isoformat()
     results = {k: dict(v) for k, v in purity.items()}
@@ -242,6 +248,16 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
             rec[source] = "history"
         else:
             rec["score"] = None
+            if (purity_enabled
+                    and rec.get("connected")
+                    and _rate_limited(rec)):
+                ipquery = rec.get("ipquery")
+                if (isinstance(ipquery, dict)
+                        and exit_ip
+                        and normalized_ip(ipquery.get("ip")) == exit_ip
+                        and _valid_score(ipquery.get("risk_score"))):
+                    rec["score"] = ipquery["risk_score"]
+                    rec[source] = "ipquery_fallback"
         if valid_score("score", cached.get("score")):
             if source_ids is not None:
                 cached["source_ids"] = source_ids.get(key, [])
@@ -264,13 +280,21 @@ def filter_by_purity(cfg, proxies: list[dict], purity: dict) -> tuple[list[dict]
     exit_only = getattr(cfg, "purity_attr_mode", cfg.data.get("purity_attr_mode", "shadow")) == "exit_only"
     enabled = bool(cfg.data.get("purity_filter_enabled", False)) and not exit_only
     threshold = cfg.data.get("purity_threshold", 15)
+    keep_rate_limited = bool(cfg.data.get("purity_keep_unscored_on_rate_limit", False))
     kept = proxies
+    rate_limit_kept = 0
     if enabled:
-        kept = [p for p in proxies
-                if (rec := purity.get(dedup_key(p), {})).get("connectivity_skipped")
-                or (_valid_score(rec.get("score")) and rec["score"] <= threshold)]
+        kept = []
+        for p in proxies:
+            rec = purity.get(dedup_key(p), {})
+            if rec.get("connectivity_skipped") or (_valid_score(rec.get("score")) and rec["score"] <= threshold):
+                kept.append(p)
+            elif keep_rate_limited and rec.get("score") is None and _rate_limited(rec):
+                kept.append(p)
+                rate_limit_kept += 1
     return kept, {"purity_filter_enabled": enabled,
                   "purity_threshold": threshold,
                   "purity_filter_input": len(proxies),
                   "purity_filter_kept": len(kept),
-                  "purity_filter_excluded": len(proxies) - len(kept)}
+                  "purity_filter_excluded": len(proxies) - len(kept),
+                  "purity_rate_limit_kept": rate_limit_kept}

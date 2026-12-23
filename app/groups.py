@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections import Counter
 
 from app.names import parse_score
-from app.dialer import CURRENT_FRONT_KEYWORD, is_backend, is_udp
+from app.dialer import CURRENT_FRONT_KEYWORD, DEFAULT_BACKEND_KEYWORDS, is_backend, is_udp
 
 GROUP_NAME = "🎯 纯净优选"
 THRESHOLD = 15
@@ -28,9 +28,15 @@ TEST_INTERVAL = 300
 TEST_TOLERANCE = 300
 
 
-def tested_fronts(proxies):
-    usage = Counter(p.get("dialer-proxy") for p in proxies if is_backend(p) and not is_udp(p))
-    return sorted((p["name"] for p in proxies if not is_backend(p) and p["name"] in usage),
+def front_usage(proxies, *, backend_keywords=DEFAULT_BACKEND_KEYWORDS, backend_keys=None):
+    return Counter(p.get("dialer-proxy") for p in proxies
+                   if is_backend(p, backend_keywords, backend_keys) and not is_udp(p))
+
+
+def tested_fronts(proxies, *, backend_keywords=DEFAULT_BACKEND_KEYWORDS, backend_keys=None):
+    usage = front_usage(proxies, backend_keywords=backend_keywords, backend_keys=backend_keys)
+    return sorted((p["name"] for p in proxies
+                   if p["name"] in usage and not is_backend(p, backend_keywords, backend_keys)),
                   key=lambda name: -usage[name])
 
 

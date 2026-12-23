@@ -122,8 +122,8 @@ def flag_for_cc(cc: str) -> str:
 
 _FLAG_TO_CC = {flag_for_cc(code): code for code in _COUNTRY_CODES}
 _LOCATION_CN = {
-    **CN_TO_CC,
-    "中國大陸": "CN", "大陆": "CN", "大陸": "CN", "澳门": "MO", "澳門": "MO",
+    **{cn: cc for cn, cc in CN_TO_CC.items() if cc != "CN"},
+    "澳门": "MO", "澳門": "MO",
     "美國": "US", "洛杉矶": "US", "洛杉磯": "US", "圣何塞": "US", "硅谷": "US",
     "纽约": "US", "西雅图": "US", "旧金山": "US", "芝加哥": "US", "达拉斯": "US",
     "韓國": "KR", "首尔": "KR", "首爾": "KR", "釜山": "KR",
@@ -152,8 +152,43 @@ _LOCATION_EN = {
 }
 _LOCATION_EN_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(_LOCATION_EN).replace(" ", "[ _-]")
                              + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
-_CODE_RX = re.compile(r"(?<![A-Z])(?:" + "|".join(code for code in CC_TO_CN if code != 'CN') + r")(?![A-Z])", re.ASCII | re.IGNORECASE)
-_MAINLAND_RX = re.compile(r"中国|中國|(?<![A-Z.])(?:CHINA|CN)(?![A-Z])", re.ASCII | re.IGNORECASE)
+_NON_CN_CODES = tuple(code for code in CC_TO_CN if code != "CN")
+_CODE_UPPER_PAT = (
+    r"(?<![A-Za-z0-9])(?!(?:NO(?=\.\d)|ID(?=\s*[:=#])))(?:"
+    + "|".join(_NON_CN_CODES)
+    + r")(?![A-Za-z])"
+)
+_CODE_LOWER_PAT = (
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(code.lower() for code in _NON_CN_CODES)
+    + r")(?=\d)"
+)
+_CODE_RX = re.compile(f"(?:{_CODE_UPPER_PAT}|{_CODE_LOWER_PAT})", re.ASCII)
+_MAINLAND_RX = re.compile(
+    r"中国大陆|中國大陸|大陆|大陸|中国|中國|(?<![A-Z.])(?:CHINA|CN)(?![A-Z])",
+    re.ASCII | re.IGNORECASE,
+)
+_ARROW_RX = re.compile(r"(?:->|=>|→|⇒)")
+_TRANSIT_ORIGIN_CC = {
+    "沪": "CN", "深": "CN", "广": "CN", "京": "CN", "苏": "CN",
+    "莞": "CN", "杭": "CN", "厦": "CN", "粤": "CN", "浙": "CN", "闽": "CN", "中": "CN",
+    "港": "HK", "台": "TW", "日": "JP", "韩": "KR", "韓": "KR",
+    "新": "SG", "狮": "SG", "獅": "SG", "美": "US", "英": "GB",
+    "德": "DE", "法": "FR",
+}
+_TRANSIT_TARGET_CC = {
+    "港": "HK", "台": "TW", "日": "JP", "韩": "KR", "韓": "KR",
+    "新": "SG", "狮": "SG", "獅": "SG", "美": "US", "英": "GB",
+    "德": "DE", "法": "FR", "俄": "RU",
+}
+_TRANSIT_PAIR_RX = re.compile(
+    f"([{''.join(_TRANSIT_ORIGIN_CC)}])"
+    r"(?:\s*(?:->|=>|→|⇒)\s*)?"
+    f"([{''.join(_TRANSIT_TARGET_CC)}])"
+    r"(?=$|[^A-Za-z\u4e00-\u9fff]|(?:IEPL|IPLC|BGP|CN2|GIA|VIP|PRO|MAX|PLUS|"
+    r"专线|专線|直连|直連|中转|中轉|落地|优化|優化|线路|線路|入口|出口|节点|節點|家宽|家寬|原生|拉|线|線))",
+    re.IGNORECASE,
+)
 
 
 def has_country_flag(name: str) -> bool:
@@ -181,8 +216,109 @@ def country_from_name(name: str) -> str | None:
     return 'CN' if _MAINLAND_RX.search(name) else None
 
 
+def countries_in_name(name: str) -> list[str]:
+    """Extract all distinct valid country codes mentioned in a node name."""
+    text = str(name or "")
+    found: list[tuple[int, str]] = []
+    covered: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(start < c_end and end > c_start for c_start, c_end in covered)
+
+    for m in _FLAG_RX.finditer(text):
+        code = _FLAG_TO_CC.get(m.group())
+        if code:
+            found.append((m.start(), code))
+
+    stripped = strip_score_prefix(text)
+    static = _STATIC_RX.match(stripped)
+    if static and static[1] in _COUNTRY_CODES:
+        offset = len(text) - len(stripped)
+        found.append((offset, static[1]))
+        covered.append((offset, offset + 2))
+
+    cn_masked = list(text)
+    for m in _LOCATION_CN_RX.finditer(text):
+        found.append((m.start(), _LOCATION_CN[m.group()]))
+        covered.append((m.start(), m.end()))
+        for idx in range(m.start(), m.end()):
+            cn_masked[idx] = " "
+
+    for m in _LOCATION_EN_RX.finditer(text):
+        key = m.group().upper().replace("-", " ").replace("_", " ")
+        found.append((m.start(), _LOCATION_EN[key]))
+        covered.append((m.start(), m.end()))
+
+    for m in _CODE_RX.finditer(text):
+        if not _overlaps(m.start(), m.end()):
+            found.append((m.start(), m.group().upper()))
+            covered.append((m.start(), m.end()))
+
+    mainland_matches = list(_MAINLAND_RX.finditer(text))
+    for m in mainland_matches:
+        for idx in range(m.start(), m.end()):
+            cn_masked[idx] = " "
+
+    masked_text = "".join(cn_masked)
+    for m in _TRANSIT_PAIR_RX.finditer(masked_text):
+        cc1 = _TRANSIT_ORIGIN_CC[m.group(1)]
+        cc2 = _TRANSIT_TARGET_CC[m.group(2)]
+        if cc1 != cc2:
+            found.append((m.start(1), cc1))
+            found.append((m.start(2), cc2))
+
+    if mainland_matches:
+        has_overseas = any(cc != "CN" for _, cc in found)
+        if not has_overseas or _ARROW_RX.search(text):
+            for m in mainland_matches:
+                found.append((m.start(), "CN"))
+
+    found.sort(key=lambda item: item[0])
+    result: list[str] = []
+    for _, cc in found:
+        if cc not in result:
+            result.append(cc)
+    return result
+
+
+def initial_country_decision(
+    name: str,
+    included: set[str] | frozenset[str],
+) -> tuple[bool, str | None]:
+    """Decide whether a node passes pre-probe country screening.
+
+    Returns ``(allowed, country_tag)``. Multi-country or directional transit
+    names that may exit in an included country are kept with ``country_tag=None``
+    so exit probing decides their real country instead of dropping them early.
+    """
+    text = str(name or "")
+    primary = country_from_name(text)
+    if not included:
+        return True, primary
+    codes = countries_in_name(text)
+    has_arrow = bool(_ARROW_RX.search(text))
+    unrecognized_arrow_target = False
+    if has_arrow:
+        segments = _ARROW_RX.split(text)
+        if not countries_in_name(segments[-1]):
+            unrecognized_arrow_target = True
+    if not codes:
+        return True, None
+    if len(codes) == 1 and not unrecognized_arrow_target:
+        code = codes[0]
+        if code in included:
+            return True, primary or code
+        return False, primary or code
+    if unrecognized_arrow_target or any(code in included for code in codes):
+        return True, None
+    return False, primary or codes[0]
+
+
 def resolved_country(name: str, record: dict) -> str | None:
-    return valid_country_code(record.get("country")) or country_from_name(name)
+    country = valid_country_code(record.get("country"))
+    if country or record.get("requires_exit_country"):
+        return country
+    return country_from_name(name)
 
 
 def country_allowed(code: str | None, included: set[str] | frozenset[str]) -> bool:

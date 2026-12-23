@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,10 +12,10 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app import web
-from app.attribute_filter import ATTRIBUTE_GROUP_NAME, add_attribute_group, filter_by_attributes
+from app.attribute_filter import ATTRIBUTE_GROUP_NAME, add_attribute_group, filter_by_attributes, preview_policy_diff
 from app.attribute_store import ExitAttributeStore
 from app.config import Config, DEFAULTS
-from app.decision_store import DecisionRecorder
+from app.decision_store import DecisionRecorder, init_db, telemetry_path
 from app.ippure_parser import parse_ippure_dual
 from app.merge import dedup_key
 from app.pipeline import ServiceState
@@ -158,6 +160,80 @@ class AttributeAndPolicyApiTests(unittest.TestCase):
             self.assertEqual(cl["cleared_attributes"], 1)
             after = client.get("/api/exit-attributes").json()
             self.assertEqual(after["total"], 2)
+
+    def test_preview_uses_exact_entry_groups_and_handles_legacy_database(self):
+        rec = DecisionRecorder(self.cfg, kind="full")
+        self.cfg.data["attribute_filter_enabled"] = False
+        for exit_ip, servers in (
+            ("1.1.1.1", ["8.8.4.1", "8.8.4.2", "8.8.8.1"]),
+            ("1.0.0.1", ["2001:db8:1::1", "2001:db8:1::2", "2001:db8:2::1"]),
+        ):
+            record = {"exit_ip": exit_ip, "score": 5}
+            for rank, server in enumerate(servers):
+                proxy = {"name": f"{exit_ip}-{rank}", "type": "vless", "server": server, "port": 443}
+                if rank == 0:
+                    key = "vless|1.1.1.1|v4:8.8.4.0/24" if server == "8.8.4.1" else None
+                    rec.record_winner(proxy, record, tie_meta={"exit_group_key": key})
+                else:
+                    rec.record_rejection(proxy, "exit_dedup", record=record, standby_rank=rank)
+        rec.flush({"total_in": 6, "proxies_out": 2}, ok=True)
+        db = telemetry_path(self.cfg.path)
+        subnet = {"exit_dedup_mode": "entry_subnet"}
+        for draft in (subnet, {"exit_dedup_max_per_exit": 2}):
+            result = preview_policy_diff(db, self.cfg, draft)
+            self.assertCountEqual(result["added_nodes"], ["1.1.1.1-2", "1.0.0.1-2"])
+            self.assertIsNone(result["guard_warning"])
+        with closing(sqlite3.connect(db)) as conn:
+            ids = conn.execute("SELECT DISTINCT entry_group_id FROM publish_decisions").fetchall()
+            self.assertEqual(len(ids), 4)
+            for (entry_id,) in ids:
+                self.assertRegex(entry_id, r"^[0-9a-f]{32}$")
+            key, entry_id = conn.execute(
+                "SELECT exit_group_key, entry_group_id FROM publish_decisions WHERE exit_group_key IS NOT NULL"
+            ).fetchone()
+            self.assertEqual(key, f"vless|1.1.1.1|{entry_id}")
+            conn.execute("ALTER TABLE publish_decisions DROP COLUMN entry_group_id")
+        self.assertIn("入口分组", preview_policy_diff(db, self.cfg, subnet)["guard_warning"])
+        with closing(init_db(db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM publish_decisions").fetchone()[0], 6)
+            conn.execute("UPDATE publish_decisions SET exit_group_key = 'vless|' || exit_ip || '|v4:8.8.4.0/24'")
+            conn.commit()
+        legacy = preview_policy_diff(db, self.cfg, subnet)
+        self.assertEqual(legacy["projected_published_count"], 2)
+        self.assertIsNone(legacy["guard_warning"])
+
+    def test_preview_policy_diff_supports_exit_dedup_mode_and_max_per_exit(self):
+        rec = DecisionRecorder(self.cfg, kind="full", mode="dual_track")
+        p_a1 = {"name": "🇺🇸 A1", "type": "vless", "server": "gz1.airport-a.com", "port": 443}
+        p_a2 = {"name": "🇺🇸 A2", "type": "vless", "server": "gz2.airport-a.com", "port": 444}
+        p_b1 = {"name": "🇺🇸 B1", "type": "vless", "server": "hk1.airport-b.com", "port": 445}
+        base_meta = {"exit_ip": "1.1.1.10", "fixed_exit": True, "country": "US",
+                     "score": 8, "attr_status": "valid", "is_residential": True, "is_broadcast": False}
+        rec.record_winner(p_a1, base_meta, assigned_groups=["🎯 纯净优选"],
+                          tie_meta={"exit_group_key": "vless|1.1.1.10", "standby_rank": 0})
+        rec.record_rejection(p_a2, "exit_dedup", "同出口同协议重复", record=base_meta,
+                             exit_group_key="vless|1.1.1.10", standby_rank=1)
+        rec.record_rejection(p_b1, "exit_dedup", "同出口同协议重复", record=base_meta,
+                             exit_group_key="vless|1.1.1.10", standby_rank=2)
+        rec.flush({"total_in": 3, "proxies_out": 1}, ok=True)
+
+        db = telemetry_path(self.cfg.path)
+        pv_default = preview_policy_diff(db, self.cfg, {})
+        self.assertEqual(pv_default["current_published_count"], 1)
+        self.assertEqual(pv_default["projected_published_count"], 1)
+        self.assertEqual(pv_default["added_nodes"], [])
+
+        pv_subnet = preview_policy_diff(db, self.cfg, {"exit_dedup_mode": "entry_subnet"})
+        self.assertEqual(pv_subnet["projected_published_count"], 2)
+        self.assertEqual(pv_subnet["added_nodes"], ["🇺🇸 B1"])
+
+        pv_multi = preview_policy_diff(db, self.cfg, {
+            "exit_dedup_mode": "exit_protocol",
+            "exit_dedup_max_per_exit": 2,
+        })
+        self.assertEqual(pv_multi["projected_published_count"], 2)
+        # Prioritizes distinct entry_route_group (B1 over A2).
+        self.assertEqual(pv_multi["added_nodes"], ["🇺🇸 B1"])
 
 
 if __name__ == "__main__":

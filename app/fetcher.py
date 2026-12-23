@@ -17,13 +17,24 @@ never in the WeChat notification.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
+import json
+import logging
+import math
+import os
 import re
+import secrets
 import socket
+import ssl
+import time
+from pathlib import Path
 
 import httpx
 import yaml
-from app.node_links import is_node_source, extract_node_source
+from app.node_links import is_node_source, extract_node_source, parse_clash_nodes
+
+log = logging.getLogger(__name__)
 
 # httpx must NOT read proxy settings from the environment implicitly:
 # this dev VM's NO_PROXY contains bracketed IPv6 entries that httpx
@@ -33,8 +44,6 @@ from app.node_links import is_node_source, extract_node_source
 # VM's egress proxy MITMs TLS with a CA that lives in /etc/ssl/certs
 # (hatch-egress-ca.pem), so certifi-based verification fails here.
 # The system store also verifies real public certs on the VPS.
-import os
-import ssl
 
 # Redirects (review item 18): subscription short links ("/s/xxx") answer
 # 301/302, and httpx does not follow redirects by default. Follow at most
@@ -59,6 +68,15 @@ MAX_NODES_PER_SOURCE = 5000
 # 0 disables the check.
 MIN_NODES_PER_SUBSCRIPTION = 5
 _CHUNK = 64 * 1024
+
+PRIMARY_SUBSCRIPTION_UA = "clash-verge/v2.5.10 (clash.meta; mihomo/1.19.15)"
+FALLBACK_SUBSCRIPTION_UAS = ("v2rayN/7.10",)
+
+DEFAULT_SOURCE_CACHE_TTL_HOURS = 48.0
+DEFAULT_RULE_CACHE_TTL_HOURS = 168.0
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429})
+_UA_FALLBACK_HTTP_STATUSES = frozenset({400, 403})
+_INVALID_SUBSCRIPTION_STATUSES = frozenset({401, 403, 404, 410})
 
 
 def internal_host(host: str) -> bool:
@@ -94,7 +112,7 @@ async def ensure_external(url: httpx.URL) -> None:
     ``_fetch`` records why."""
     host = url.host
     if internal_host(host):
-        raise FetchError("fetch", "拒绝请求：目标是本机或内网地址")
+        raise FetchError("fetch", "拒绝请求：目标是本机或内网地址", kind="security")
     try:
         ipaddress.ip_address(host.strip("[]"))
         return  # already a literal, internal_host checked it
@@ -104,10 +122,10 @@ async def ensure_external(url: httpx.URL) -> None:
         infos = await asyncio.get_running_loop().getaddrinfo(host, url.port or (443 if url.scheme == "https" else 80),
                                                              type=socket.SOCK_STREAM)
     except OSError:
-        raise FetchError("fetch", "拒绝请求：无法解析目标域名") from None
+        raise FetchError("fetch", "拒绝请求：无法解析目标域名", kind="security") from None
     for info in infos:
         if _internal_ip(info[4][0]):
-            raise FetchError("fetch", "拒绝请求：目标域名解析到本机或内网地址")
+            raise FetchError("fetch", "拒绝请求：目标域名解析到本机或内网地址", kind="security")
 
 
 async def check_redirect(response: httpx.Response) -> None:
@@ -119,13 +137,13 @@ async def check_redirect(response: httpx.Response) -> None:
     try:
         target = source.join(response.headers["location"])
     except Exception:  # noqa: BLE001 - malformed Location header
-        raise FetchError("fetch", "拒绝跳转：跳转地址无效") from None
+        raise FetchError("fetch", "拒绝跳转：跳转地址无效", kind="security") from None
     if target.scheme not in ("http", "https"):
-        raise FetchError("fetch", "拒绝跳转：跳转地址不是 http/https")
+        raise FetchError("fetch", "拒绝跳转：跳转地址不是 http/https", kind="security")
     if source.scheme == "https" and target.scheme != "https":
-        raise FetchError("fetch", "拒绝跳转：https 地址跳转到了 http 明文地址")
+        raise FetchError("fetch", "拒绝跳转：https 地址跳转到了 http 明文地址", kind="security")
     if internal_host(target.host) and not internal_host(source.host):
-        raise FetchError("fetch", "拒绝跳转：跳转目标是本机或内网地址")
+        raise FetchError("fetch", "拒绝跳转：跳转目标是本机或内网地址", kind="security")
     # Resolve the redirect target too (defeats names like 127.0.0.1.nip.io),
     # unless this request goes through a proxy (the proxy owns DNS and the
     # service never sees the IP) or the source itself is local (a local
@@ -149,6 +167,21 @@ def _client(timeout: float, proxy=None, transport=None) -> httpx.AsyncClient:
     return client
 
 
+def _ttl_hours(cfg, key: str, default: float) -> float:
+    if cfg is None:
+        return default
+    raw = cfg.data.get(key, default)
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(0.0, value)
+
+
 def make_client(timeout: float = 60.0, cfg=None) -> httpx.AsyncClient:
     proxy = (cfg.data.get("fetch_proxy_url") if cfg else None) or None
     if proxy is None:
@@ -160,6 +193,16 @@ def make_client(timeout: float = 60.0, cfg=None) -> httpx.AsyncClient:
     client.merge_max_bytes = response_limit(cfg)
     client.merge_min_nodes = min_nodes(cfg)
     client.merge_ssrf_check = proxy is None
+    cfg_path = getattr(cfg, "path", None) if cfg is not None else None
+    client.merge_cache_root = Path(cfg_path).parent / "data" if cfg_path else None
+    client.merge_source_cache_ttl_hours = _ttl_hours(
+        cfg, "source_cache_ttl_hours", DEFAULT_SOURCE_CACHE_TTL_HOURS
+    )
+    client.merge_rule_cache_ttl_hours = _ttl_hours(
+        cfg, "rule_cache_ttl_hours", DEFAULT_RULE_CACHE_TTL_HOURS
+    )
+    client.merge_cache_fallbacks = []
+    client.merge_ua_fallbacks = set()
     return client
 
 
@@ -185,14 +228,194 @@ PLAIN_TEXT_ERROR_MARKERS = (
 
 
 class FetchError(Exception):
-    def __init__(self, step: str, reason: str):
+    def __init__(self, step: str, reason: str, *, kind: str = "", http_status: int | None = None):
         super().__init__(f"{step}: {reason}")
         self.step = step
         self.reason = reason
+        self.kind = kind
+        self.http_status = http_status
 
 
 def _too_large(limit: int) -> FetchError:
-    return FetchError("fetch", f"响应超过 {limit // (1024 * 1024)} MB 上限，已中断下载")
+    return FetchError("fetch", f"响应超过 {limit // (1024 * 1024)} MB 上限，已中断下载", kind="size_limit")
+
+
+def _is_transient_status(status: int) -> bool:
+    return status in _TRANSIENT_HTTP_STATUSES or 500 <= status <= 599
+
+
+def _classify_error(exc: Exception) -> tuple[str, int | None]:
+    cause = exc
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return "security", None
+        seen.add(id(cause))
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(exc, FetchError):
+        return exc.kind, exc.http_status
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return ("transient" if _is_transient_status(status) else "http_status"), status
+    if isinstance(exc, httpx.TransportError):
+        return "transient", None
+    if isinstance(exc, httpx.TooManyRedirects):
+        return "redirect", None
+    return "http_error", None
+
+
+def is_transient_error(exc: Exception) -> bool:
+    """True only for upstream network/timeout or HTTP 408/429/5xx failures.
+    Never True for SSRF/redirect blocks, response-size caps, or 400/401/403/404/410."""
+    return _classify_error(exc)[0] == "transient"
+
+
+def _should_try_ua_fallback(exc: Exception) -> bool:
+    kind, status = _classify_error(exc)
+    if kind == "http_status" and status in _UA_FALLBACK_HTTP_STATUSES:
+        return True
+    return kind in ("parse", "min_nodes")
+
+
+def url_cache_hash(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def _safe_cache_kind(kind: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (kind or "text").strip()).strip("_")
+    return cleaned or "text"
+
+
+def _client_ttl_hours(client: httpx.AsyncClient, attr: str, default: float) -> float:
+    raw = getattr(client, attr, default)
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(0.0, value)
+
+
+def source_cache_ttl_hours(client: httpx.AsyncClient) -> float:
+    return _client_ttl_hours(client, "merge_source_cache_ttl_hours", DEFAULT_SOURCE_CACHE_TTL_HOURS)
+
+
+def rule_cache_ttl_hours(client: httpx.AsyncClient) -> float:
+    return _client_ttl_hours(client, "merge_rule_cache_ttl_hours", DEFAULT_RULE_CACHE_TTL_HOURS)
+
+
+def _source_cache_path(client: httpx.AsyncClient, url: str) -> Path | None:
+    root = getattr(client, "merge_cache_root", None)
+    if not root:
+        return None
+    return Path(root) / "source-cache" / f"{url_cache_hash(url)}.json"
+
+
+def rule_cache_path(client: httpx.AsyncClient, cache_kind: str, url: str,
+                    ext: str = "txt") -> Path | None:
+    root = getattr(client, "merge_cache_root", None)
+    if not root:
+        return None
+    safe_kind = _safe_cache_kind(cache_kind)
+    return Path(root) / "rule-cache" / f"{safe_kind}-{url_cache_hash(url)}.{ext}"
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def record_cache_fallback(client: httpx.AsyncClient, label: str) -> None:
+    fallbacks = getattr(client, "merge_cache_fallbacks", None)
+    if isinstance(fallbacks, list):
+        fallbacks.append(label)
+    elif fallbacks is None:
+        try:
+            client.merge_cache_fallbacks = [label]
+        except AttributeError:
+            pass
+
+
+def _record_ua_fallback(client: httpx.AsyncClient, url: str) -> None:
+    fallbacks = getattr(client, "merge_ua_fallbacks", None)
+    if isinstance(fallbacks, set):
+        fallbacks.add(url)
+    elif fallbacks is None:
+        try:
+            client.merge_ua_fallbacks = {url}
+        except AttributeError:
+            pass
+
+
+def _save_source_cache(client: httpx.AsyncClient, url: str, nodes: list[dict]) -> None:
+    path = _source_cache_path(client, url)
+    if path is None or source_cache_ttl_hours(client) <= 0:
+        return
+    try:
+        payload = json.dumps({"saved_at": time.time(), "nodes": nodes}, ensure_ascii=False)
+        atomic_write_text(path, payload)
+    except (OSError, TypeError, ValueError) as exc:
+        log.warning("source cache write failed for %s: %s", path.name, type(exc).__name__)
+
+
+def _invalidate_source_cache(client: httpx.AsyncClient, url: str) -> None:
+    path = _source_cache_path(client, url)
+    if path is not None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("source cache invalidation failed for %s: %s", path.name, type(exc).__name__)
+
+
+def _load_source_cache(client: httpx.AsyncClient, url: str, minimum: int) -> list[dict] | None:
+    path = _source_cache_path(client, url)
+    ttl = source_cache_ttl_hours(client)
+    if path is None or ttl <= 0 or not path.is_file():
+        return None
+    try:
+        limit = getattr(client, "merge_max_bytes", MAX_RESPONSE_BYTES)
+        if path.stat().st_size > limit:
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    saved_at = raw.get("saved_at")
+    if isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)):
+        return None
+    now = time.time()
+    if not now - ttl * 3600 <= saved_at <= now:
+        return None
+    nodes = raw.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    if len(nodes) < minimum or len(nodes) > MAX_NODES_PER_SOURCE:
+        return None
+    try:
+        return parse_clash_nodes(json.dumps(nodes))
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return None
 
 
 async def read_body(client: httpx.AsyncClient, url: str, *, timeout: float,
@@ -229,13 +452,13 @@ async def read_body(client: httpx.AsyncClient, url: str, *, timeout: float,
 
 def _check_node_count(nodes: list[dict]) -> list[dict]:
     if len(nodes) > MAX_NODES_PER_SOURCE:
-        raise FetchError("fetch", f"节点数 {len(nodes)} 超过单个订阅源上限 {MAX_NODES_PER_SOURCE}")
+        raise FetchError("fetch", f"节点数 {len(nodes)} 超过单个订阅源上限 {MAX_NODES_PER_SOURCE}", kind="too_many_nodes")
     return nodes
 
 
 def _check_min_nodes(nodes: list[dict], minimum: int = MIN_NODES_PER_SUBSCRIPTION) -> list[dict]:
     if len(nodes) < minimum:
-        raise FetchError("fetch", f"节点数 {len(nodes)} 少于 {minimum} 个，记为失败")
+        raise FetchError("fetch", f"节点数 {len(nodes)} 少于 {minimum} 个，记为失败", kind="min_nodes")
     return nodes
 
 
@@ -246,10 +469,10 @@ def _describe(exc: Exception) -> str:
 def _parse_proxies(text: str) -> list[dict]:
     data = yaml.safe_load(text)
     if not isinstance(data, dict):
-        raise FetchError("fetch", "response is not a YAML mapping")
+        raise FetchError("fetch", "response is not a YAML mapping", kind="parse")
     proxies = data.get("proxies")
     if not isinstance(proxies, list) or not proxies:
-        raise FetchError("fetch", "parsed YAML has no proxies (0 nodes)")
+        raise FetchError("fetch", "parsed YAML has no proxies (0 nodes)", kind="parse")
     good = []
     for p in proxies:
         if not isinstance(p, dict):
@@ -258,7 +481,7 @@ def _parse_proxies(text: str) -> list[dict]:
             continue
         good.append(p)
     if not good:
-        raise FetchError("fetch", "proxies present but none have name/server/port")
+        raise FetchError("fetch", "proxies present but none have name/server/port", kind="parse")
     return good
 
 
@@ -266,30 +489,92 @@ def parse_subscription_body(content: bytes) -> list[dict]:
     """Use the same format extraction for downloaded and pasted nodes."""
     text = content.decode("utf-8-sig", errors="replace")
     if not text:
-        raise FetchError("fetch", "empty response body")
+        raise FetchError("fetch", "empty response body", kind="parse")
     for marker in PLAIN_TEXT_ERROR_MARKERS:
         if marker in text[:500]:
-            raise FetchError("fetch", f"provider error text in body ({marker!r})")
+            raise FetchError("fetch", f"provider error text in body ({marker!r})", kind="parse")
     try:
         return extract_node_source(text)[0]
     except ValueError as exc:
-        raise FetchError("fetch", str(exc)) from None
+        raise FetchError("fetch", str(exc), kind="parse") from None
 
 
-async def fetch_subscription(url: str, client: httpx.AsyncClient,
-                            timeout: float = 60.0) -> list[dict]:
+async def fetch_subscription(
+    url: str,
+    client: httpx.AsyncClient,
+    timeout: float = 60.0,
+    *,
+    sub_id: str | None = None,
+    min_nodes_override: int | None = None,
+    allow_cache_fallback: bool = False,
+) -> list[dict]:
     if is_node_source(url):
         try:
             nodes = _check_node_count(extract_node_source(url)[0])
         except ValueError as exc:
-            raise FetchError("fetch", str(exc)) from None
+            raise FetchError("fetch", str(exc), kind="parse") from None
         if hasattr(client, "merge_routes"):
             client.merge_routes[url] = "local"
         return nodes
-    minimum = getattr(client, "merge_min_nodes", MIN_NODES_PER_SUBSCRIPTION)
-    return await _fetch(url, client, timeout,
-                        lambda body: _check_min_nodes(_check_node_count(parse_subscription_body(body)), minimum),
-                        {"User-Agent": "clash-verge/v2.0"})
+    if (min_nodes_override is not None
+            and not isinstance(min_nodes_override, bool)
+            and isinstance(min_nodes_override, int)
+            and min_nodes_override >= 0):
+        minimum = min_nodes_override
+    else:
+        minimum = getattr(client, "merge_min_nodes", MIN_NODES_PER_SUBSCRIPTION)
+
+    def parse(body: bytes) -> list[dict]:
+        return _check_min_nodes(_check_node_count(parse_subscription_body(body)), minimum)
+
+    try:
+        nodes = await _fetch(url, client, timeout, parse, {"User-Agent": PRIMARY_SUBSCRIPTION_UA})
+        _save_source_cache(client, url, nodes)
+        return nodes
+    except FetchError as first_exc:
+        invalid = first_exc.http_status in _INVALID_SUBSCRIPTION_STATUSES
+        if _should_try_ua_fallback(first_exc):
+            for fallback_ua in FALLBACK_SUBSCRIPTION_UAS:
+                try:
+                    nodes = await _fetch(url, client, timeout, parse, {"User-Agent": fallback_ua})
+                except FetchError as fb_exc:
+                    if fb_exc.http_status in (401, 404, 410):
+                        _invalidate_source_cache(client, url)
+                        raise
+                    if fb_exc.kind in ("security", "size_limit"):
+                        raise
+                    invalid |= fb_exc.http_status == 403
+                    continue
+                _record_ua_fallback(client, url)
+                _save_source_cache(client, url, nodes)
+                return nodes
+        if invalid:
+            _invalidate_source_cache(client, url)
+            raise
+        if allow_cache_fallback and is_transient_error(first_exc):
+            cached = _load_source_cache(client, url, minimum)
+            if cached is not None:
+                if hasattr(client, "merge_routes"):
+                    client.merge_routes[url] = "cache-fallback"
+                record_cache_fallback(client, sub_id or url_cache_hash(url)[:8])
+                return cached
+        raise
+
+
+def _combine_error_classification(first: Exception, second: Exception) -> tuple[str, int | None]:
+    k1, s1 = _classify_error(first)
+    k2, s2 = _classify_error(second)
+    if "security" in (k1, k2):
+        return "security", None
+    if "size_limit" in (k1, k2):
+        return "size_limit", None
+    if k1 == "transient" and k2 == "transient":
+        return "transient", s2 or s1
+    if k1 == "transient":
+        return k2, s2
+    if k2 == "transient":
+        return k1, s1
+    return k2, s2
 
 
 async def _fetch(url, client, timeout, parse, headers=None):
@@ -302,7 +587,7 @@ async def _fetch(url, client, timeout, parse, headers=None):
                                           headers=headers, limit=limit)
                 break
             except httpx.HTTPError as exc:
-                transient = isinstance(exc, httpx.TransportError) or (
+                transient = (isinstance(exc, httpx.TransportError) and is_transient_error(exc)) or (
                     isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (502, 503, 504))
                 if retry or not transient:
                     raise
@@ -314,7 +599,10 @@ async def _fetch(url, client, timeout, parse, headers=None):
     try:
         return await attempt(client, getattr(client, "merge_route", "direct"))
     except (httpx.HTTPError, FetchError) as first:
-        if getattr(client, "merge_direct_fallback", False):
+        first_kind, first_status = _classify_error(first)
+        if isinstance(first, FetchError) and first_kind in ("security", "size_limit"):
+            raise first
+        if first_kind != "security" and getattr(client, "merge_direct_fallback", False):
             try:
                 async with _client(timeout) as direct:
                     # Inherit the SSRF-check setting from the primary
@@ -324,13 +612,68 @@ async def _fetch(url, client, timeout, parse, headers=None):
                     direct.merge_ssrf_check = getattr(client, "merge_ssrf_check", direct.merge_ssrf_check)
                     return await attempt(direct, "direct-fallback")
             except (httpx.HTTPError, FetchError) as second:
-                raise FetchError("fetch", f"代理和直连均失败：{_describe(first)} / {_describe(second)}") from second
+                kind, status = _combine_error_classification(first, second)
+                raise FetchError(
+                    "fetch",
+                    f"代理和直连均失败：{_describe(first)} / {_describe(second)}",
+                    kind=kind,
+                    http_status=status,
+                ) from second
         if isinstance(first, FetchError):
             raise
-        status = first.response.status_code if isinstance(first, httpx.HTTPStatusError) else None
-        raise FetchError("fetch", f"{type(first).__name__}" + (f" HTTP {status}" if status else "")) from first
+        raise FetchError(
+            "fetch",
+            f"{type(first).__name__}" + (f" HTTP {first_status}" if first_status else ""),
+            kind=first_kind,
+            http_status=first_status,
+        ) from first
 
 
 async def fetch_text(url: str, client: httpx.AsyncClient,
                      timeout: float = 30.0) -> str:
     return await _fetch(url, client, timeout, lambda body: body.decode("utf-8-sig"))
+
+
+async def fetch_text_cached(
+    url: str,
+    client: httpx.AsyncClient,
+    *,
+    cache_kind: str = "text",
+    timeout: float = 30.0,
+    allow_cache_fallback: bool = False,
+    validator=None,
+) -> tuple[str, bool]:
+    safe_kind = _safe_cache_kind(cache_kind)
+    def validate(text: str) -> None:
+        if safe_kind == "ini":
+            from app.converter import parse_ini, validate_remote_ini
+
+            validate_remote_ini(text)
+            if validator is parse_ini:
+                return
+        if validator is not None:
+            validator(text)
+
+    path = rule_cache_path(client, safe_kind, url, ext="txt")
+    ttl = rule_cache_ttl_hours(client)
+    try:
+        text = await fetch_text(url, client, timeout=timeout)
+    except (FetchError, httpx.HTTPError) as exc:
+        if allow_cache_fallback and is_transient_error(exc) and path is not None and ttl > 0 and path.is_file():
+            try:
+                age = time.time() - path.stat().st_mtime
+                if age <= ttl * 3600:
+                    cached = path.read_text(encoding="utf-8")
+                    validate(cached)
+                    record_cache_fallback(client, safe_kind)
+                    return cached, True
+            except Exception:  # noqa: BLE001 - invalid/unreadable cache falls through
+                pass
+        raise
+    validate(text)
+    if path is not None and ttl > 0:
+        try:
+            atomic_write_text(path, text)
+        except OSError as exc:
+            log.warning("rule cache write failed for %s: %s", path.name, type(exc).__name__)
+    return text, False

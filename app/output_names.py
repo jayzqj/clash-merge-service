@@ -4,11 +4,11 @@ import ipaddress
 import logging
 import re
 import socket
-from collections import Counter
 from app.fetcher import FetchError
 from app.fixed_exit import public_ip
 from app.merge import dedup_key, expected_ip
-from app.dialer import is_backend, is_udp
+from app.dialer import DEFAULT_BACKEND_KEYWORDS
+from app.groups import front_usage
 from app.names import EXIT_MARKER_RX, SCORE_PREFIX, mark_rotation, strip_front_marker
 
 log = logging.getLogger(__name__)
@@ -25,7 +25,7 @@ def ipv4(value):
         return None
 
 
-async def append_ipv4_names(doc, records):
+async def append_ipv4_names(doc, records, *, backend_keywords=DEFAULT_BACKEND_KEYWORDS, backend_keys=None):
     semaphore = asyncio.Semaphore(8)
     cache = {}
 
@@ -56,7 +56,7 @@ async def append_ipv4_names(doc, records):
         return await cache[host]
 
     nodes = doc.get("proxies", [])
-    front_counts = Counter(p.get("dialer-proxy") for p in nodes if is_backend(p) and not is_udp(p))
+    front_counts = front_usage(nodes, backend_keywords=backend_keywords, backend_keys=backend_keys)
     old_names = [p["name"] for p in nodes]
     if len(set(old_names)) != len(old_names):
         # Earlier steps guarantee unique names. If that ever breaks, the

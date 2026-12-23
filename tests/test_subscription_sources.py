@@ -184,6 +184,54 @@ class SubscriptionSourceApiTests(unittest.TestCase):
             self.assertEqual(self.cfg.path.read_bytes(), before)
         self.start.assert_not_called()
 
+    def test_save_engine_settings_and_validate_before_writing(self):
+        settings = {
+            'backend_keywords': [], 'dynamic_exit_ttl_days': 0,
+            'source_cache_ttl_hours': 0, 'rule_cache_ttl_hours': 720,
+            'exit_dedup_mode': 'entry_subnet', 'exit_dedup_max_per_exit': 10,
+            'purity_keep_unscored_on_rate_limit': True, 'check_dns_enabled': False,
+            'shuffle_test_order': False,
+        }
+        response = self.client.put('/api/config', json={**settings, 'run_now': False})
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = Config.load(self.cfg.path).data
+        self.assertEqual({key: saved[key] for key in settings}, settings)
+        before = self.cfg.path.read_bytes()
+        for invalid in ({'backend_keywords': [' ']}, {'dynamic_exit_ttl_days': 366},
+                        {'source_cache_ttl_hours': False}, {'rule_cache_ttl_hours': -1},
+                        {'exit_dedup_max_per_exit': 11}, {'exit_dedup_mode': 'invalid'},
+                        {'check_dns_enabled': 0}):
+            response = self.client.put('/api/config', json=invalid)
+            self.assertEqual(response.status_code, 400, invalid)
+            self.assertEqual(self.cfg.path.read_bytes(), before)
+        self.start.assert_not_called()
+
+    def test_subscription_options_batch_patch_and_reset(self):
+        response = self.client.post('/api/subscriptions', json={
+            'url': '\n'.join(URLS[:2]), 'min_nodes': 5000, 'backend': True})
+        self.assertEqual(response.status_code, 200, response.text)
+        first, second = Config.load(self.cfg.path).subscriptions[1:]
+        for source in (first, second):
+            self.assertEqual(source['min_nodes'], 5000)
+            self.assertIs(source['backend'], True)
+        path = '/api/subscriptions/' + first['id']
+        response = self.client.patch(path, json={'min_nodes': 0, 'backend': False})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.start.assert_called_once()
+        self.client.patch(path, json={'name': 'renamed'})
+        saved = Config.load(self.cfg.path).subscriptions[1]
+        self.assertEqual(saved['min_nodes'], 0)
+        self.assertIs(saved['backend'], False)
+        before = self.cfg.path.read_bytes()
+        for invalid in ({'min_nodes': True}, {'min_nodes': -1}, {'min_nodes': 5001},
+                        {'min_nodes': '1'}, {'backend': 0}, {'backend': 'false'}):
+            self.assertEqual(self.client.patch(path, json=invalid).status_code, 400, invalid)
+            self.assertEqual(self.cfg.path.read_bytes(), before)
+        self.client.patch(path, json={'min_nodes': None, 'backend': None})
+        reset = Config.load(self.cfg.path).subscriptions[1]
+        self.assertNotIn('min_nodes', reset)
+        self.assertNotIn('backend', reset)
+
     def test_source_is_unique_despite_name_status_or_surrounding_whitespace(self):
         self.cfg.subscriptions[0].update(name='原名称', enabled=False)
         self.cfg.save()

@@ -88,10 +88,20 @@ def _retest_chain(cfg, detail):
     for item in found.values():
         if reason := restriction(item):
             raise HTTPException(422, f"{reason}，无法重测")
-    needs_front = is_backend(proxy) and not is_udp(proxy)
-    if (front_id and not front) or needs_front != bool(front):
+    # A recorded chain survives changes to source settings and display names.
+    if front_id:
+        if not front or front_id == node["config_id"] or is_udp(proxy):
+            raise HTTPException(409, "无法还原该节点的前置链路，请重新执行整轮检测")
+        return proxy, front
+    sources = detail.get("sources") or []
+    source_ids = {source.get("source_id") for source in sources if source.get("source_id")}
+    by_source = any(s.get("id") in source_ids and s.get("backend") is True for s in cfg.subscriptions)
+    aliases = [s["alias_name"] for s in sources if s.get("alias_name")]
+    by_name = any(is_backend(dict(proxy, name=name), cfg.backend_keywords)
+                  for name in aliases or [proxy["name"]])
+    if not is_udp(proxy) and (by_source or by_name or proxy.get("dialer-proxy")):
         raise HTTPException(409, "无法还原该节点的前置链路，请重新执行整轮检测")
-    return proxy, front
+    return proxy, None
 
 
 class ExitAttributeClearIn(BaseModel):
@@ -102,6 +112,9 @@ class ExitAttributeClearIn(BaseModel):
 
 class PolicyPreviewIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
+    exit_dedup_enabled: bool | None = Field(default=None, strict=True)
+    exit_dedup_mode: Literal["exit_protocol", "entry_subnet"] | None = None
+    exit_dedup_max_per_exit: int | None = Field(default=None, strict=True, ge=1, le=10)
     purity_enabled: bool | None = None
     purity_attr_mode: Literal["shadow", "dual_track", "exit_only"] | None = None
     purity_filter_enabled: bool | None = None

@@ -77,6 +77,28 @@ def _load_document(value):
         return yaml.safe_load(value)
 
 
+def _validate_mport(value):
+    if not isinstance(value, str):
+        raise LinkImportError('mport 端口跳跃格式无效，须为 1–65535 的端口或端口段')
+    raw = value.strip()
+    if not raw:
+        raise LinkImportError('mport 端口跳跃格式无效，须为 1–65535 的端口或端口段')
+    parts = raw.split(',')
+    for part in parts:
+        if not re.fullmatch(r'[0-9]+(?:-[0-9]+)?', part):
+            raise LinkImportError('mport 端口跳跃格式无效，须为 1–65535 的端口或端口段')
+        if '-' in part:
+            start, end = map(int, part.split('-'))
+            if not 1 <= start <= end <= 65535:
+                raise LinkImportError('mport 端口跳跃范围须在 1–65535 内且起始不大于结束')
+        else:
+            port = int(part)
+            if not 1 <= port <= 65535:
+                raise LinkImportError('mport 端口须在 1–65535 内')
+    field = 'port-range' if len(parts) == 1 and '-' in parts[0] else 'ports'
+    return field, raw
+
+
 def _clash_node(raw, index):
     if not isinstance(raw, dict) or not isinstance(raw.get("type"), str) or not raw["type"].strip():
         raise ValueError(f"第 {index} 个节点缺少协议 type")
@@ -96,12 +118,17 @@ def _clash_node(raw, index):
                 port = node['port'] = int(port)
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError(f"第 {index} 个节点端口必须是 1–65535 的整数")
-        elif not isinstance(node.get('port-range'), str) or not re.fullmatch(r'\d+-\d+', node['port-range']):
-            raise ValueError(f"第 {index} 个节点缺少 port / port-range")
-        else:
+        elif isinstance(node.get('port-range'), str) and re.fullmatch(r'\d+-\d+', node['port-range']):
             start, end = map(int, node['port-range'].split('-'))
             if not 1 <= start <= end <= 65535:
                 raise ValueError(f"第 {index} 个节点端口范围无效")
+        elif node['type'] == 'hysteria2' and isinstance(node.get('ports'), str):
+            try:
+                _validate_mport(node['ports'])
+            except LinkImportError:
+                raise ValueError(f"第 {index} 个节点端口范围无效") from None
+        else:
+            raise ValueError(f"第 {index} 个节点缺少 port / port-range")
     try:
         json.dumps(node, ensure_ascii=False, allow_nan=False).encode('utf-8')
     except (TypeError, ValueError, UnicodeError, RecursionError):
@@ -111,9 +138,17 @@ def _clash_node(raw, index):
 
 def _transport(node, network, host="", path="", service=""):
     network = network or "tcp"
-    if network not in ("tcp", "ws", "grpc", "http", "h2"):
+    if network not in ("tcp", "ws", "httpupgrade", "grpc", "http", "h2"):
         raise ValueError("不支持的节点传输类型")
     if network == "tcp":
+        return
+    if network == "httpupgrade":
+        node["network"] = "ws"
+        node["ws-opts"] = {
+            "path": path or "/",
+            "headers": {"Host": host} if host else {},
+            "v2ray-http-upgrade": True,
+        }
         return
     node["network"] = network
     if network == "ws":
@@ -160,16 +195,20 @@ def parse_link(link):
         u = urlsplit(link)
         q = {k: vals[-1] for k, vals in parse_qs(u.query, keep_blank_values=True).items()}
         common = {'sni','peer','fp','alpn','insecure','allowInsecure','allow_insecure','skip-cert-verify'}
+        ignored_benign = {
+            'spx', 'spiderX', 'spider-x', 'authority', 'tfo', 'uot', 'udp',
+            'upmbps', 'downmbps', 'aid', 'alterId', 'level', 'remark', 'remarks', 'group',
+        }
         known = {
             'ss': {'plugin'}, 'vless': {'encryption','flow','security','pbk','sid','type','host','path','serviceName','headerType'},
             'trojan': {'type','host','path','serviceName','security','headerType'}, 'anytls': {'security'},
-            'hysteria2': {'obfs','obfs-password','security','pinSHA256'}, 'tuic': {'congestion_control','udp_relay_mode','security'},
+            'hysteria2': {'obfs','obfs-password','security','pinSHA256','mport'}, 'tuic': {'congestion_control','udp_relay_mode','security'},
             'hysteria': {'auth','protocol','upmbps','downmbps','up','down','obfs','obfsParam'},
             'snell': {'psk','version','obfs','obfs-host'},
             'wireguard': {'private-key','publickey','public-key','address','ip','reserved','mtu','presharedkey','pre-shared-key'},
             'mieru': {'transport','multiplexing'}, 'ssh': {'private-key'},
         }
-        if set(q) - common - known.get(scheme, set()):
+        if set(q) - common - ignored_benign - known.get(scheme, set()):
             raise LinkImportError('含有暂未支持的查询参数，请使用原生 Clash YAML/JSON 保留完整字段')
         if q.get('headerType') not in (None, '', 'none') or q.get('encryption') not in (None, '', 'none'):
             raise ValueError('该传输变体请使用 Clash YAML/JSON 节点配置')
@@ -217,6 +256,11 @@ def parse_link(link):
             if q.get("obfs"):
                 node.update(obfs=q["obfs"])
                 node["obfs-password"] = q.get("obfs-password", "")
+            if 'mport' in q:
+                field, mport_value = _validate_mport(q['mport'])
+                node[field] = mport_value
+            if node.get("port") is None and (node.get("port-range") or node.get("ports")):
+                node.pop("port", None)
         elif scheme == "tuic":
             if q.get('security') not in (None, '', 'tls'):
                 raise LinkImportError('TUIC 只支持 TLS 安全类型')
@@ -265,7 +309,13 @@ def parse_link(link):
     for key in ('server', 'sni', 'servername'):
         if key in node:
             node[key] = _hostname(node[key])
-    if not node.get("server") or not isinstance(node.get("port"), int) or not 1 <= node["port"] <= 65535:
+    has_valid_port = isinstance(node.get("port"), int) and 1 <= node["port"] <= 65535
+    has_hy2_mport = (
+        node["type"] == "hysteria2"
+        and "port" not in node
+        and bool(node.get("port-range") or node.get("ports"))
+    )
+    if not node.get("server") or not (has_valid_port or has_hy2_mport):
         raise ValueError("节点缺少合法的服务器地址或端口")
     if node["type"] in ("vless", "vmess", "tuic") and not node.get("uuid"):
         raise ValueError("节点缺少 UUID")

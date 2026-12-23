@@ -2,7 +2,7 @@
 import ipaddress
 
 from app.merge import dedup_key
-from app.dialer import is_backend, is_udp
+from app.dialer import DEFAULT_BACKEND_KEYWORDS, is_backend, is_udp
 
 
 def ensure_ipv6_entries(doc):
@@ -33,24 +33,31 @@ def filter_connected(proxies, results):
                   "connectivity_excluded": len(proxies) - len(kept), "connectivity_failures": failures}
 
 
-def retain_chain_dependencies(proxies, results):
-    keys = {dedup_key(p) for p in proxies}
+def _front_names(proxies, backend_keywords, backend_keys):
+    return {dedup_key(p): p["name"] for p in proxies
+            if not is_backend(p, backend_keywords, backend_keys)}
+
+
+def retain_chain_dependencies(proxies, results, *, backend_keywords=DEFAULT_BACKEND_KEYWORDS, backend_keys=None):
+    fronts = _front_names(proxies, backend_keywords, backend_keys)
     kept = []
     for p in proxies:
-        if is_backend(p) and not is_udp(p):
-            front = results.get(dedup_key(p), {}).get("front_key")
-            if front not in keys:
+        key = dedup_key(p)
+        if key not in fronts and not is_udp(p):
+            front = results.get(key, {}).get("front_key")
+            if front not in fronts:
                 continue
         kept.append(p)
     return kept, len(proxies) - len(kept)
 
 
-def pin_tested_chains(proxies, results):
-    names = {dedup_key(p): p["name"] for p in proxies}
+def pin_tested_chains(proxies, results, *, backend_keywords=DEFAULT_BACKEND_KEYWORDS, backend_keys=None):
+    names = _front_names(proxies, backend_keywords, backend_keys)
     chains = []
     for p in proxies:
-        if is_backend(p) and not is_udp(p):
-            rec = results.get(dedup_key(p), {})
+        key = dedup_key(p)
+        if key not in names and not is_udp(p):
+            rec = results.get(key, {})
             front = names.get(rec.get("front_key"))
             if not front:
                 raise ValueError("后置节点缺少本轮已测通的前置")

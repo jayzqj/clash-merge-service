@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
@@ -193,6 +194,17 @@ def _parse_ruleset(body: str) -> IniRuleset | None:
             pass
     return IniRuleset(group=group, kind="http", url=url, interval=interval,
                       behavior=behavior, fmt=fmt)
+
+
+def validate_remote_ini(text: str) -> None:
+    if not text.strip() or text.lstrip().startswith("<"):
+        raise FetchError("fetch", "远程 INI 为空或返回 HTML", kind="parse")
+    ini = parse_ini(text)
+    if ini.groups or ini.rulesets or ini.exclude_regex or ini.base_url:
+        return
+    if re.search(r"(?m)^\s*(?:enable_rule_generator|overwrite_original_rules)=\s*(?i:true|false)\s*$", text):
+        return
+    raise FetchError("fetch", "远程 INI 缺少可识别的配置", kind="parse")
 
 
 def parse_ini(text: str) -> IniData:
@@ -364,26 +376,75 @@ FALLBACK_BASE: dict = {
 }
 
 
+def _mark_base_fallback(client: httpx.AsyncClient, url: str) -> None:
+    fallbacks = getattr(client, "_merge_base_fallbacks", None)
+    if isinstance(fallbacks, set):
+        fallbacks.add(url)
+    else:
+        try:
+            client._merge_base_fallbacks = {url}
+        except AttributeError:
+            pass
+
+
 async def fetch_base(client: httpx.AsyncClient, ini: IniData) -> dict:
     """The ini's clash_rule_base template. Without a base_url the
-    minimal FALLBACK_BASE is used. If a base_url IS configured but
-    cannot be fetched/parsed, the run fails (FetchError "convert")
-    instead of silently publishing a config built on the fallback
-    (different DNS / ports / sniffer than the user's template) — the
-    last good file is kept."""
+    minimal FALLBACK_BASE is used. If a base_url IS configured and
+    cannot be fetched due to a transient upstream error, a fresh local
+    cache snapshot (under <merge_cache_root>/rule-cache) is used when
+    available; otherwise the run fails (FetchError "convert") instead
+    of silently publishing a config built on FALLBACK_BASE."""
     if not ini.base_url:
         return dict(FALLBACK_BASE)
-    from app.fetcher import read_body
+    from app.fetcher import (
+        atomic_write_text,
+        is_transient_error,
+        read_body,
+        record_cache_fallback,
+        rule_cache_path,
+        rule_cache_ttl_hours,
+    )
+    existing = getattr(client, "_merge_base_fallbacks", None)
+    if isinstance(existing, set):
+        existing.discard(ini.base_url)
+    cache_path = rule_cache_path(client, "base", ini.base_url, ext="yaml")
+    ttl = rule_cache_ttl_hours(client)
     try:
         _, body = await read_body(client, ini.base_url, timeout=30)
-        base = yaml.safe_load(body.decode("utf-8-sig", errors="replace"))
-    except FetchError as e:
-        raise FetchError("convert", f"clash_rule_base fetch failed: {e.reason}") from e
+    except Exception as e:  # noqa: BLE001 - reported as a convert failure unless transient cache hit
+        if is_transient_error(e) and cache_path is not None and ttl > 0 and cache_path.is_file():
+            try:
+                if (time.time() - cache_path.stat().st_mtime) <= ttl * 3600:
+                    cached = yaml.safe_load(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(cached, dict):
+                        _mark_base_fallback(client, ini.base_url)
+                        record_cache_fallback(client, "clash_rule_base")
+                        return cached
+            except Exception:  # noqa: BLE001 - invalid/unreadable cache falls through
+                pass
+        if isinstance(e, FetchError):
+            raise FetchError(
+                "convert",
+                f"clash_rule_base fetch failed: {e.reason}",
+                kind=e.kind,
+                http_status=e.http_status,
+            ) from e
+        raise FetchError("convert", f"clash_rule_base fetch failed: "
+                         f"{type(e).__name__}: {e}"[:300]) from e
+    try:
+        raw_text = body.decode("utf-8-sig", errors="replace")
+        base = yaml.safe_load(raw_text)
     except Exception as e:  # noqa: BLE001 - reported as a convert failure
         raise FetchError("convert", f"clash_rule_base fetch failed: "
                          f"{type(e).__name__}: {e}"[:300]) from e
     if not isinstance(base, dict):
         raise FetchError("convert", "clash_rule_base is not a YAML mapping")
+    if cache_path is not None and ttl > 0:
+        try:
+            atomic_write_text(cache_path, raw_text)
+        except OSError as exc:
+            log.warning("converter: base cache write failed for %s: %s",
+                        cache_path.name, type(exc).__name__)
     return base
 
 
@@ -420,7 +481,13 @@ async def convert(proxies: list[dict], ini_text: str,
     kept, excluded = apply_exclude([proxy for proxy in proxies if not is_racknerd(proxy)], ini)
     retained = {id(proxy) for proxy in kept}
     kept = [proxy for proxy in proxies if is_racknerd(proxy) or id(proxy) in retained]
+    base_fallbacks = getattr(client, "_merge_base_fallbacks", None)
+    if isinstance(base_fallbacks, set) and ini.base_url:
+        base_fallbacks.discard(ini.base_url)
     base = await fetch_base(client, ini)
+    base_cached_fallback = bool(
+        ini.base_url and ini.base_url in getattr(client, "_merge_base_fallbacks", ())
+    )
     doc = {k: v for k, v in base.items()
            if k not in ("proxies", "proxy-groups", "rules", "rule-providers",
                         "proxy-providers")}
@@ -435,6 +502,8 @@ async def convert(proxies: list[dict], ini_text: str,
     stats = {"proxies_in": len(proxies), "excluded_by_ini": excluded,
              "proxies_out": len(kept), "groups": len(doc["proxy-groups"]),
              "rules": len(rules), "rule_providers": len(providers)}
+    if base_cached_fallback:
+        stats["base_cached_fallback"] = True
     return doc, stats
 
 

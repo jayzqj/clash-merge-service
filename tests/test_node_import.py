@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from app import web
 from app.config import Config, DEFAULTS
 from app.fetcher import fetch_subscription, parse_subscription_body
-from app.node_links import extract_node_source, import_source, MAX_SOURCE_LENGTH
+from app.node_links import LinkImportError, MAX_SOURCE_LENGTH, extract_node_source, import_source, parse_link, parse_node_source
 from app.pipeline import ServiceState
 
 
@@ -100,6 +100,56 @@ class NodeImportTests(unittest.IsolatedAsyncioTestCase):
             import_source(sample_yaml())
         with self.assertRaises(ValueError):
             import_source('x' * (MAX_SOURCE_LENGTH + 1))
+
+    async def test_httpupgrade_hy2_mport_and_benign_query_params(self):
+        # httpupgrade transport maps to ws + v2ray-http-upgrade: True
+        vless_up = (
+            'vless://e1fca2c2-2c04-45fa-bcc8-e34980dd4934@edge.example.invalid:443'
+            '?security=tls&type=httpupgrade&host=cdn.example.invalid&path=%2Fup#up-node'
+        )
+        parsed = parse_link(vless_up)
+        self.assertEqual(parsed['network'], 'ws')
+        self.assertEqual(parsed['ws-opts'], {
+            'path': '/up',
+            'headers': {'Host': 'cdn.example.invalid'},
+            'v2ray-http-upgrade': True,
+        })
+
+        # Benign client params are ignored without failing import
+        benign_link = (
+            'vless://e1fca2c2-2c04-45fa-bcc8-e34980dd4934@edge.example.invalid:443'
+            '?security=reality&pbk=pub-key&sid=ab12&spx=%2F&spiderX=%2F&spider-x=%2F'
+            '&authority=auth&tfo=1&uot=1&udp=1&upmbps=100&downmbps=200&aid=0'
+            '&alterId=0&level=0&remark=r&remarks=rs&group=g#benign'
+        )
+        benign_node = parse_link(benign_link)
+        self.assertEqual(benign_node['name'], 'benign')
+        self.assertEqual(benign_node['reality-opts'], {'public-key': 'pub-key', 'short-id': 'ab12'})
+
+        # Hysteria2 mport: range, multi-segment, and omitted :port
+        hy2_range = parse_link('hy2://secret-pass@edge.example.invalid:443?sni=hy2.example&mport=20000-50000#hy2-r')
+        self.assertEqual(hy2_range['port'], 443)
+        self.assertEqual(hy2_range['port-range'], '20000-50000')
+
+        hy2_multi = parse_link('hysteria2://secret-pass@edge.example.invalid:443?mport=20000-30000,40000-50000#hy2-m')
+        self.assertEqual(hy2_multi['ports'], '20000-30000,40000-50000')
+
+        hy2_mport_only = parse_link('hy2://secret-pass@edge.example.invalid?mport=20000-50000#hy2-only')
+        self.assertNotIn('port', hy2_mport_only)
+        self.assertEqual(hy2_mport_only['port-range'], '20000-50000')
+
+        # Invalid mport values raise LinkImportError without leaking password
+        for bad_mport in ('', 'abc', '50000-20000', '0-100', '1-70000', '20000-30000,'):
+            with self.subTest(bad_mport=bad_mport), self.assertRaises(LinkImportError) as caught:
+                parse_link(f'hy2://secret-pass@edge.example.invalid:443?mport={bad_mport}#bad')
+            self.assertNotIn('secret-pass', str(caught.exception))
+
+        # Unknown destructive transport/crypto parameters are still rejected safely
+        for bad_param in ('ech=cfg', 'quicSecurity=aes', 'seed=abc'):
+            with self.subTest(bad_param=bad_param), self.assertRaises(ValueError) as caught:
+                parse_node_source(f'vless://secret-uuid@edge.example.invalid:443?security=tls&{bad_param}#bad')
+            self.assertNotIn('secret-uuid', str(caught.exception))
+            self.assertNotIn(bad_param, str(caught.exception))
 
 
 class NodeImportApiTests(unittest.TestCase):

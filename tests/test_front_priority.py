@@ -238,7 +238,7 @@ class CheckerAddressFamilyTests(unittest.TestCase):
         original = copy.deepcopy([front, back])
         cfg = build_mihomo_config([back], front["name"], 7890, 9090, [front])
         self.assertTrue(cfg["ipv6"])
-        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4")
+        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4-prefer")
         self.assertEqual(cfg["proxies"][0]["dialer-proxy"], front["name"])
         self.assertNotIn("ip-version", cfg["proxies"][1])
         self.assertEqual([front, back], original)
@@ -257,7 +257,7 @@ class CheckerAddressFamilyTests(unittest.TestCase):
                  dict(node("bracketed", 443), server="[2001:db8::2]"),
                  node("ipv4", 443)]
         cfg = build_mihomo_config([], None, 7890, 9090, nodes)
-        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4")
+        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4-prefer")
         for p in cfg["proxies"][1:]:
             self.assertNotIn("ip-version", p)
 

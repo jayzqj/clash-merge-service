@@ -46,15 +46,17 @@ class PurityCooldown:
         self.exits = {}
         self.errors = {}
         self.until = 0
+        self.rate_limit_until = 0
 
     def remaining(self, address):
         with self.lock:
             now = time.monotonic()
-            deadline = self.exits.get(address, 0)
+            deadline, limit_deadline = self.exits.get(address, (0, 0))
             if deadline <= now:
                 self.exits.pop(address, None)
             if max(self.until, deadline) > now:
                 return {"reason": "评分服务全局冷却" if self.until >= deadline else "出口等待重试",
+                        "rate_limited": max(self.rate_limit_until, limit_deadline) > now,
                         "seconds": math.ceil(max(self.until, deadline) - now)}
         return None
 
@@ -66,6 +68,7 @@ class PurityCooldown:
         if failure["source"] != "评分接口":
             return
         code = failure["status"]
+        limited = code == 429 or "Cloudflare 验证页" in failure.get("reason", "")
         delay = retry_delay(failure.get("retry_after", ""))
         if code == 429 and delay is None:
             delay = DEFAULT_RATE_DELAY
@@ -73,10 +76,15 @@ class PurityCooldown:
             now = time.monotonic()
             if delay and shared_limit:
                 self.until = max(self.until, now + delay)
+                if limited:
+                    self.rate_limit_until = max(self.rate_limit_until, now + delay)
                 failure["global_seconds"] = delay
             elif delay:
-                self.exits = {key: end for key, end in self.exits.items() if end > now}
-                self.exits[address] = max(self.exits.get(address, 0), now + delay)
+                self.exits = {key: ends for key, ends in self.exits.items() if ends[0] > now}
+                deadline, limit_deadline = self.exits.get(address, (0, 0))
+                if limited:
+                    limit_deadline = max(limit_deadline, now + delay)
+                self.exits[address] = (max(deadline, now + delay), limit_deadline)
                 failure["wait_seconds"] = delay
             if not code or not 500 <= code <= 599:
                 self.errors.clear()

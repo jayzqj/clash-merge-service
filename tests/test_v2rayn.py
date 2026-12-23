@@ -84,6 +84,73 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(nodes, before)
         self.assertEqual(export_subscription({"proxies": []}), ("", 0, {}))
 
+    def test_benign_options_smux_disabled_httpupgrade_and_hysteria2_mport(self):
+        # Benign client options and disabled smux must export normally.
+        benign = node(
+            "vless",
+            tls=True,
+            servername="sni.example",
+            smux={"enabled": False},
+            tfo=True,
+            **{"packet-encoding": "xudp", "ip-version": "ipv4-prefer"},
+        )
+        restored = parse_link(share_link(benign))
+        self.assertEqual(restored["uuid"], benign["uuid"])
+        self.assertEqual(restored["servername"], "sni.example")
+
+        # Enabled smux is still skipped as unsupported options.
+        for enabled_smux in (True, {"enabled": True}):
+            with self.subTest(smux=enabled_smux):
+                _, count, skipped = export_subscription({"proxies": [node(smux=enabled_smux)]})
+                self.assertEqual((count, skipped), (0, {"options": 1}))
+
+        # ws-opts with v2ray-http-upgrade: True exports as type=httpupgrade and round-trips.
+        upgrade = node(
+            "vless",
+            tls=True,
+            network="ws",
+            servername="up.example",
+            **{"ws-opts": {"path": "/up", "headers": {"Host": "cdn.example"}, "v2ray-http-upgrade": True}},
+        )
+        link = share_link(upgrade)
+        self.assertIn("type=httpupgrade", link)
+        self.assertEqual(parse_link(link)["ws-opts"], upgrade["ws-opts"])
+
+        # ws-opts with v2ray-http-upgrade: False exports as plain ws.
+        plain_ws = node(
+            "trojan",
+            network="ws",
+            sni="ws.example",
+            **{"ws-opts": {"path": "/ws", "headers": {"Host": "cdn.example"}, "v2ray-http-upgrade": False}},
+        )
+        ws_link = share_link(plain_ws)
+        self.assertIn("type=ws", ws_link)
+        self.assertNotIn("v2ray-http-upgrade", parse_link(ws_link)["ws-opts"])
+
+        # Hysteria2 exports port-range and ports as mport, with or without explicit port.
+        hy2_range = node("hysteria2", sni="hy2.example", **{"port-range": "20000-50000"})
+        hy2_range_link = share_link(hy2_range)
+        self.assertEqual(parse_qs(urlsplit(hy2_range_link).query)["mport"], ["20000-50000"])
+        self.assertEqual(parse_link(hy2_range_link)["port-range"], "20000-50000")
+
+        hy2_multi = node("hysteria2", sni="hy2.example", ports="20000-30000,40000-50000")
+        hy2_multi_link = share_link(hy2_multi)
+        self.assertEqual(parse_qs(urlsplit(hy2_multi_link).query)["mport"], ["20000-30000,40000-50000"])
+        self.assertEqual(parse_link(hy2_multi_link)["ports"], "20000-30000,40000-50000")
+
+        hy2_no_port = node("hysteria2", sni="hy2.example", **{"port-range": "20000-50000"})
+        hy2_no_port.pop("port")
+        hy2_no_port_link = share_link(hy2_no_port)
+        restored_no_port = parse_link(hy2_no_port_link)
+        self.assertNotIn("port", restored_no_port)
+        self.assertEqual(restored_no_port["port-range"], "20000-50000")
+
+        # Non-hysteria2 nodes with ports or port-range are still skipped.
+        _, count, skipped = export_subscription({
+            "proxies": [node("vless", ports="20000-30000"), node("trojan", **{"port-range": "20000-30000"})]
+        })
+        self.assertEqual((count, skipped), (0, {"options": 2}))
+
 
 class SubscriptionTests(unittest.TestCase):
     def setUp(self):

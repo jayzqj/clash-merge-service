@@ -93,6 +93,15 @@ DEFAULTS: dict = {
     "attribute_forbid_broadcast": False,
     "attribute_group_enabled": False,
     "decision_retention_runs": 30,
+    "backend_keywords": ["静态"],
+    "dynamic_exit_ttl_days": 7,
+    "source_cache_ttl_hours": 48,
+    "rule_cache_ttl_hours": 168,
+    "exit_dedup_mode": "exit_protocol",
+    "exit_dedup_max_per_exit": 1,
+    "purity_keep_unscored_on_rate_limit": False,
+    "check_dns_enabled": True,
+    "shuffle_test_order": True,
 }
 
 # The dialer-proxy target group name — FALLBACK only. The ini
@@ -234,6 +243,13 @@ class Config:
             return []
         return [k.strip().lower() for k in value if isinstance(k, str) and k.strip()]
 
+    @property
+    def backend_keywords(self) -> list[str]:
+        value = self.data.get("backend_keywords", DEFAULTS["backend_keywords"])
+        if not isinstance(value, list):
+            return list(DEFAULTS["backend_keywords"])
+        return [k.strip() for k in value if isinstance(k, str) and k.strip()]
+
     def skips_connectivity(self, proxy: dict) -> bool:
         name = str(proxy.get("name", "")).lower()
         return any(k in name for k in self.connectivity_skip_keywords)
@@ -343,6 +359,10 @@ class Config:
             errors.append("check_front_enabled is on but check_front is not "
                           "configured in config.json")
         for s in self.subscriptions:
+            if "min_nodes" in s and (type(s["min_nodes"]) is not int or not 0 <= s["min_nodes"] <= 5000):
+                errors.append(f"订阅源 {s.get('id', '?')} 的 min_nodes 必须是 0–5000 之间的整数")
+            if "backend" in s and type(s["backend"]) is not bool:
+                errors.append(f"订阅源 {s.get('id', '?')} 的 backend 必须是布尔值")
             url = (s.get("url") or "").strip()
             if not url:
                 errors.append(f"subscription {s.get('id', '?')}: empty URL")
@@ -428,6 +448,30 @@ class Config:
         retention = self.data.get("decision_retention_runs", 30)
         if type(retention) is not int or not 5 <= retention <= 200:
             errors.append("decision_retention_runs 必须是 5–200 之间的整数")
+        b_keywords = self.data.get("backend_keywords", DEFAULTS["backend_keywords"])
+        if (not isinstance(b_keywords, list) or len(b_keywords) > MAX_SKIP_KEYWORDS
+                or any(not isinstance(k, str) or not k.strip()
+                       or len(k) > MAX_SKIP_KEYWORD_LENGTH for k in b_keywords)):
+            errors.append(f"backend_keywords 须为非空字符串列表（最多 {MAX_SKIP_KEYWORDS} 个，"
+                          f"每个不超过 {MAX_SKIP_KEYWORD_LENGTH} 个字符）")
+        dyn_ttl = self.data.get("dynamic_exit_ttl_days", 7)
+        if type(dyn_ttl) is not int or not 0 <= dyn_ttl <= 365:
+            errors.append("dynamic_exit_ttl_days 必须是 0–365 之间的整数")
+        src_ttl = self.data.get("source_cache_ttl_hours", 48)
+        if type(src_ttl) is not int or not 0 <= src_ttl <= 720:
+            errors.append("source_cache_ttl_hours 必须是 0–720 之间的整数")
+        rule_ttl = self.data.get("rule_cache_ttl_hours", 168)
+        if type(rule_ttl) is not int or not 0 <= rule_ttl <= 720:
+            errors.append("rule_cache_ttl_hours 必须是 0–720 之间的整数")
+        dedup_mode = self.data.get("exit_dedup_mode", "exit_protocol")
+        if dedup_mode not in ("exit_protocol", "entry_subnet"):
+            errors.append("exit_dedup_mode 必须是 exit_protocol 或 entry_subnet")
+        max_per_exit = self.data.get("exit_dedup_max_per_exit", 1)
+        if type(max_per_exit) is not int or not 1 <= max_per_exit <= 10:
+            errors.append("exit_dedup_max_per_exit 必须是 1–10 之间的整数")
+        for flag in ("purity_keep_unscored_on_rate_limit", "check_dns_enabled", "shuffle_test_order"):
+            if type(self.data.get(flag, DEFAULTS[flag])) is not bool:
+                errors.append(f"{flag} 必须是布尔值")
         return errors
 
     def public_view(self) -> dict:

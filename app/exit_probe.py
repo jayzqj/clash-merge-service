@@ -283,7 +283,7 @@ class ExitProbeCoordinator:
                     attr_override_status=cached_attr["status"] if cached_attr else "failed",
                     error_reason=raw.get("score_error"),
                 )
-                for k in ("score_error", "score_failures", "score_cooldown", "attempts"):
+                for k in ("score_error", "score_failures", "score_cooldown", "rate_limited", "attempts"):
                     if k in raw:
                         fb[k] = raw[k]
                 return fb
@@ -314,7 +314,7 @@ class ExitProbeCoordinator:
                     attr_override_status=cached_attr["status"] if cached_attr else "failed",
                     error_reason=raw.get("score_error") or dual.error_reason,
                 )
-                for k in ("score_error", "score_failures", "score_cooldown", "attempts"):
+                for k in ("score_error", "score_failures", "score_cooldown", "rate_limited", "attempts"):
                     if k in raw:
                         fb[k] = raw[k]
                 return fb

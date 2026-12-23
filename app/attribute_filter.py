@@ -140,6 +140,18 @@ def _parse_groups(raw: Any) -> list[str]:
         return []
 
 
+def _row_entry_route_group(row: dict) -> str | None:
+    if row.get("entry_group_id"):
+        return row["entry_group_id"]
+    # Older entry_subnet runs already included the exact group in the key.
+    gkey = row.get("exit_group_key")
+    if isinstance(gkey, str) and gkey and not gkey.startswith("unverified|"):
+        parts = gkey.split("|", 2)
+        if len(parts) >= 3 and parts[2]:
+            return parts[2]
+    return None
+
+
 def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> dict:
     """Dry-run policy diff against the latest successful full/exit_only telemetry run."""
     empty = {
@@ -166,13 +178,16 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
         if not baseline:
             return empty
         resolved = baseline["run_id"]
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(publish_decisions)")}
+        entry_column = "d.entry_group_id" if "entry_group_id" in columns else "NULL"
         rows = [
             dict(r) for r in conn.execute(
-                """SELECT d.config_id, d.display_name, d.protocol, d.exit_ip, d.decision_role,
+                f"""SELECT d.config_id, d.display_name, d.protocol, d.exit_ip, d.decision_role,
                           d.standby_rank, d.exit_group_key, d.reject_stage,
                           d.purity_score, d.is_residential, d.is_broadcast,
                           d.assigned_groups,
-                          COALESCE(p.connectivity_skipped, 0) AS connectivity_skipped
+                          COALESCE(p.connectivity_skipped, 0) AS connectivity_skipped,
+                          {entry_column} AS entry_group_id
                    FROM publish_decisions d
                    LEFT JOIN chain_probes p ON p.probe_id = d.probe_id
                    WHERE d.run_id = ?""",
@@ -214,23 +229,77 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
     ]
 
     # Simulate per-exit-group deduplication & standby promotion (stable order: standby_rank, config_id).
-    dedup_enabled = bool(cfg.data.get("exit_dedup_enabled", True))
+    dedup_enabled = bool(draft_overrides.get("exit_dedup_enabled", cfg.data.get("exit_dedup_enabled", True)))
+    raw_dedup_mode = draft_overrides.get("exit_dedup_mode", cfg.data.get("exit_dedup_mode", "exit_protocol"))
+    dedup_mode = raw_dedup_mode if raw_dedup_mode in ("exit_protocol", "entry_subnet") else "exit_protocol"
+    raw_max_per_exit = draft_overrides.get("exit_dedup_max_per_exit", cfg.data.get("exit_dedup_max_per_exit", 1))
+    max_per_exit = (
+        max(1, raw_max_per_exit)
+        if isinstance(raw_max_per_exit, int) and not isinstance(raw_max_per_exit, bool)
+        else 1
+    )
     eligible.sort(key=lambda r: (
         r["standby_rank"] if r.get("standby_rank") is not None else 999,
         r["config_id"],
     ))
-    seen_groups: set[str] = set()
-    projected_winners = []
-    for r in eligible:
-        if dedup_enabled:
-            gkey = r.get("exit_group_key")
-            if not gkey and r.get("exit_ip"):
-                gkey = f"{(r.get('protocol') or '').lower()}|{r['exit_ip']}"
+    missing_entry = False
+
+    def entry_key(row: dict) -> str:
+        nonlocal missing_entry
+        group = _row_entry_route_group(row)
+        if group:
+            return group
+        missing_entry = True
+        return f"cid:{row['config_id']}"
+
+    if not dedup_enabled:
+        projected_winners = eligible
+    else:
+        grouped: dict[str, list[dict]] = {}
+        row_keys: list[tuple[dict, str | None]] = []
+        for r in eligible:
+            exit_ip = r.get("exit_ip")
+            if exit_ip:
+                proto = (r.get("protocol") or "").lower()
+                if dedup_mode == "entry_subnet":
+                    gkey = f"{proto}|{exit_ip}|{entry_key(r)}"
+                else:
+                    gkey = f"{proto}|{exit_ip}"
+            else:
+                gkey = r.get("exit_group_key")
+            row_keys.append((r, gkey))
             if gkey:
-                if gkey in seen_groups:
-                    continue
-                seen_groups.add(gkey)
-        projected_winners.append(r)
+                grouped.setdefault(gkey, []).append(r)
+
+        selected_ids: set[str] = set()
+        for gkey, members in grouped.items():
+            if max_per_exit == 1 or len(members) <= 1:
+                selected_ids.add(members[0]["config_id"])
+                continue
+            chosen: list[dict] = []
+            chosen_ids: set[str] = set()
+            if dedup_mode == "exit_protocol":
+                seen_entries: set[str] = set()
+                for m in members:
+                    egroup = entry_key(m)
+                    if egroup in seen_entries:
+                        continue
+                    seen_entries.add(egroup)
+                    chosen.append(m)
+                    chosen_ids.add(m["config_id"])
+                    if len(chosen) == max_per_exit:
+                        break
+            if len(chosen) < max_per_exit:
+                for m in members:
+                    if m["config_id"] in chosen_ids:
+                        continue
+                    chosen.append(m)
+                    chosen_ids.add(m["config_id"])
+                    if len(chosen) == max_per_exit:
+                        break
+            selected_ids.update(chosen_ids)
+
+        projected_winners = [r for r, gkey in row_keys if not gkey or r["config_id"] in selected_ids]
 
     projected_ids = {r["config_id"] for r in projected_winners}
     added = [r["display_name"] for r in projected_winners if r["config_id"] not in current_ids]
@@ -270,6 +339,9 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
     elif any(g["emptied"] for g in groups):
         emptied_names = "、".join(g["name"] for g in groups if g["emptied"])
         guard_warning = f"新策略将使分组 {emptied_names} 变为 REJECT（空成员）。"
+    if missing_entry:
+        warning = "历史记录缺少入口分组标识，已将未知入口视为独立分组，预览结果可能与实际去重不同。"
+        guard_warning = (guard_warning or "") + warning
 
     return {
         "has_baseline": True,

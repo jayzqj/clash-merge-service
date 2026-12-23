@@ -645,6 +645,15 @@ class SettingsIn(BaseModel):
     attribute_forbid_broadcast: bool | None = Field(default=None, strict=True)
     attribute_group_enabled: bool | None = Field(default=None, strict=True)
     decision_retention_runs: int | None = Field(default=None, ge=5, le=200, strict=True)
+    backend_keywords: list[str] | None = Field(default=None, max_length=MAX_SKIP_KEYWORDS)
+    dynamic_exit_ttl_days: int | None = Field(default=None, ge=0, le=365, strict=True)
+    source_cache_ttl_hours: int | None = Field(default=None, ge=0, le=720, strict=True)
+    rule_cache_ttl_hours: int | None = Field(default=None, ge=0, le=720, strict=True)
+    exit_dedup_mode: Literal["exit_protocol", "entry_subnet"] | None = None
+    exit_dedup_max_per_exit: int | None = Field(default=None, ge=1, le=10, strict=True)
+    purity_keep_unscored_on_rate_limit: bool | None = Field(default=None, strict=True)
+    check_dns_enabled: bool | None = Field(default=None, strict=True)
+    shuffle_test_order: bool | None = Field(default=None, strict=True)
     check_front_enabled: bool | None = None
     front_scope: Literal["all", "country", "keyword"] | None = None
     front_countries: list[str] | None = Field(default=None, max_length=len(CC_TO_CN))
@@ -675,6 +684,8 @@ class ScoreCacheClear(BaseModel):
 
 
 class SubscriptionPatch(BaseModel):
+    min_nodes: int | None = Field(default=None, ge=0, le=5000, strict=True)
+    backend: bool | None = Field(default=None, strict=True)
     mcii_cookie: str = Field(default='', max_length=16384, repr=False)
     mcii_clear: bool = False
     mcii_confirm: str = ''
@@ -777,7 +788,10 @@ async def api_put_config(body: SettingsIn, request: Request,
                 "purity_attr_mode", "attribute_ttl_hours",
                 "attribute_filter_enabled", "attribute_require_residential",
                 "attribute_forbid_broadcast", "attribute_group_enabled",
-                "decision_retention_runs",
+                "decision_retention_runs", "backend_keywords", "dynamic_exit_ttl_days",
+                "source_cache_ttl_hours", "rule_cache_ttl_hours", "exit_dedup_mode",
+                "exit_dedup_max_per_exit", "purity_keep_unscored_on_rate_limit",
+                "check_dns_enabled", "shuffle_test_order",
                 "exit_policy", "exit_verification", "exit_dedup_enabled", "connectivity_enabled",
                 "connectivity_url", "connectivity_timeout_ms", "connectivity_rounds",
                 "connectivity_batch_size", "excluded_protocols", "front_scope"):
@@ -906,6 +920,8 @@ async def refresh_source_counts(_user: str = Depends(_check_auth)):
     limit = asyncio.Semaphore(5)
     async with make_client(timeout=15, cfg=cfg) as client:
         client.merge_min_nodes = 0
+        # Count-only downloads bypass the publication threshold.
+        client.merge_cache_root = None
 
         async def count_nodes(source):
             async with limit:
@@ -948,7 +964,8 @@ async def api_add_subscription(body: SubscriptionIn,
                                 detail=f"第 {index} 个来源与已保存来源或本次输入重复，请移除重复项后重试")
         existing.add(identity)
     updated = now_cst().strftime('%Y-%m-%d %H:%M:%S')
-    sources = [{"id": cfg.new_subscription_id(), "url": url, "updated_at": updated,
+    options = body.model_dump(include={"min_nodes", "backend"}, exclude_none=True)
+    sources = [{"id": cfg.new_subscription_id(), "url": url, "updated_at": updated, **options,
                 "name": body.name.strip(), "enabled": True} for url in urls]
     cfg.data.setdefault("subscriptions", []).extend(sources)
     if 'imported_nodes' in imported:
@@ -1053,15 +1070,21 @@ async def api_patch_subscription(sub_id: str, body: SubscriptionPatch,
                     manager.save()
     if body.name is not None:
         target["name"] = body.name.strip()
-    if body.name is not None or body.url or body.enabled is not None:
+    options = body.model_dump(include={"min_nodes", "backend"}, exclude_unset=True)
+    for key, value in options.items():
+        if value is None:
+            target.pop(key, None)
+        else:
+            target[key] = value
+    if body.name is not None or body.url or body.enabled is not None or options:
         target['updated_at'] = now_cst().strftime('%Y-%m-%d %H:%M:%S')
     if updates or (mcii.fingerprint(old_url) and url != old_url):
         mcii.save(cfg, updates)
     cfg.save()
-    if managed and body.url is None:
+    if managed and body.url is None and not options:
         return _saved_sources_response()
     # A display-name edit changes no pipeline inputs or schedule.
-    if body.url is None and body.enabled is None:
+    if body.url is None and body.enabled is None and not options:
         return {"ok": True, "run_started": False,
                 "next_run": _state().next_run}
     return _changed_response(manual=False, **imported)

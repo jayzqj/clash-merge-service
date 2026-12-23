@@ -1,14 +1,18 @@
 import tempfile
 import threading
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote
 
-from app.fixed_exit import (CN_SITES, IPQUERY, IPV6_SITES, SITES, CHANGED, DYNAMIC, UNKNOWN,
-                            ExitHistory, best_per_exit, public_ipv4, sample_exit)
-from app.merge import dedup_key
+from app.config import DEFAULTS
+from app.fixed_exit import (CN_SITES, IPQUERY, IPV6_SITES, SITES, TRACE_SITES, CHANGED, DYNAMIC, UNKNOWN,
+                            ExitHistory, _ipquery_result, best_per_exit, entry_route_group,
+                            is_cf_warp_ip, public_ipv4, sample_exit)
+from app.merge import config_id, dedup_key
+from app.schedule import now_cst
 from app.converter import exclude_match_name
 from app.output_names import append_ipv4_names
 from app.v2rayn import share_link
@@ -418,6 +422,212 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(best_per_exit(nodes, records, rejected), nodes[2:])
         self.assertEqual(len(rejected), 2)
         self.assertIn('保留 3', rejected[0])
+
+    def test_dynamic_exit_ttl_expires_and_recovers_fixed_exit(self):
+        self.cfg.data = {'dynamic_exit_ttl_days': 7, 'exit_policy': 'fixed'}
+        history = ExitHistory(self.cfg)
+        identity = history.identity(self.node)
+        expired_stamp = (now_cst() - timedelta(days=8)).strftime('%Y-%m-%d %H:%M:%S')
+        fresh_stamp = (now_cst() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
+        fresh_node = dict(self.node, name='fresh', port=444)
+        fresh_id = history.identity(fresh_node)
+        legacy_node = dict(self.node, name='legacy', port=445)
+        legacy_id = history.identity(legacy_node)
+        history.entries = {
+            identity: {'status': 'changed', 'name': 'first', 'protocol': 'http',
+                       'server': 'example.org', 'marked': expired_stamp, 'seen': expired_stamp,
+                       'ips': ['1.1.1.1', '8.8.8.8'], 'ip_sites': {}},
+            fresh_id: {'status': 'changed', 'name': 'fresh', 'protocol': 'http',
+                       'server': 'example.org', 'marked': fresh_stamp, 'seen': fresh_stamp,
+                       'ips': ['1.1.1.1', '8.8.8.8'], 'ip_sites': {}},
+            legacy_id: 'changed',
+        }
+        history.save()
+
+        reloaded = ExitHistory(self.cfg)
+        self.assertFalse(reloaded.known_dynamic(self.node))
+        self.assertTrue(reloaded.known_dynamic(fresh_node))
+        self.assertTrue(reloaded.known_dynamic(legacy_node))
+        # Expired entry is excluded from dynamic page view while unexpired & legacy remain visible.
+        page_ids = {item['id'] for item in reloaded.page('', 1, 20)['items']}
+        self.assertEqual(page_ids, {fresh_id, legacy_id})
+
+        # Recovering a fixed exit promotes expired entry back to fixed_exit=True.
+        rec_recovered = dict(connected=True, exit_samples=[['9.9.9.9'] * 3] * 2)
+        rec_fresh = dict(connected=True, exit_samples=[['9.9.9.9'] * 3] * 2)
+        reloaded.verify([self.node, fresh_node], {dedup_key(self.node): rec_recovered,
+                                                  dedup_key(fresh_node): rec_fresh})
+        self.assertTrue(rec_recovered.get('fixed_exit'))
+        self.assertEqual(rec_recovered['exit_ip'], '9.9.9.9')
+        self.assertEqual(rec_fresh.get('exit_rejection'), CHANGED)
+        self.assertEqual(ExitHistory(self.cfg).entries[identity], '9.9.9.9')
+
+        # ttl_days=0 disables auto-expiration; invalid values fall back to 7.
+        self.cfg.data['dynamic_exit_ttl_days'] = 0
+        no_expire = ExitHistory(self.cfg)
+        no_expire.entries[identity] = {
+            'status': 'changed', 'marked': expired_stamp, 'ips': ['1.1.1.1', '8.8.8.8'],
+        }
+        self.assertTrue(no_expire.known_dynamic(self.node))
+        for bad_ttl in (-1, True, 'bad', float('nan')):
+            self.cfg.data['dynamic_exit_ttl_days'] = bad_ttl
+            self.assertEqual(ExitHistory(self.cfg).ttl_days, 7)
+
+    def test_warp_split_requires_exclusive_cf_sources(self):
+        warp = '104.28.1.2'
+        for mode in ('strict', 'relaxed'):
+            self.cfg.data = {'exit_verification': mode, 'exit_policy': 'fixed'}
+            history = ExitHistory(self.cfg)
+            for evidence in (
+                dict(trace_ip=warp),
+                dict(trace_ip=warp, exit_lookup='ipsb'),
+                dict(trace_ip=warp, exit_lookup='trace', exit_ip_sites={warp: list(TRACE_SITES.values())}),
+                dict(purity_ip_mismatch=True, purity_mismatch_ip=warp),
+            ):
+                with self.subTest(mode=mode, evidence=evidence):
+                    record = dict(evidence, exit_samples=[['8.8.8.8'] * 3] * 2)
+                    self.assertEqual(history.evaluate(self.node, record)[0], DYNAMIC)
+                    self.assertNotIn('cf_warp_split_ip', record)
+
+    def test_cf_warp_split_exempts_two_round_general_exit_without_polluting_score(self):
+        for warp_ip in ('104.28.1.2', '104.16.0.1', '172.64.1.1', '162.158.1.1', '198.41.128.1', '2606:4700::1'):
+            self.assertTrue(is_cf_warp_ip(warp_ip), warp_ip)
+        for non_warp in ('1.1.1.1', '1.0.0.1', '8.8.8.8', '10.0.0.1', '', None):
+            self.assertFalse(is_cf_warp_ip(non_warp), non_warp)
+
+        self.cfg.data = {'exit_verification': 'strict', 'exit_policy': 'fixed'}
+        history = ExitHistory(self.cfg)
+        history.local_ip = '4.2.2.250'
+        general = '8.8.4.4'
+        warp = '104.28.3.4'
+
+        # 1) Trace returns WARP IP (and _score_connected copied it into exit_ip with score/attrs):
+        #    verify() must keep general exit_ip, record cf_warp_split_ip, and strip WARP score/attrs.
+        rec_trace = {
+            'connected': True,
+            'exit_samples': [[general] * 3] * 2,
+            'trace_ip': warp,
+            'exit_lookup': 'trace',
+            'exit_ip': warp,
+            'score': 77,
+            'measured': True,
+            'is_residential': False,
+            'country': 'US',
+        }
+        history.verify([self.node], {dedup_key(self.node): rec_trace})
+        self.assertTrue(rec_trace.get('fixed_exit'))
+        self.assertEqual(rec_trace['exit_ip'], general)
+        self.assertEqual(rec_trace['cf_warp_split_ip'], warp)
+        self.assertIsNone(rec_trace.get('score'))
+        self.assertIsNone(rec_trace.get('is_residential'))
+        self.assertIsNone(rec_trace.get('country'))
+
+        # 2) Same-family IPPure mismatch returns WARP IP -> exempt, keep general exit.
+        node2 = dict(self.node, name='second', port=444)
+        rec_mismatch = {
+            'connected': True,
+            'exit_samples': [[general] * 3] * 2,
+            'purity_ip_mismatch': True,
+            'purity_mismatch_ip': '104.28.9.9',
+            'exit_ip_sites': {'104.28.9.9': [DEFAULTS['purity_info_url']]},
+        }
+        reason, observed = history.evaluate(node2, rec_mismatch)
+        self.assertIsNone(reason)
+        self.assertEqual(observed, [general])
+        self.assertEqual(rec_mismatch['cf_warp_split_ip'], '104.28.9.9')
+
+        # 3) Non-WARP mismatch (1.1.1.1) and single-round samples still reject as DYNAMIC.
+        self.assertEqual(history.evaluate(node2, {
+            'exit_samples': [[general] * 3] * 2,
+            'purity_ip_mismatch': True,
+            'purity_mismatch_ip': '1.1.1.1',
+        })[0], DYNAMIC)
+        self.assertEqual(history.evaluate(node2, {
+            'exit_samples': [[general]],
+            'purity_ip_mismatch': True,
+            'purity_mismatch_ip': warp,
+        })[0], DYNAMIC)
+        # 4) Cross-family mismatch (IPv6 WARP vs IPv4 general) still rejects as DYNAMIC.
+        self.assertEqual(history.evaluate(node2, {
+            'exit_samples': [[general] * 3] * 2,
+            'purity_ip_mismatch': True,
+            'purity_mismatch_ip': '2606:4700::1',
+        })[0], DYNAMIC)
+
+    def test_ipquery_result_parses_risk_fields_safely(self):
+        parsed = _ipquery_result({
+            'ip': '8.8.8.8',
+            'location': {'country_code': 'us'},
+            'isp': {'asn': 'AS15169', 'org': 'Google'},
+            'risk': {
+                'risk_score': 12.8,
+                'is_datacenter': True,
+                'is_proxy': False,
+                'is_vpn': 'yes',
+                'is_tor': False,
+                'is_mobile': None,
+            },
+        })
+        self.assertEqual(parsed['risk_score'], 12)
+        self.assertIs(parsed['is_datacenter'], True)
+        self.assertIs(parsed['is_proxy'], False)
+        self.assertIsNone(parsed['is_vpn'])
+        self.assertIs(parsed['is_tor'], False)
+        self.assertIsNone(parsed['is_mobile'])
+
+        bad_score = _ipquery_result({'ip': '8.8.8.8', 'risk': {'risk_score': True}})
+        self.assertIsNone(bad_score['risk_score'])
+        out_of_range = _ipquery_result({'ip': '8.8.8.8', 'risk': {'risk_score': 101}})
+        self.assertIsNone(out_of_range['risk_score'])
+
+    def test_entry_route_group_and_best_per_exit_multi_entry_modes(self):
+        self.assertEqual(entry_route_group({'server': '1.2.3.4'}), 'v4:1.2.3.0/24')
+        self.assertEqual(entry_route_group({'server': ' 1.2.3.99:443 '}), 'v4:1.2.3.0/24')
+        self.assertEqual(entry_route_group({'server': '[2001:db8:1:abcd::5]:443'}), 'v6:2001:db8:1::/48')
+        self.assertEqual(entry_route_group({'server': 'gz1.transit.example.com'}), 'dom:example.com')
+        self.assertEqual(entry_route_group({'server': 'hk.edge.foo.com.cn'}), 'dom:foo.com.cn')
+        self.assertEqual(entry_route_group({'server': 'uk.edge.bar.co.uk'}), 'dom:bar.co.uk')
+
+        # 3 nodes share exit 8.8.8.8 & protocol vless:
+        #   a1 & a2 share entry domain airport-a.com (delays 10ms, 15ms)
+        #   b1 uses airport-b.com (delay 30ms)
+        a1 = dict(self.node, name='a1', type='vless', server='gz1.airport-a.com', port=443)
+        a2 = dict(self.node, name='a2', type='vless', server='gz2.airport-a.com', port=444)
+        b1 = dict(self.node, name='b1', type='vless', server='hk1.airport-b.com', port=445)
+        nodes = [a1, a2, b1]
+        records = {
+            dedup_key(a1): dict(exit_ip='8.8.8.8', connectivity_attempts=3, connectivity_successes=3, delay_ms=10),
+            dedup_key(a2): dict(exit_ip='8.8.8.8', connectivity_attempts=3, connectivity_successes=3, delay_ms=15),
+            dedup_key(b1): dict(exit_ip='8.8.8.8', connectivity_attempts=3, connectivity_successes=3, delay_ms=30),
+        }
+
+        # Mode entry_subnet: keeps a1 (dom:airport-a.com) and b1 (dom:airport-b.com), drops a2.
+        dec_sub = {}
+        rej_sub = []
+        kept_sub = best_per_exit(nodes, records, rej_sub, decisions_out=dec_sub, dedup_mode='entry_subnet')
+        self.assertEqual([p['name'] for p in kept_sub], ['a1', 'b1'])
+        self.assertEqual(len(rej_sub), 1)
+        self.assertEqual(dec_sub[config_id(a1)]['exit_group_key'], 'vless|8.8.8.8|dom:airport-a.com')
+        self.assertEqual(dec_sub[config_id(a1)]['decision_role'], 'winner')
+        self.assertEqual(dec_sub[config_id(a2)]['decision_role'], 'standby')
+        self.assertEqual(dec_sub[config_id(b1)]['exit_group_key'], 'vless|8.8.8.8|dom:airport-b.com')
+        self.assertEqual(dec_sub[config_id(b1)]['decision_role'], 'winner')
+
+        # Mode exit_protocol + max_per_exit=2: picks a1 AND b1 (preferring distinct entry_route_group over faster a2!).
+        dec_multi = {}
+        rej_multi = []
+        kept_multi = best_per_exit(nodes, records, rej_multi, decisions_out=dec_multi,
+                                   dedup_mode='exit_protocol', max_per_exit=2)
+        self.assertEqual([p['name'] for p in kept_multi], ['a1', 'b1'])
+        self.assertEqual(dec_multi[config_id(a1)]['decision_role'], 'winner')
+        self.assertEqual(dec_multi[config_id(b1)]['decision_role'], 'winner')
+        self.assertEqual(dec_multi[config_id(b1)]['tie_break_basis'], 'entry_diversity')
+        self.assertEqual(dec_multi[config_id(a2)]['decision_role'], 'standby')
+        self.assertEqual(dec_multi[config_id(a2)]['winner_config_id'], config_id(a1))
+
+        # When all candidates share the same entry_route_group, max_per_exit=2 still fills from same group.
+        kept_same = best_per_exit([a1, a2], records, [], dedup_mode='exit_protocol', max_per_exit=2)
+        self.assertEqual([p['name'] for p in kept_same], ['a1', 'a2'])
 
     async def test_notification_breakdown_and_byte_limit(self):
         report = {'rejections': {DYNAMIC: ['node'], UNKNOWN: []}}

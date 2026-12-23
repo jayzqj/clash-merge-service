@@ -156,6 +156,52 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.post(url).status_code, 404)
             self.assertEqual(probe.call_count, 1)
 
+    def test_retest_backend_identity_and_disabled_default_keyword(self):
+        from fastapi import HTTPException
+        from app.api_nodes import _retest_chain
+        from app.purity import build_mihomo_config
+
+        front = dict(name="入口", type="vless", server="front.invalid", port=443)
+        node = dict(name="静态", type="socks5", server="gateway.invalid", port=1080)
+        detail = {"node": {"config_id": config_id(node), "display_name": node["name"],
+                           "decision_role": "winner"},
+                  "sources": [{"source_id": "sub-alpha", "alias_name": node["name"]}]}
+        self.cfg.data["backend_keywords"] = []
+        configs = []
+
+        def start(checker, proxies):
+            target = checker.check_front
+            configs.append(build_mihomo_config(
+                proxies, target["name"] if target else None, 1, 2,
+                backend_keywords=checker.backend_keywords, backend_keys=checker.backend_keys))
+            checker.proc = SimpleNamespace(poll=lambda: None)
+            checker.connection_samples[node["name"]] = {"connectivity_targets": []}
+            return True
+
+        with patch("app.api_nodes._snapshot_proxies", return_value=[node, front]), \
+                patch.object(MihomoChecker, "start", start), patch.object(MihomoChecker, "stop"), \
+                patch.object(MihomoChecker, "check_connection", return_value=10):
+            retest_node(self.cfg, *_retest_chain(self.cfg, detail))
+            self.assertNotIn("dialer-proxy", configs[-1]["proxies"][0])
+            for by_source in (True, False):
+                self.cfg.subscriptions[0]["backend"] = by_source
+                self.cfg.data["backend_keywords"] = [] if by_source else ["住宅"]
+                detail["sources"][0]["alias_name"] = "原名" if by_source else "住宅出口"
+                with self.assertRaises(HTTPException) as error:
+                    _retest_chain(self.cfg, detail)
+                self.assertEqual(error.exception.status_code, 409)
+                detail["probe"] = {"front_chain": [config_id(front)]}
+                retest_node(self.cfg, *_retest_chain(self.cfg, detail))
+                self.assertEqual(configs[-1]["proxies"][0]["dialer-proxy"], front["name"])
+                detail.pop("probe")
+            detail["node"]["front_config_id"] = config_id(front)
+            self.cfg.data["backend_keywords"] = []
+            self.assertEqual(_retest_chain(self.cfg, detail), (node, front))
+            detail["node"]["front_config_id"] = config_id(node)
+            with self.assertRaises(HTTPException) as error:
+                _retest_chain(self.cfg, detail)
+            self.assertEqual(error.exception.status_code, 409)
+
     def test_retest_isolated_median_fallback_failure_and_cleanup(self):
         node = {"name": "JP", "type": "anytls", "server": "jp.example.com", "port": 443}
         self.cfg.data.update(connectivity_rounds=3, connectivity_enabled=False)

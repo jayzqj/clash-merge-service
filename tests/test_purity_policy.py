@@ -151,6 +151,75 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         self.assertEqual(stats["purity_reused"], 1)
         self.assertEqual(stats["unmeasured_kept"], 1)
 
+    def test_ipquery_fallback_on_rate_limit_without_polluting_history(self):
+        p_ok = node(0)
+        p_cool = node(1)
+        p_mismatch_ip = node(2)
+        p_no_rl = node(3)
+        ps = [p_ok, p_cool, p_mismatch_ip, p_no_rl]
+        records = {
+            dedup_key(p_ok): {
+                "connected": True, "measured": False, "score": None, "exit_ip": "8.8.8.8",
+                "rate_limited": True, "ipquery": {"ip": "8.8.8.8", "risk_score": 10},
+            },
+            dedup_key(p_cool): {
+                "connected": True, "measured": False, "score": None, "exit_ip": "8.8.4.4",
+                "score_cooldown": {"seconds": 20, "rate_limited": True}, "ipquery": {"ip": "8.8.4.4", "risk_score": 12},
+            },
+            dedup_key(p_mismatch_ip): {
+                "connected": True, "measured": False, "score": None, "exit_ip": "1.1.1.1",
+                "rate_limited": True, "ipquery": {"ip": "9.9.9.9", "risk_score": 5},
+            },
+            dedup_key(p_no_rl): {
+                "connected": True, "measured": False, "score": None, "exit_ip": "4.2.2.1",
+                "rate_limited": False, "ipquery": {"ip": "4.2.2.1", "risk_score": 5},
+            },
+        }
+        applied = apply_history(self.cfg, ps, records)
+        self.assertEqual(applied[dedup_key(p_ok)]["score"], 10)
+        self.assertEqual(applied[dedup_key(p_ok)]["score_source"], "ipquery_fallback")
+        self.assertEqual(applied[dedup_key(p_cool)]["score"], 12)
+        self.assertEqual(applied[dedup_key(p_cool)]["score_source"], "ipquery_fallback")
+        self.assertIsNone(applied[dedup_key(p_mismatch_ip)]["score"])
+        self.assertIsNone(applied[dedup_key(p_no_rl)]["score"])
+
+        # Must NOT persist ipquery_fallback scores into purity_history.json.
+        persisted = json.loads((self.root / "purity_history.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted, {})
+
+        # Fallback scores pass filter_by_purity when within threshold.
+        self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
+        kept, _ = filter_by_purity(self.cfg, ps, applied)
+        self.assertEqual(kept, [p_ok, p_cool])
+
+        # Disabled when purity_enabled=False.
+        self.cfg.data["purity_enabled"] = False
+        applied_off = apply_history(self.cfg, [p_ok], {dedup_key(p_ok): dict(records[dedup_key(p_ok)])})
+        self.assertIsNone(applied_off[dedup_key(p_ok)]["score"])
+
+    def test_filter_by_purity_optional_keep_unscored_on_rate_limit(self):
+        p_rl = node(0)
+        p_cd = node(1)
+        p_plain_none = node(2)
+        p_high = node(3)
+        ps = [p_rl, p_cd, p_plain_none, p_high]
+        records = {
+            dedup_key(p_rl): {"connected": True, "score": None, "rate_limited": True},
+            dedup_key(p_cd): {"connected": True, "score": None, "score_cooldown": {"seconds": 15, "rate_limited": True}},
+            dedup_key(p_plain_none): {"connected": True, "score": None, "score_cooldown": {"seconds": 15, "rate_limited": False}},
+            dedup_key(p_high): {"connected": True, "score": 80, "rate_limited": True},
+        }
+        self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
+        kept_default, stats_default = filter_by_purity(self.cfg, ps, records)
+        self.assertEqual(kept_default, [])
+        self.assertEqual(stats_default["purity_rate_limit_kept"], 0)
+
+        self.cfg.data["purity_keep_unscored_on_rate_limit"] = True
+        kept_rl, stats_rl = filter_by_purity(self.cfg, ps, records)
+        self.assertEqual(kept_rl, [p_rl, p_cd])
+        self.assertEqual(stats_rl["purity_rate_limit_kept"], 2)
+        self.assertEqual(stats_rl["purity_filter_excluded"], 2)
+
 
 class SettingsTests(ConfigFixture, unittest.TestCase):
     def setUp(self):
