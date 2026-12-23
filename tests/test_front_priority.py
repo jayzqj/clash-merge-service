@@ -11,9 +11,9 @@ from app import pipeline
 from app.config import Config, DEFAULTS
 from app.connectivity import ensure_ipv6_entries, filter_connected
 from app.converter import _matching_nodes, apply_exclude, build_proxy_groups, parse_ini
-from app.dialer import front_group_from_ini
+from app.dialer import front_group_from_ini, is_backend
 from app.groups import fill_current_front_groups
-from app.merge import dedup_key
+from app.merge import config_id, dedup_key
 from app.names import FRONT_MARKER, parse_score
 from app.output_names import append_ipv4_names
 from app.purity import MihomoChecker, build_mihomo_config
@@ -172,24 +172,33 @@ class FrontPriorityTests(ConfigFixture, unittest.TestCase):
         back, front = node("静态 racknerd", 1), node("racknerd-tuic", 2, "tuic")
         for passed in (False, True):
             with self.subTest(passed=passed):
-                fake = Mock()
-                fake.proc.poll.return_value = None
-                fake.connection_batch.return_value = {back["name"]: 12} if passed else {}
-                fake.connection_samples = {back["name"]: {"connectivity_attempts": 3,
-                    "connectivity_successes": 2 if passed else 0, "connectivity_required": 2}}
-                fake.check_one.return_value = {"measured": False, "score": None}
                 checker = MihomoChecker(self.cfg)
-                with patch("app.purity.MihomoChecker", return_value=fake):
+
+                def start(worker, proxies):
+                    worker.proc = Mock()
+                    worker.proc.poll.return_value = None
+                    worker.connection_samples = {back["name"]: {
+                        "connectivity_attempts": 3,
+                        "connectivity_successes": 2 if passed else 0,
+                        "connectivity_required": 2,
+                    }}
+                    return True
+
+                delays = {back["name"]: 12} if passed else {}
+                with (patch.object(MihomoChecker, "start", start),
+                      patch.object(MihomoChecker, "stop"),
+                      patch.object(MihomoChecker, "connection_batch", return_value=delays) as batch,
+                      patch.object(MihomoChecker, "check_one", return_value={"measured": False, "score": None}) as score):
                     rec = checker._check_shard([back], 0, front)[dedup_key(back)]
-                fake.connection_batch.assert_called_once_with([back])
+                batch.assert_called_once_with([back])
                 self.assertEqual(rec["connected"], passed)
                 self.assertNotIn("connectivity_skipped", rec)
                 self.assertEqual(rec["connectivity_attempts"], 3)
                 self.assertEqual(rec["front_key"], dedup_key(front))
                 if passed:
-                    fake.check_one.assert_called_once_with(back)
+                    score.assert_called_once_with(back)
                 else:
-                    fake.check_one.assert_not_called()
+                    score.assert_not_called()
 
     def test_purity_excluded_front_cannot_displace_a_publishable_chain(self):
         self.cfg.data.update(connectivity_skip_keywords=[], purity_filter_enabled=True, purity_threshold=15)
@@ -232,6 +241,17 @@ class FrontNameTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CheckerAddressFamilyTests(unittest.TestCase):
+    def test_source_backend_key_is_checked_before_domain_defaults(self):
+        back = dict(node("landing", 1080, "socks5"), server="gateway.example.invalid")
+        front = node("verified", 443)
+        keys = {dedup_key(back)}
+        with self.assertRaisesRegex(ValueError, "前置"):
+            build_mihomo_config([back], None, 7890, 9090, backend_keys=keys)
+        cfg = build_mihomo_config([back], front["name"], 7890, 9090, [front], backend_keys=keys)
+        self.assertEqual(cfg["proxies"][0]["dialer-proxy"], front["name"])
+        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4-prefer")
+        self.assertEqual(keys, {dedup_key(back)})
+
     def test_ipv6_front_with_ipv4_domain_gateway_keeps_original_nodes_unchanged(self):
         front = dict(node("racknerd-tuic", 443, "tuic"), server="2001:db8::1")
         back = dict(node("静态 backend", 8080), server="gateway.example.invalid")
@@ -357,7 +377,7 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         ini = ('[custom]\nexclude_remarks=(?i)racknerd\n'
                'custom_proxy_group=自建`select`racknerd\nruleset=自建,[]FINAL\n')
         with patch.object(pipeline, 'fetch_subscription', AsyncMock(return_value=nodes)), \
-             patch.object(pipeline, 'fetch_text', AsyncMock(return_value=ini)), \
+             patch.object(pipeline, 'fetch_text_cached', AsyncMock(return_value=(ini, False))), \
              patch.object(pipeline.converter_mod, 'fetch_base', AsyncMock(return_value={})), \
              patch.object(MihomoChecker, '_run_stage', side_effect=AssertionError('unexpected probe')), \
              patch.object(pipeline, 'run_process', return_value=Mock(returncode=0)):
@@ -392,6 +412,81 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc["proxy-groups"], [{"name": "前置", "type": "select", "proxies": fronts}])
         self.assertTrue(all(p["dialer-proxy"] == "前置" for p in backs))
 
+    async def test_managed_and_imported_backends_survive_merge_and_reapply(self):
+        source = {"id": "landing", "url": "https://example.invalid/landing", "backend": True, "min_nodes": 1}
+        self.cfg.subscriptions.append(source)
+        self.cfg.data.update(backend_keywords=["ISP"], min_nodes_per_subscription=4,
+                             fetch_direct_fallback=False, ini_url="https://example.invalid/rules")
+        self.cfg.save()
+        cfg = Config.load(self.cfg.path)
+        front = node("US front", 101, "socks5")
+        landing = node("US home", 102, "socks5")
+        imported = node("US imported", 103, "socks5")
+        keyword = node("US isp", 104, "socks5")
+        forged = dict(front, _backend_source=True)
+        self.assertFalse(is_backend(forged))
+        payloads = {
+            cfg.subscriptions[0]["url"]: [forged, landing, dict(imported, **{"dialer-proxy": "untrusted"}), keyword],
+            source["url"]: [dict(landing, name="duplicate", _backend_source=True)],
+        }
+        ini = ("[custom]\ncustom_proxy_group=本轮前置分组`select`.*\n"
+               "custom_proxy_group=后置分组`select`[]REJECT\nruleset=DIRECT,[]FINAL\n")
+        offline = False
+
+        async def read_body(client, url, **kwargs):
+            if offline and url in (source["url"], cfg.ini_url):
+                raise pipeline.FetchError("fetch", "offline", kind="transient")
+            body = ini if url == cfg.ini_url else yaml.safe_dump({"proxies": payloads[url]})
+            return {}, body.encode()
+
+        def stage(checker, nodes, front=None):
+            return {dedup_key(p): {"connected": True, "measured": True, "country": "US", "score": 5,
+                                   "exit_samples": [[f"8.8.4.{p['port']}"] * 3] * 2,
+                                   "front_key": dedup_key(front) if front else None} for p in nodes}
+
+        with patch("app.fetcher.read_body", side_effect=read_body), \
+             patch.object(MihomoChecker, "_run_stage", stage), \
+             patch.object(pipeline, "run_process", return_value=Mock(returncode=0)):
+            first = await pipeline.run_pipeline(cfg, pipeline.ServiceState())
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["dedup_removed"], 1)
+            self.assertEqual(len(first["tested_chains"]), 3)
+            routes = pipeline.DecisionRecorder(cfg).previous_winner_routes()
+            self.assertEqual(routes[config_id(landing)], config_id(front))
+            offline = True
+            cfg.data["purity_enabled"] = False
+            for task in (pipeline.reapply_rules, pipeline.run_pipeline):
+                report = await task(cfg, pipeline.ServiceState())
+                self.assertTrue(report["ok"], report)
+                self.assertTrue(report["ini_cached_fallback"])
+                output = Path(cfg.output_path).read_text(encoding="utf-8")
+                self.assertNotIn("_backend_source", output)
+                self.assertNotIn("untrusted", output)
+                doc = yaml.safe_load(output)
+                nodes = {p["port"]: p for p in doc["proxies"]}
+                self.assertNotIn("dialer-proxy", nodes[101])
+                self.assertIn("【本轮前置-3】", nodes[101]["name"])
+                for port in (102, 103, 104):
+                    self.assertEqual(nodes[port]["dialer-proxy"], nodes[101]["name"])
+                self.assertEqual(report["backend_groups_filled"]["后置分组"], 3)
+            self.assertEqual(report["sources_cache_fallback"], ["landing"])
+
+    async def test_invalid_ini_cannot_replace_cached_rules(self):
+        ini = "[custom]\nruleset=DIRECT,[]FINAL\n"
+        offline = pipeline.FetchError("fetch", "offline", kind="transient")
+        self.cfg.data.update(ini_url="https://example.invalid/rules", fetch_direct_fallback=False)
+        responses = [({}, ini.encode()), ({}, b""), ({}, b"<html>error</html>"), offline]
+        async with pipeline.make_client(cfg=self.cfg) as client:
+            with patch("app.fetcher.read_body", side_effect=responses):
+                await pipeline._fetch_ini(self.cfg, client, {})
+                for _ in range(2):
+                    with self.assertRaises(pipeline.FetchError):
+                        await pipeline._fetch_ini(self.cfg, client, {})
+                report = {}
+                text, _ = await pipeline._fetch_ini(self.cfg, client, report)
+                self.assertEqual(text, ini)
+                self.assertTrue(report["ini_cached_fallback"])
+
     async def test_round_marks_actual_front_and_reapply_preserves_chain(self):
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
         tuic = dict(node("tu5-racknerd", 100, "tuic"), server="2001:4860::1")
@@ -421,8 +516,8 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         def group_members(doc):
             return next(g["proxies"] for g in doc["proxy-groups"] if "本轮前置" in g["name"])
 
-        with patch.object(pipeline, "fetch_subscription", AsyncMock(side_effect=lambda *a: copy.deepcopy(ps))), \
-             patch.object(pipeline, "fetch_text", AsyncMock(side_effect=lambda *a: ini)), \
+        with patch.object(pipeline, "fetch_subscription", AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(ps))), \
+             patch.object(pipeline, "fetch_text_cached", AsyncMock(side_effect=lambda *a, **kw: (ini, False))), \
              patch.object(pipeline.converter_mod, "fetch_base", AsyncMock(return_value={"ipv6": False, "dns": {"ipv6": False}})), \
              patch.object(MihomoChecker, "_run_stage", stage), \
              patch.object(pipeline, "_write_output", side_effect=write):

@@ -60,7 +60,10 @@ def _retest_chain(cfg, detail):
     chain = probe.get("front_chain") or []
     if len(chain) > 1:
         raise HTTPException(409, "该批次记录了多级前置，无法还原测速链路")
-    front_id = chain[0] if chain else node.get("front_config_id")
+    front_ids = {cid for cid in [*chain, node.get("front_config_id"), probe.get("front_config_id")] if cid}
+    if len(front_ids) > 1 or node["config_id"] in front_ids or (chain and not chain[0]):
+        raise HTTPException(409, "该批次的前置链路记录冲突，无法重测")
+    front_id = next(iter(front_ids), None)
     wanted = {node["config_id"]}
     if front_id:
         wanted.add(front_id)
@@ -90,16 +93,19 @@ def _retest_chain(cfg, detail):
             raise HTTPException(422, f"{reason}，无法重测")
     # A recorded chain survives changes to source settings and display names.
     if front_id:
-        if not front or front_id == node["config_id"] or is_udp(proxy):
+        if not front or is_udp(proxy) or is_backend(front, keywords=()):
             raise HTTPException(409, "无法还原该节点的前置链路，请重新执行整轮检测")
         return proxy, front
     sources = detail.get("sources") or []
-    source_ids = {source.get("source_id") for source in sources if source.get("source_id")}
+    # Use the selected run's role. Only legacy references need today's source settings.
+    legacy = [source for source in sources if source.get("requires_front") is None]
+    source_ids = {source.get("source_id") for source in legacy if source.get("source_id")}
     by_source = any(s.get("id") in source_ids and s.get("backend") is True for s in cfg.subscriptions)
-    aliases = [s["alias_name"] for s in sources if s.get("alias_name")]
-    by_name = any(is_backend(dict(proxy, name=name), cfg.backend_keywords)
-                  for name in aliases or [proxy["name"]])
-    if not is_udp(proxy) and (by_source or by_name or proxy.get("dialer-proxy")):
+    aliases = [s["alias_name"] for s in legacy if s.get("alias_name")]
+    by_name = (not sources or bool(legacy)) and any(
+        is_backend(dict(proxy, name=name), cfg.backend_keywords) for name in aliases or [proxy["name"]])
+    requires_front = any(s.get("requires_front") is True for s in sources)
+    if not is_udp(proxy) and (requires_front or by_source or by_name or is_backend(proxy, keywords=())):
         raise HTTPException(409, "无法还原该节点的前置链路，请重新执行整轮检测")
     return proxy, None
 
@@ -115,6 +121,7 @@ class PolicyPreviewIn(BaseModel):
     exit_dedup_enabled: bool | None = Field(default=None, strict=True)
     exit_dedup_mode: Literal["exit_protocol", "entry_subnet"] | None = None
     exit_dedup_max_per_exit: int | None = Field(default=None, strict=True, ge=1, le=10)
+    purity_keep_unscored_on_rate_limit: bool | None = Field(default=None, strict=True)
     purity_enabled: bool | None = None
     purity_attr_mode: Literal["shadow", "dual_track", "exit_only"] | None = None
     purity_filter_enabled: bool | None = None

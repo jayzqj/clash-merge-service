@@ -101,6 +101,24 @@ class NodeImportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             import_source('x' * (MAX_SOURCE_LENGTH + 1))
 
+    def test_invalid_and_duplicate_security_fields(self):
+        for query in ("mport=" + "9" * 5000, "mport=443&mport=444",
+                      "insecure=0&insecure=1", "sni=a&peer=b", "pinSHA256=bad&pinSHA256=" + "ab" * 32):
+            with self.assertRaises(LinkImportError):
+                parse_link("hy2://secret@edge.invalid:443?" + query)
+        for plugin in ("obfs-local;obfs=tls;obfs=http", "v2ray-plugin;tls;tls",
+                       "v2ray-plugin;tls=false", "v2ray-plugin;skip-cert-verify",
+                       "v2ray-plugin;mode=quic", "obfs-local;obfs=tls&plugin=obfs-local"):
+            with self.assertRaises(LinkImportError):
+                parse_link("ss://YWVzLTEyOC1nY206cA@edge.invalid:443/?plugin=" + plugin)
+
+    def test_native_hopping_uses_mihomo_ports(self):
+        original = {"type": "hysteria2", "server": "edge.invalid", "port-range": "1000-2000"}
+        self.assertEqual(parse_node_source(json.dumps(original))[0]["ports"], "1000-2000")
+        for ports in ("1-99999", "9" * 5000, "443"):
+            with self.assertRaises(ValueError):
+                parse_node_source(json.dumps(dict(original, port=443, ports=ports)))
+
     async def test_httpupgrade_hy2_mport_and_benign_query_params(self):
         # httpupgrade transport maps to ws + v2ray-http-upgrade: True
         vless_up = (
@@ -129,14 +147,14 @@ class NodeImportTests(unittest.IsolatedAsyncioTestCase):
         # Hysteria2 mport: range, multi-segment, and omitted :port
         hy2_range = parse_link('hy2://secret-pass@edge.example.invalid:443?sni=hy2.example&mport=20000-50000#hy2-r')
         self.assertEqual(hy2_range['port'], 443)
-        self.assertEqual(hy2_range['port-range'], '20000-50000')
+        self.assertEqual(hy2_range['ports'], '20000-50000')
 
         hy2_multi = parse_link('hysteria2://secret-pass@edge.example.invalid:443?mport=20000-30000,40000-50000#hy2-m')
         self.assertEqual(hy2_multi['ports'], '20000-30000,40000-50000')
 
         hy2_mport_only = parse_link('hy2://secret-pass@edge.example.invalid?mport=20000-50000#hy2-only')
         self.assertNotIn('port', hy2_mport_only)
-        self.assertEqual(hy2_mport_only['port-range'], '20000-50000')
+        self.assertEqual(hy2_mport_only['ports'], '20000-50000')
 
         # Invalid mport values raise LinkImportError without leaking password
         for bad_mport in ('', 'abc', '50000-20000', '0-100', '1-70000', '20000-30000,'):

@@ -39,16 +39,16 @@ Ini facts verified 2026-11-12 (live fetch of the ini):
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
-import time
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
 import httpx
 import yaml
 
-from app.fetcher import FetchError
+from app.fetcher import FetchError, fetch_text_cached
 from app.names import EXIT_MARKER_RX, is_racknerd, strip_front_marker, strip_score_prefix
 
 log = logging.getLogger(__name__)
@@ -184,7 +184,7 @@ def _parse_ruleset(body: str) -> IniRuleset | None:
             behavior, fmt = b, f
             break
     if not (url.startswith("http://") or url.startswith("https://")):
-        log.warning("converter: unsupported ruleset source %r, skipped", second)
+        log.warning("converter: unsupported ruleset source, skipped")
         return None
     interval = 3600
     if len(parts) > 2:
@@ -261,8 +261,8 @@ def apply_exclude(proxies: list[dict], ini: IniData,
         return proxies, 0
     try:
         rx = re.compile(ini.exclude_regex)
-    except re.error as e:
-        log.warning("converter: bad exclude_remarks regex: %s", e)
+    except re.error:
+        log.warning("converter: bad exclude_remarks regex")
         return proxies, 0
     if name_of is None:
         def name_of(p):
@@ -281,7 +281,7 @@ def _matching_nodes(proxies: list[dict], regexes: list[str]) -> list[str]:
         try:
             rx = re.compile(rx_text)
         except re.error:
-            log.warning("converter: bad group regex %r, skipped", rx_text)
+            log.warning("converter: bad group regex, skipped")
             continue
         for p in proxies:
             name = str(p.get("name", ""))
@@ -396,56 +396,48 @@ async def fetch_base(client: httpx.AsyncClient, ini: IniData) -> dict:
     of silently publishing a config built on FALLBACK_BASE."""
     if not ini.base_url:
         return dict(FALLBACK_BASE)
-    from app.fetcher import (
-        atomic_write_text,
-        is_transient_error,
-        read_body,
-        record_cache_fallback,
-        rule_cache_path,
-        rule_cache_ttl_hours,
-    )
-    existing = getattr(client, "_merge_base_fallbacks", None)
-    if isinstance(existing, set):
-        existing.discard(ini.base_url)
-    cache_path = rule_cache_path(client, "base", ini.base_url, ext="yaml")
-    ttl = rule_cache_ttl_hours(client)
+    base = {}
+
+    def validate(text):
+        nonlocal base
+        base = yaml.safe_load(text)
+        if not isinstance(base, dict) or not base or not all(isinstance(key, str) for key in base):
+            raise ValueError
+        groups = base.get("proxy-groups") or []
+        rules = base.get("rules") or []
+        if not isinstance(groups, list) or any(not isinstance(g, dict) for g in groups):
+            raise ValueError
+        if not isinstance(rules, list) or any(not isinstance(rule, str) for rule in rules):
+            raise ValueError
+        json.dumps(base, allow_nan=False, ensure_ascii=False).encode("utf-8")
+
     try:
-        _, body = await read_body(client, ini.base_url, timeout=30)
-    except Exception as e:  # noqa: BLE001 - reported as a convert failure unless transient cache hit
-        if is_transient_error(e) and cache_path is not None and ttl > 0 and cache_path.is_file():
-            try:
-                if (time.time() - cache_path.stat().st_mtime) <= ttl * 3600:
-                    cached = yaml.safe_load(cache_path.read_text(encoding="utf-8"))
-                    if isinstance(cached, dict):
-                        _mark_base_fallback(client, ini.base_url)
-                        record_cache_fallback(client, "clash_rule_base")
-                        return cached
-            except Exception:  # noqa: BLE001 - invalid/unreadable cache falls through
-                pass
-        if isinstance(e, FetchError):
-            raise FetchError(
-                "convert",
-                f"clash_rule_base fetch failed: {e.reason}",
-                kind=e.kind,
-                http_status=e.http_status,
-            ) from e
-        raise FetchError("convert", f"clash_rule_base fetch failed: "
-                         f"{type(e).__name__}: {e}"[:300]) from e
-    try:
-        raw_text = body.decode("utf-8-sig", errors="replace")
-        base = yaml.safe_load(raw_text)
-    except Exception as e:  # noqa: BLE001 - reported as a convert failure
-        raise FetchError("convert", f"clash_rule_base fetch failed: "
-                         f"{type(e).__name__}: {e}"[:300]) from e
-    if not isinstance(base, dict):
-        raise FetchError("convert", "clash_rule_base is not a YAML mapping")
-    if cache_path is not None and ttl > 0:
-        try:
-            atomic_write_text(cache_path, raw_text)
-        except OSError as exc:
-            log.warning("converter: base cache write failed for %s: %s",
-                        cache_path.name, type(exc).__name__)
+        _, cached = await fetch_text_cached(
+            ini.base_url, client, cache_kind="clash_rule_base",
+            allow_cache_fallback=True, validator=validate,
+        )
+    except FetchError as exc:
+        raise FetchError("convert", f"clash_rule_base fetch failed: {exc.reason}",
+                         kind=exc.kind, http_status=exc.http_status) from None
+    if cached:
+        _mark_base_fallback(client, ini.base_url)
+    else:
+        existing = getattr(client, "_merge_base_fallbacks", None)
+        if isinstance(existing, set):
+            existing.discard(ini.base_url)
     return base
+
+
+def _apply_test_defaults(doc: dict, template_groups=()) -> None:
+    doc.setdefault("unified-delay", True)
+    settings = {(g["name"], g["type"]): g for g in template_groups
+                if isinstance(g.get("name"), str) and g.get("type") in _TESTED_GROUP_TYPES}
+    for group in doc.get("proxy-groups") or []:
+        if not isinstance(group, dict) or group.get("type") not in _TESTED_GROUP_TYPES:
+            continue
+        template = settings.get((group.get("name"), group["type"]), {})
+        group.setdefault("lazy", template.get("lazy", True))
+        group.setdefault("expected-status", template.get("expected-status", "200-299"))
 
 
 def normalize_rule_types(doc: dict) -> dict:
@@ -481,9 +473,6 @@ async def convert(proxies: list[dict], ini_text: str,
     kept, excluded = apply_exclude([proxy for proxy in proxies if not is_racknerd(proxy)], ini)
     retained = {id(proxy) for proxy in kept}
     kept = [proxy for proxy in proxies if is_racknerd(proxy) or id(proxy) in retained]
-    base_fallbacks = getattr(client, "_merge_base_fallbacks", None)
-    if isinstance(base_fallbacks, set) and ini.base_url:
-        base_fallbacks.discard(ini.base_url)
     base = await fetch_base(client, ini)
     base_cached_fallback = bool(
         ini.base_url and ini.base_url in getattr(client, "_merge_base_fallbacks", ())
@@ -493,6 +482,7 @@ async def convert(proxies: list[dict], ini_text: str,
                         "proxy-providers")}
     doc["proxies"] = kept
     doc["proxy-groups"] = build_proxy_groups(kept, ini)
+    _apply_test_defaults(doc, base.get("proxy-groups") or [])
     providers, rules = build_rules(ini)
     if providers:
         doc["rule-providers"] = providers
@@ -523,21 +513,17 @@ async def remote_convert(merged_yaml_text: str, ini_url: str,
     from app.fetcher import read_body
     try:
         status, body = await read_body(client, url, timeout=120, check_status=False)
-    except httpx.HTTPError as e:
-        raise FetchError("convert", f"subconverter request failed: "
-                         f"{type(e).__name__}: {e}"[:300]) from e
-    text = body.decode("utf-8", errors="replace")
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise FetchError("convert", "subconverter request failed") from None
     if status != 200:
-        raise FetchError("convert",
-                         f"subconverter HTTP {status}: "
-                         f"{text[:200]}")
+        raise FetchError("convert", f"subconverter HTTP {status}")
     try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        raise FetchError("convert", f"subconverter returned invalid YAML: "
-                         f"{e}"[:300]) from e
+        doc = yaml.safe_load(body.decode("utf-8-sig"))
+    except Exception:
+        raise FetchError("convert", "subconverter returned invalid YAML") from None
     if not isinstance(doc, dict) or not doc.get("proxies"):
         raise FetchError("convert", "subconverter returned no proxies")
     # The remote service emits Clash Premium spellings (GEO-SITE /
     # GEO-IP); Mihomo rejects those, so normalize before returning.
+    _apply_test_defaults(doc)
     return normalize_rule_types(doc)

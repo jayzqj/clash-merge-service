@@ -7,11 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote
 
-from app.config import DEFAULTS
 from app.fixed_exit import (CN_SITES, IPQUERY, IPV6_SITES, SITES, TRACE_SITES, CHANGED, DYNAMIC, UNKNOWN,
                             ExitHistory, _ipquery_result, best_per_exit, entry_route_group,
                             is_cf_warp_ip, public_ipv4, sample_exit)
-from app.merge import config_id, dedup_key
+from app.merge import config_id, dedup_key, filter_by_country
+from app.purity_history import apply_history
 from app.schedule import now_cst
 from app.converter import exclude_match_name
 from app.output_names import append_ipv4_names
@@ -149,6 +149,86 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(record.get('exit_unverified'))
             self.assertNotIn('exit_ip', record)
         self.assertTrue(self.verify([[None, None]])['exit_unverified'])
+
+    def test_optional_mismatch_restores_only_final_ipquery_country(self):
+        self.cfg.data = dict(exit_verification='optional', exit_policy='any')
+        history = ExitHistory(self.cfg)
+        primary, other = '8.8.8.8', '9.9.9.9'
+        for index, query_ip in enumerate((primary, other)):
+            proxy = dict(self.node, name='🇺🇸 US', port=443 + index)
+            query = _ipquery_result({'ip': query_ip, 'location': {'country_code': 'jp'},
+                                     'risk': {'risk_score': 2}})
+            rec = dict(connected=True, exit_ip=primary, exit_samples=[[primary]],
+                       exit_ip_sites={primary: [IPQUERY]}, trace_ip=primary, ipquery=query,
+                       exit_lookup='ipquery', country='JP', purity_ip_mismatch=True,
+                       purity_mismatch_ip=other, score=4, measured=True, rate_limited=True,
+                       is_residential=True, asn=123)
+            records = {dedup_key(proxy): rec}
+            history.verify([proxy], records)
+            self.assertEqual(rec['exit_ip'], primary)
+            self.assertIsNone(rec.get('is_residential'))
+            self.assertIsNone(rec.get('asn'))
+            scored = apply_history(self.cfg, [proxy], records)
+            self.assertIsNone(scored[dedup_key(proxy)]['score'])
+            if query_ip == primary:
+                self.assertEqual((rec['country'], rec['exit_lookup']), ('JP', 'ipquery'))
+                self.assertEqual(filter_by_country([proxy], scored, {'US'})[0], [])
+                self.assertEqual(filter_by_country([proxy], scored, {'JP'})[0], [proxy])
+            else:
+                self.assertIsNone(rec.get('country'))
+                self.assertIsNone(rec.get('exit_lookup'))
+
+    def test_optional_mismatch_keeps_matching_trace_or_ipsb_country(self):
+        primary, other = '8.8.8.8', '9.9.9.9'
+        cfg = Config(dict(DEFAULTS, exit_verification='optional', exit_policy='any',
+                          purity_enabled=True, included_countries=['US']), self.cfg.path)
+        checker = MihomoChecker(cfg)
+        history = checker.exit_history = ExitHistory(cfg)
+        for provider in ('trace', 'ipsb'):
+            proxy = dict(self.node, name='🇺🇸 US ' + provider, port=443 if provider == 'trace' else 444)
+            rec = dict(connected=True, exit_samples=[[None, primary, primary]],
+                       exit_ip_sites={primary: list(SITES[:2])})
+            replies = [(primary, 'JP', None)]
+            if provider == 'ipsb':
+                replies.insert(0, (None, None, 'timeout'))
+            mismatch = dict(exit_ip=primary, purity_mismatch_ip=other, purity_ip_mismatch=True,
+                            measured=False, score=None, attr_status='ip_mismatch')
+            with self.subTest(provider=provider), patch.object(checker, '_select'), \
+                    patch.object(checker, '_query_exit', side_effect=replies), \
+                    patch.object(checker, 'check_one', return_value=mismatch):
+                checker._score_connected(checker, proxy, rec)
+                records = {dedup_key(proxy): rec}
+                history.verify([proxy], records)
+                self.assertEqual(rec['exit_ip'], primary)
+                self.assertEqual(rec.get('country'), 'JP')
+                self.assertEqual(rec['exit_lookup'], provider)
+                self.assertIsNone(rec.get('score'))
+                self.assertEqual(filter_by_country([proxy], records, {'US'})[0], [])
+                self.assertEqual(filter_by_country([proxy], records, {'JP'})[0], [proxy])
+
+    def test_relaxed_trace_split_survives_ipsb_fallback_only_with_exclusive_sites(self):
+        primary, warp = '8.8.8.8', '104.28.3.4'
+        cfg = Config(dict(DEFAULTS, exit_verification='relaxed', exit_policy='fixed',
+                          purity_enabled=False), self.cfg.path)
+        checker = MihomoChecker(cfg)
+        history = checker.exit_history = ExitHistory(cfg)
+        rec = dict(connected=True, exit_samples=[[primary] * 3] * 2,
+                   exit_ip_sites={primary: list(SITES)})
+        with patch.object(checker, '_select'), patch.object(checker, '_query_exit', side_effect=[
+                (warp, 'US', None), (primary, 'JP', None)]):
+            checker._score_connected(checker, self.node, rec)
+        self.assertEqual((rec['trace_ip'], rec['exit_lookup']), (primary, 'ipsb'))
+        self.assertEqual(rec['exit_ip_sites'][warp], [TRACE_SITES['trace']])
+        for conflict in ({warp: [TRACE_SITES['trace'], IPQUERY]},
+                         {warp: [TRACE_SITES['trace'], SITES[0]]},
+                         {'9.9.9.9': [SITES[1]]}, {'104.28.3.5': [TRACE_SITES['trace']]}):
+            probe = dict(rec, exit_ip_sites={**rec['exit_ip_sites'], **conflict})
+            self.assertEqual(history.evaluate(self.node, probe)[0], DYNAMIC, conflict)
+        history.verify([self.node], {dedup_key(self.node): rec})
+        self.assertTrue(rec.get('fixed_exit'))
+        self.assertEqual(rec['cf_warp_split_ip'], warp)
+        self.assertEqual(rec['observed_ips'], [primary])
+        self.assertEqual((rec['exit_ip'], rec['country']), (primary, 'JP'))
 
     def test_local_ippure_mismatch_does_not_poison_current_or_past_exit(self):
         self.cfg.data = {'exit_verification': 'optional', 'exit_policy': 'fixed'}
@@ -360,6 +440,7 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history.page('', 1, 20)['total'], 1)
         history.verify([self.node], {dedup_key(self.node): {'connected': True}})
         row, = ExitHistory(self.cfg).page('EXAMPLE', 1, 20)['items']
+        self.assertEqual(row['server'], self.node['server'])
         self.assertEqual((row['name'], row['marked'], row['ips']), ('first', '', []))
         self.assertEqual(history.clear_dynamic('fixed'), 0)
         self.assertEqual(history.clear_dynamic(identity), 1)
@@ -386,6 +467,9 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         checker.exit_history.entries[ExitHistory.identity(second)] = 'changed'
         worker = MagicMock()
         worker.proc.poll.return_value = None
+        worker._sampling_stopped.return_value = False
+        worker._stage_aborted.return_value = False
+        worker.exit_lanes = []
         sampling = threading.Event()
         ready = threading.Event()
 
@@ -472,6 +556,71 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         for bad_ttl in (-1, True, 'bad', float('nan')):
             self.cfg.data['dynamic_exit_ttl_days'] = bad_ttl
             self.assertEqual(ExitHistory(self.cfg).ttl_days, 7)
+
+    def test_check_all_only_reprobes_expired_dynamic_nodes(self):
+        cfg = Config(dict(DEFAULTS, exit_policy='fixed', dynamic_exit_ttl_days=7), self.cfg.path)
+        checker = MihomoChecker(cfg)
+        history = checker.exit_history = ExitHistory(cfg)
+        old = dict(self.node, type='ss')
+        fresh = dict(old, port=444)
+        for proxy, age in ((old, 8), (fresh, 3)):
+            stamp = (now_cst() - timedelta(days=age)).strftime('%Y-%m-%d %H:%M:%S')
+            history.remember(history.identity(proxy), proxy, ['8.8.8.8', '9.9.9.9'], stamp, False)
+        history.save()
+        checker.exit_history = ExitHistory(cfg)
+        record = dict(connected=True, exit_samples=[['1.1.1.1'] * 2] * 2)
+        with patch.object(checker, '_run_stage', return_value={dedup_key(old): record}) as stage:
+            results = checker.check_all([old, fresh])
+        stage.assert_called_once_with([old])
+        self.assertTrue(results[dedup_key(old)]['fixed_exit'])
+        self.assertTrue(results[dedup_key(fresh)]['exit_history_skipped'])
+        self.assertTrue(ExitHistory(cfg).known_dynamic(fresh))
+
+    def test_cf_split_requires_consistent_sources_and_clears_mismatch_metadata(self):
+        general, side = '8.8.8.8', '104.28.3.4'
+        for mode in ('strict', 'relaxed'):
+            self.cfg.data = dict(exit_policy='fixed', exit_verification=mode)
+            history = ExitHistory(self.cfg)
+            stable = [[general, general]] * 2
+            for extra in (
+                dict(exit_lookup='ipsb'), dict(exit_lookup='ipquery'),
+                dict(exit_ip_sites={side: [TRACE_SITES['trace'], SITES[1]]}),
+                dict(exit_samples=[[general, None], [general, general]]),
+                dict(exit_samples=[[general, general, side]] * 2),
+                dict(trace_ip=side),
+                dict(trace_ip='104.16.1.1', exit_lookup='trace'),
+                dict(trace_ip='9.9.9.9', exit_lookup='trace', purity_ip_mismatch=True,
+                     purity_mismatch_ip='9.9.9.9'),
+                dict(trace_ip='9.9.9.9', exit_lookup='trace', measured=True, exit_ip='9.9.9.9',
+                     exit_ip_sites={'9.9.9.9': [TRACE_SITES['trace'], DEFAULTS['purity_info_url']]}),
+            ):
+                probe = dict(exit_samples=stable, trace_ip=side)
+                probe.update(extra)
+                self.assertEqual(history.evaluate(self.node, probe)[0], DYNAMIC, extra)
+                self.assertNotIn('cf_warp_split_ip', probe)
+            mmdb = dict(connected=True, exit_samples=stable, exit_ip=general, trace_ip=side,
+                        exit_lookup='trace', country='JP', country_source='mmdb',
+                        purity_ip_mismatch=True, purity_mismatch_ip='104.28.2.3',
+                        exit_ip_sites={'104.28.2.3': [DEFAULTS['purity_info_url']]})
+            history.verify([self.node], {dedup_key(self.node): mmdb})
+            self.assertEqual((mmdb['exit_ip'], mmdb['country']), (general, 'JP'))
+            self.assertTrue(mmdb['fixed_exit'])
+            for mismatch in (True, False):
+                rec = dict(connected=True, exit_samples=stable, exit_lookup='trace',
+                           trace_ip=general if mismatch else side, exit_ip=general if mismatch else side,
+                           country='JP', attr_status='disabled', is_residential=True, asn=13335)
+                if mismatch:
+                    rec.update(purity_ip_mismatch=True, purity_mismatch_ip=side, score=5,
+                               measured=True, score_source='current', is_broadcast=False,
+                               exit_ip_sites={side: [DEFAULTS['purity_info_url']]})
+                history.verify([self.node], {dedup_key(self.node): rec})
+                self.assertEqual(rec['exit_ip'], general)
+                self.assertEqual(rec['observed_ips'], [general])
+                self.assertEqual(rec['cf_warp_split_ip'], side)
+                self.assertTrue(rec['fixed_exit'])
+                for field in ('country', 'score', 'score_source', 'asn', 'is_broadcast', 'is_residential'):
+                    self.assertIsNone(rec.get(field), field)
+                self.assertNotIn(side, history.path.read_text(encoding='utf8'))
 
     def test_warp_split_requires_exclusive_cf_sources(self):
         warp = '104.28.1.2'
@@ -624,6 +773,7 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dec_multi[config_id(b1)]['tie_break_basis'], 'entry_diversity')
         self.assertEqual(dec_multi[config_id(a2)]['decision_role'], 'standby')
         self.assertEqual(dec_multi[config_id(a2)]['winner_config_id'], config_id(a1))
+        self.assertEqual([dec_multi[config_id(p)]['standby_rank'] for p in nodes], [0, 1, 0])
 
         # When all candidates share the same entry_route_group, max_per_exit=2 still fills from same group.
         kept_same = best_per_exit([a1, a2], records, [], dedup_mode='exit_protocol', max_per_exit=2)

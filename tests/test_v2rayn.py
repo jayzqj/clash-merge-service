@@ -26,6 +26,49 @@ def node(protocol="vless", **options):
 
 
 class ExportTests(unittest.TestCase):
+    def test_published_subscription_round_trip(self):
+        from app.fetcher import parse_subscription_body
+        from app.merge import merge_proxies
+        from app.mihomo_yaml import dump_mihomo
+        from app.node_links import import_source
+
+        links = [
+            "hy2://p@edge.invalid?mport=443&insecure=0&pinSHA256=" + "ab" * 32 + "#US-one",
+            "hy2://p@edge.invalid?mport=1000-2000#US-range",
+            "hy2://p@edge.invalid:443?mport=1000-2000,3000,4000-5000#US-many",
+            "vless://e1fca2c2-2c04-45fa-bcc8-e34980dd4934@edge.invalid:443"
+            "?security=tls&type=httpupgrade&host=cdn.invalid&path=%2Fup&allowInsecure=0#US-up",
+            "ss://YWVzLTEyOC1nY206cA@edge.invalid:443/?plugin=obfs-local%3Bobfs%3Dtls%3Bobfs-host%3Dcdn.invalid#US-obfs",
+            "ss://YWVzLTEyOC1nY206cA@edge.invalid:443/?plugin=v2ray-plugin%3Btls%3Bhost%3Dcdn.invalid"
+            "%3Bpath%3D%2Fws%3Fa%3D1%2Bb#US-plugin",
+        ]
+        stored, counts = import_source("\n".join(links))
+        self.assertEqual(counts, {"imported_nodes": len(links), "skipped_entries": 0})
+        parsed = parse_subscription_body(stored.encode())
+        merged, _ = merge_proxies([("fixture", parsed)], included_countries={"US"})
+        self.assertEqual(len(merged), len(links))
+        self.assertEqual(merged[1]["ports"], "1000-2000")
+        self.assertEqual(merged[4]["plugin-opts"], {"mode": "tls", "host": "cdn.invalid"})
+        self.assertEqual(merged[5]["plugin-opts"], {
+            "mode": "websocket", "tls": True, "host": "cdn.invalid", "path": "/ws?a=1+b"})
+        published = yaml.safe_load(dump_mihomo({"proxies": merged}))
+        encoded, count, skipped = export_subscription(published)
+        self.assertEqual((count, skipped), (len(links), {}))
+        self.assertEqual(parse_subscription_body(encoded.encode()), merged)
+
+    def test_unrepresentable_options_are_skipped(self):
+        nodes = [
+            node("hysteria2", ports="9" * 5000),
+            node("hysteria2", ports="443", **{"port-range": "1000-2000"}),
+            node("hysteria2", ports="443", **{"hop-interval": 30}),
+            node("ss", plugin="obfs", **{"plugin-opts": {"mode": "tls", "host": "a;tls"}}),
+            node("ss", plugin="v2ray-plugin", **{"plugin-opts": {"skip-cert-verify": True}}),
+            node("ss", plugin="v2ray-plugin", **{"plugin-opts": {"tls": "false"}}),
+            node(network="ws", **{"ws-opts": {"v2ray-http-upgrade": "false"}}),
+        ]
+        encoded, count, skipped = export_subscription({"proxies": nodes})
+        self.assertEqual((encoded, count, sum(skipped.values())), ("", 0, len(nodes)))
+
     def test_share_link_round_trips(self):
         cases = [
             (node(tls=True, flow="xtls-rprx-vision", servername="sni.example",
@@ -131,7 +174,7 @@ class ExportTests(unittest.TestCase):
         hy2_range = node("hysteria2", sni="hy2.example", **{"port-range": "20000-50000"})
         hy2_range_link = share_link(hy2_range)
         self.assertEqual(parse_qs(urlsplit(hy2_range_link).query)["mport"], ["20000-50000"])
-        self.assertEqual(parse_link(hy2_range_link)["port-range"], "20000-50000")
+        self.assertEqual(parse_link(hy2_range_link)["ports"], "20000-50000")
 
         hy2_multi = node("hysteria2", sni="hy2.example", ports="20000-30000,40000-50000")
         hy2_multi_link = share_link(hy2_multi)
@@ -143,7 +186,7 @@ class ExportTests(unittest.TestCase):
         hy2_no_port_link = share_link(hy2_no_port)
         restored_no_port = parse_link(hy2_no_port_link)
         self.assertNotIn("port", restored_no_port)
-        self.assertEqual(restored_no_port["port-range"], "20000-50000")
+        self.assertEqual(restored_no_port["ports"], "20000-50000")
 
         # Non-hysteria2 nodes with ports or port-range are still skipped.
         _, count, skipped = export_subscription({

@@ -259,7 +259,7 @@ class DetectionTests(unittest.TestCase):
         rules = "[custom]\ncustom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n"
         with self.assertLogs("app.pipeline", level="ERROR"), \
              patch.object(pipeline, "fetch_subscription", AsyncMock(return_value=self.nodes)), \
-             patch.object(pipeline, "fetch_text", AsyncMock(return_value=rules)), \
+             patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(rules, False))), \
              patch.object(MihomoChecker, "start", return_value=False), \
              patch.object(pipeline, "_write_output") as write:
             report = asyncio.run(pipeline.run_pipeline(self.config, pipeline.ServiceState(), manual=True))

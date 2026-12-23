@@ -7,7 +7,8 @@ is wrong and discarded):
 - hysteria2 itself CANNOT carry dialer-proxy: QUIC runs on UDP and
   cannot ride a TCP stream; mihomo silently skips it. So hysteria2
   is first-hop only.
-- Backend = HTTP protocol or a node name containing "静态". TCP backend nodes get
+- HTTP, configured keywords and managed source or route identities identify backends.
+  TCP backend nodes get
   ``dialer-proxy: <front group>`` (the ini's 前置 group — see
   ``front_group_from_ini``; the ini governs the name, the FRONT_GROUP
   constant below is only a fallback). UDP backend nodes
@@ -24,6 +25,7 @@ from __future__ import annotations
 import logging
 
 from app.config import FRONT_GROUP
+from app.merge import dedup_key
 
 log = logging.getLogger(__name__)
 
@@ -64,15 +66,17 @@ def is_backend(
     keywords: tuple[str, ...] | list[str] = DEFAULT_BACKEND_KEYWORDS,
     backend_keys: set[str] | frozenset[str] | None = None,
 ) -> bool:
-    if proxy.get("_backend_source") is True:
-        return True
     if is_http(proxy) or is_static(proxy, keywords):
         return True
-    if backend_keys:
-        from app.merge import dedup_key
-        if dedup_key(proxy) in backend_keys:
-            return True
-    return False
+    if backend_keys is not None:
+        return dedup_key(proxy) in backend_keys
+    # Published nodes carry the tested route through display-name changes.
+    return has_dialer(proxy)
+
+
+def has_dialer(proxy: dict) -> bool:
+    target = proxy.get("dialer-proxy")
+    return isinstance(target, str) and bool(target.strip())
 
 
 def is_udp(proxy: dict) -> bool:

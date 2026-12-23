@@ -17,7 +17,10 @@ from app.attribute_store import ExitAttributeStore
 from app.config import Config, DEFAULTS
 from app.decision_store import DecisionRecorder, init_db, telemetry_path
 from app.ippure_parser import parse_ippure_dual
-from app.merge import dedup_key
+from app.exit_probe import ExitProbeCoordinator
+from app.fixed_exit import best_per_exit
+from app.merge import config_id, dedup_key
+from app.purity_history import filter_by_purity
 from app.pipeline import ServiceState
 from app.score_cache import ScoreCache
 
@@ -160,6 +163,134 @@ class AttributeAndPolicyApiTests(unittest.TestCase):
             self.assertEqual(cl["cleared_attributes"], 1)
             after = client.get("/api/exit-attributes").json()
             self.assertEqual(after["total"], 2)
+
+    def test_preview_uses_recorded_limit_evidence_across_filter_changes(self):
+        self.cfg.data.update(attribute_filter_enabled=False, purity_filter_enabled=False,
+                             purity_keep_unscored_on_rate_limit=False)
+        coord = ExitProbeCoordinator(None, None)
+        limited = coord.probe_dual("8.8.8.1", lambda: {"rate_limited": True, "measured": False})
+        self.assertTrue(limited["rate_limited"])
+        samples = {
+            "limited": limited,
+            "cooldown": dict(exit_ip="8.8.8.2", score_cooldown={"seconds": 5, "rate_limited": True}),
+            "ordinary": dict(exit_ip="8.8.8.3", score_cooldown={"seconds": 5, "rate_limited": False}),
+            "mismatch": dict(exit_ip="8.8.8.4", rate_limited=True, purity_ip_mismatch=True),
+            "high": dict(exit_ip="8.8.8.5", rate_limited=True, score=90),
+        }
+        nodes = [dict(name=name, type="ss", server=f"10.0.{i}.1", port=443)
+                 for i, name in enumerate(samples)]
+        records = {dedup_key(p): dict(samples[p["name"]], connected=True, fixed_exit=True) for p in nodes}
+        db = telemetry_path(self.cfg.path)
+        for prior_filter in (False, True):
+            self.cfg.data["purity_filter_enabled"] = prior_filter
+            rec = DecisionRecorder(self.cfg, kind="full")
+            for p in nodes:
+                record = records[dedup_key(p)]
+                rec.record_probe(p, record)
+                if prior_filter:
+                    rec.record_rejection(p, "purity_filter", record=record)
+                else:
+                    rec.record_winner(p, record)
+            self.assertTrue(rec.flush({}, ok=True))
+            with closing(sqlite3.connect(db)) as conn:
+                evidence = dict(conn.execute(
+                    "SELECT display_name, score_rate_limited FROM publish_decisions WHERE run_id=?",
+                    (rec.run_id,)))
+            self.assertEqual(evidence, {"limited": 1, "cooldown": 1, "ordinary": 0, "mismatch": 0, "high": 1})
+            for enabled, keep in ((True, True), (True, False), (False, False)):
+                draft = dict(purity_filter_enabled=enabled, purity_keep_unscored_on_rate_limit=keep)
+                projected = preview_policy_diff(db, self.cfg, draft)
+                cfg = Config(data={**self.cfg.data, **draft}, path=self.cfg.path)
+                actual, _ = filter_by_purity(cfg, nodes, records)
+                self.assertEqual(projected["projected_published_count"], len(actual))
+                self.assertEqual(projected["groups"][0]["projected_count"], 0)
+                if enabled and keep:
+                    self.assertEqual({p["name"] for p in actual}, {"limited", "cooldown"})
+                    self.assertIsNone(projected["guard_warning"])
+                    if prior_filter:
+                        self.assertCountEqual(projected["added_nodes"], ["limited", "cooldown"])
+
+    def test_legacy_preview_estimates_until_new_decisions_store_evidence(self):
+        self.cfg.data.update(attribute_filter_enabled=False, purity_filter_enabled=False)
+        nodes = [dict(name=f"node{i}", type="ss", server=f"10.3.{i}.1", port=443) for i in (1, 2)]
+        record = dict(exit_ip="8.8.4.4", connected=True, rate_limited=True, fixed_exit=True)
+        db = telemetry_path(self.cfg.path)
+        draft = dict(purity_filter_enabled=True, purity_keep_unscored_on_rate_limit=True,
+                     exit_dedup_mode="entry_subnet")
+
+        def write_run():
+            recorder = DecisionRecorder(self.cfg, kind="full")
+            recorder.record_winner(nodes[0], record)
+            recorder.record_rejection(nodes[1], "exit_dedup", record=record, standby_rank=1)
+            self.assertTrue(recorder.flush({}, ok=True))
+            return recorder.run_id
+
+        old = write_run()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("ALTER TABLE publish_decisions DROP COLUMN score_rate_limited")
+            conn.execute("ALTER TABLE publish_decisions DROP COLUMN entry_group_id")
+        legacy = preview_policy_diff(db, self.cfg, draft)
+        self.assertIn("限流", legacy["guard_warning"])
+        self.assertIn("估算", legacy["guard_warning"])
+        current = write_run()
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT score_rate_limited FROM publish_decisions WHERE run_id=?", (old,)).fetchone()[0])
+            tokens = {r[0] for r in conn.execute(
+                "SELECT entry_group_id FROM publish_decisions WHERE run_id=?", (current,))}
+        self.assertEqual(len(tokens), 2)
+        for token in tokens:
+            self.assertRegex(token, r"^[0-9a-f]{32}$")
+        preview = preview_policy_diff(db, self.cfg, draft)
+        self.assertEqual(preview["projected_published_count"], 2)
+        self.assertEqual(preview["added_nodes"], ["node2"])
+        self.assertIsNone(preview["guard_warning"])
+
+    def test_preview_replays_hashed_subnets_and_probe_quality(self):
+        self.cfg.data.update(exit_dedup_mode="entry_subnet", attribute_filter_enabled=False)
+        nodes = [dict(name=name, type="ss", server=ip, port=443) for name, ip in (
+            ("slow", "10.2.1.1"), ("fast", "10.2.1.2"), ("other", "10.2.2.1"))]
+        records = {dedup_key(p): dict(exit_ip="8.8.4.4", connected=True, fixed_exit=True,
+                                      connectivity_attempts=3, connectivity_successes=3, delay_ms=delay)
+                   for p, delay in zip(nodes, (20, 10, 40))}
+        decisions = {}
+        winners = best_per_exit(nodes, records, [], decisions_out=decisions, dedup_mode="entry_subnet")
+        recorder = DecisionRecorder(self.cfg, kind="full")
+        for p in nodes:
+            meta = decisions[config_id(p)]
+            record = records[dedup_key(p)]
+            recorder.record_probe(p, record)
+            if p in winners:
+                recorder.record_winner(p, record, tie_meta=meta)
+            else:
+                recorder.record_rejection(p, "exit_dedup", "duplicate", record=record,
+                                          exit_group_key=meta["exit_group_key"], standby_rank=meta["standby_rank"])
+        recorder.flush({}, ok=True)
+        db = telemetry_path(self.cfg.path)
+        with closing(sqlite3.connect(db)) as conn:
+            for (key,) in conn.execute("SELECT exit_group_key FROM publish_decisions"):
+                self.assertNotIn("10.2.", key)
+        for mode, limit in (("entry_subnet", 1), ("exit_protocol", 2), ("exit_protocol", 1)):
+            projected = preview_policy_diff(db, self.cfg, {"exit_dedup_mode": mode, "exit_dedup_max_per_exit": limit})
+            actual = best_per_exit(nodes, records, [], dedup_mode=mode, max_per_exit=limit)
+            self.assertEqual(projected["projected_published_count"], len(actual))
+            self.assertEqual(projected["removed_nodes"], [p["name"] for p in winners if p not in actual])
+            self.assertEqual(projected["added_nodes"], [])
+            self.assertEqual(projected["groups"][0]["projected_count"], 0)
+        client = TestClient(web.app)
+        self.addCleanup(client.close)
+        client.auth = (web.ADMIN_USER, "pw")
+        client.headers["X-Requested-With"] = "XMLHttpRequest"
+        with patch.object(web, "CFG", self.cfg), patch.object(web, "STATE", self.state), patch.object(web, "_admin_password", "pw"):
+            response = client.post("/api/policy/preview", json={})
+            one = client.post("/api/policy/preview", json={"exit_dedup_mode": "exit_protocol"})
+            all_nodes = client.post("/api/policy/preview", json={"exit_dedup_enabled": False})
+            invalid = client.post("/api/policy/preview", json={"exit_dedup_max_per_exit": 0})
+        self.assertEqual(one.json()["projected_published_count"], 1)
+        self.assertEqual(all_nodes.json()["projected_published_count"], 3)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["projected_published_count"], len(winners))
 
     def test_preview_uses_exact_entry_groups_and_handles_legacy_database(self):
         rec = DecisionRecorder(self.cfg, kind="full")

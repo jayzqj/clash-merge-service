@@ -40,6 +40,7 @@ _DEPRECATED_KEYS = ("linuxdo_purity_threshold", "cloudflare_enabled", "cloudflar
 DEFAULTS: dict = {
     "subscriptions": [],
     "interval_seconds": 3600,
+    "full_scan_interval_seconds": 0,
     "execution_start": "08:00",
     "execution_end": "23:59",
     "notify_enabled": True,
@@ -321,6 +322,9 @@ class Config:
         elif interval > MAX_INTERVAL_SECONDS:
             errors.append(
                 f"interval_seconds must be <= {MAX_INTERVAL_SECONDS} (1 day)")
+        full_interval = self.data.get("full_scan_interval_seconds", 0)
+        if type(full_interval) is not int or (full_interval != 0 and not 300 <= full_interval <= 604800):
+            errors.append("full_scan_interval_seconds 必须为 0 或 300 至 604800 之间的整数")
         try:
             workers = int(self.data.get("purity_workers", 1) or 1)
         except (TypeError, ValueError):

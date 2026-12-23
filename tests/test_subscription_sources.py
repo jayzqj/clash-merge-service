@@ -1,4 +1,5 @@
 """Batch imports are atomic; save-only and source inspection never start a run."""
+import asyncio
 import copy
 import json
 import tempfile
@@ -89,6 +90,30 @@ class SubscriptionSourceApiTests(unittest.TestCase):
         self.client.headers['X-Requested-With'] = 'XMLHttpRequest'
         self.assertEqual(self.client.get('/api/config').status_code, 200)
         self.source_cookie = self.client.cookies.get(web.SUBSCRIPTION_API_COOKIE)
+
+    def test_refresh_counts_revokes_but_never_replaces_a_publication_snapshot(self):
+        source = self.cfg.subscriptions[0]
+        self.cfg.data.update(fetch_direct_fallback=False, min_nodes_per_subscription=1)
+
+        async def download():
+            async with web.make_client(timeout=15, cfg=self.cfg) as client:
+                return await web.fetch_subscription(source['url'], client, sub_id=source['id'],
+                                                    allow_cache_fallback=True)
+
+        def body(name):
+            return {}, json.dumps({'proxies': [dict(NODE, name=name)]}).encode()
+
+        with patch('app.fetcher.read_body', return_value=body('published')) as read:
+            self.assertEqual(asyncio.run(download())[0]['name'], 'published')
+            read.return_value = body('count-only')
+            self.assertEqual(self.client.post('/api/subscriptions/refresh-counts').json()['updated'], 1)
+            read.side_effect = web.FetchError('fetch', 'offline', kind='transient')
+            self.assertEqual(asyncio.run(download())[0]['name'], 'published')
+            read.side_effect = web.FetchError('fetch', 'revoked', kind='http_status', http_status=401)
+            self.assertEqual(self.client.post('/api/subscriptions/refresh-counts').json()['failed'], 1)
+            read.side_effect = web.FetchError('fetch', 'offline', kind='transient')
+            with self.assertRaises(web.FetchError):
+                asyncio.run(download())
 
     def test_refresh_counts_preserves_raw_total_and_schedule(self):
         self.cfg.subscriptions.append(dict(id='disabled', url=URLS[0], enabled=False))
@@ -190,7 +215,7 @@ class SubscriptionSourceApiTests(unittest.TestCase):
             'source_cache_ttl_hours': 0, 'rule_cache_ttl_hours': 720,
             'exit_dedup_mode': 'entry_subnet', 'exit_dedup_max_per_exit': 10,
             'purity_keep_unscored_on_rate_limit': True, 'check_dns_enabled': False,
-            'shuffle_test_order': False,
+            'shuffle_test_order': False, 'full_scan_interval_seconds': 21600,
         }
         response = self.client.put('/api/config', json={**settings, 'run_now': False})
         self.assertEqual(response.status_code, 200, response.text)
@@ -200,7 +225,8 @@ class SubscriptionSourceApiTests(unittest.TestCase):
         for invalid in ({'backend_keywords': [' ']}, {'dynamic_exit_ttl_days': 366},
                         {'source_cache_ttl_hours': False}, {'rule_cache_ttl_hours': -1},
                         {'exit_dedup_max_per_exit': 11}, {'exit_dedup_mode': 'invalid'},
-                        {'check_dns_enabled': 0}):
+                        {'check_dns_enabled': 0}, {'full_scan_interval_seconds': 1},
+                        {'full_scan_interval_seconds': True}):
             response = self.client.put('/api/config', json=invalid)
             self.assertEqual(response.status_code, 400, invalid)
             self.assertEqual(self.cfg.path.read_bytes(), before)

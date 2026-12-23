@@ -1,6 +1,6 @@
 """Exercise the real detection core against isolated local proxy fixtures."""
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
@@ -10,13 +10,19 @@ import tempfile
 import threading
 import time
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.config import Config, DEFAULTS
+from app import fixed_exit, purity
 from app.fixed_exit import ExitHistory, DYNAMIC, UNKNOWN
 from app.merge import dedup_key
 from app.purity import MihomoChecker
+
+PRIMARY = Counter({f"/site{i}": 1 for i in range(3)})
+EMPTY = PRIMARY + Counter(["/backup0", "/backup1", "/v60", "/v61", "/v62"])
+SUCCESS = PRIMARY + PRIMARY
 
 
 class LocalProxy(BaseHTTPRequestHandler):
@@ -31,15 +37,15 @@ class LocalProxy(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         with self.server.lock:
-            self.server.counts["delay"] += 1
+            self.server.counts[urlsplit(self.path).path] += 1
         time.sleep(0.025)
         self.send_response(self.server.delay_status)
         self.end_headers()
 
     def do_GET(self):
         with self.server.lock:
-            self.server.counts["exit"] += 1
-            unavailable = self.server.counts["exit"] <= self.server.misses
+            self.server.counts[urlsplit(self.path).path] += 1
+            unavailable = sum(self.server.counts.values()) <= self.server.misses
         time.sleep(0.025)
         body = b"" if unavailable else self.server.answer
         if self.server.conflict and self.path.endswith("site2"):
@@ -63,6 +69,27 @@ def local_ports():
     raise RuntimeError("No four adjacent local ports available")
 
 
+@contextmanager
+def local_probes(base):
+    with ExitStack() as stack:
+        urls = set()
+        for field, prefix in (("SITES", "site"), ("CN_SITES", "cn"),
+                              ("BACKUP_SITES", "backup"), ("IPV6_SITES", "v6")):
+            sites = tuple(f"{base}/{prefix}{i}" for i in range(len(getattr(fixed_exit, field))))
+            stack.enter_context(patch.object(fixed_exit, field, sites))
+            urls.update(sites)
+        trace = {key: f"{base}/{key}" for key in fixed_exit.TRACE_SITES}
+        stack.enter_context(patch.dict(fixed_exit.TRACE_SITES, trace))
+        stack.enter_context(patch.object(fixed_exit, "IPQUERY", base + "/ipquery"))
+        stack.enter_context(patch.object(fixed_exit, "KNOWN_SITES",
+                                         urls.union(trace.values(), [fixed_exit.IPQUERY, base + "/info"])))
+        stack.enter_context(patch.object(purity, "FALLBACK_URL", base + "/fallback"))
+        for module in (fixed_exit, purity):
+            stack.enter_context(patch.object(module, "local_ipv4", return_value=None))
+            stack.enter_context(patch.object(module, "local_ipv6", return_value=None))
+        yield
+
+
 def verify(binary):
     with ExitStack() as stack:
         proxies, servers = [], []
@@ -78,46 +105,67 @@ def verify(binary):
             stack.callback(server.shutdown)
             servers.append(server)
             proxies.append(dict(name=f"JP fixture {index}", type="http", server="127.0.0.1", port=server.server_port))
-        stack.enter_context(patch("app.fixed_exit.SITES", tuple(f"http://127.0.0.1:80/site{index}" for index in range(3))))
+        base = f"http://127.0.0.1:{servers[0].server_port}"
+        stack.enter_context(local_probes(base))
+        selections = {}
+        select = MihomoChecker._select
+
+        def track(checker, name, group=purity.SELECTOR_GROUP):
+            select(checker, name, group)
+            selections[name] = group
+
+        stack.enter_context(patch.object(MihomoChecker, "_select", track))
+        front = {"name": "fixture-front", "type": "direct"}
         for enabled in (True, False):
+            selections.clear()
             for server in servers:
                 server.counts.clear()
             with tempfile.TemporaryDirectory() as directory:
                 mixed, controller = local_ports()
                 settings = dict(DEFAULTS, connectivity_enabled=enabled, purity_enabled=False, cloudflare_enabled=False,
                                 mihomo_bin=str(binary), mihomo_workdir=directory, mihomo_mixed_port=mixed,
-                                mihomo_controller_port=controller, connectivity_url="http://127.0.0.1:80/ping",
+                                mihomo_controller_port=controller, connectivity_url=base + "/ping",
+                                check_dns_enabled=False, purity_info_url=base + "/info", exit_lanes_per_worker=2,
                                 connectivity_timeout_ms=1000)
                 config = Config(settings, Path(directory) / "config.json")
                 checker = MihomoChecker(config)
                 checker.exit_history = ExitHistory(config)
                 started = time.monotonic()
-                records = checker._run_stage(proxies, {"name": "fixture-front", "type": "direct"})
+                records = checker._run_stage(proxies, front)
                 checker.exit_history.verify(proxies, records)
                 elapsed = time.monotonic() - started
                 for index, proxy in enumerate(proxies):
                     record = records[dedup_key(proxy)]
                     counts = servers[index].counts
-                    assert counts["delay"] == (3 if enabled else 0), (index, counts)
+                    assert record["front_key"] == dedup_key(front)
+                    expected = Counter({"/ping": 3}) if enabled else Counter()
                     if enabled and index == 0:
-                        assert not record["connected"] and not counts["exit"]
+                        assert not record["connected"] and proxy["name"] not in selections
+                        expected["/fallback"] = 3
                     elif index == 1:
-                        assert record.get("exit_rejection") == DYNAMIC and counts["exit"] == 3, (index, counts)
+                        assert record.get("exit_rejection") == DYNAMIC and record["exit_early_conflict"], record
+                        expected.update(PRIMARY)
                     elif index == 2:
-                        assert record.get("exit_rejection") == UNKNOWN and counts["exit"] == (6 if enabled else 3)
+                        assert record.get("exit_rejection") == UNKNOWN, record
+                        expected.update(EMPTY)
                     else:
                         assert record.get("fixed_exit") and record["exit_ip"] == servers[index].answer.decode(), (index, counts)
-                        assert counts["exit"] == 6
+                        expected.update(SUCCESS)
+                    assert counts == expected, (index, counts, expected)
+                groups = set(selections.values())
+                assert len(groups) == 2 and purity.SELECTOR_GROUP not in groups, selections
+                assert len(selections) == len(proxies) - int(enabled), selections
                 print("PASS", "sampling" if enabled else "fixed exit only", "nodes", len(records),
-                      "delay requests", sum(server.counts["delay"] for server in servers),
-                      "exit requests", sum(server.counts["exit"] for server in servers),
+                      "lanes", len(groups), "requests", sum(sum(s.counts.values()) for s in servers),
                       "elapsed seconds", round(elapsed, 3), flush=True)
                 if not enabled:
+                    selections.clear()
                     servers[-1].counts.clear()
-                    single = checker._run_stage(proxies[-1:], {"name": "fixture-front", "type": "direct"})
+                    single = checker._run_stage(proxies[-1:], front)
                     checker.exit_history.verify(proxies[-1:], single)
                     assert single[dedup_key(proxies[-1])]["exit_ip"] == servers[-1].answer.decode()
-                    assert servers[-1].counts == {"exit": 6}
+                    assert selections == {proxies[-1]["name"]: purity.SELECTOR_GROUP}
+                    assert servers[-1].counts == SUCCESS
                     print("PASS", "single node, main listener only", flush=True)
                     verify_fallback(checker, proxies[4:], servers[4:])
 
@@ -127,15 +175,16 @@ def verify_fallback(checker, proxies, servers):
     fronts = [{"name": f"fixture-front-{index}", "type": "direct", "port": index} for index in range(1, 4)]
     for index, server in enumerate(servers):
         server.counts.clear()
-        server.misses = 3 if index % 2 == 0 else 6
+        server.misses = sum(EMPTY.values()) * (1 + index % 2)
     records, pending, attempts, depth = checker._check_backends(proxies, fronts, 1)
     checker.exit_history.verify(proxies, records)
     assert not pending and (attempts, depth) == (10, 3), (len(pending), attempts, depth)
     for proxy, server in zip(proxies, servers):
         record = records[dedup_key(proxy)]
-        assert record["front_key"] == dedup_key(fronts[server.misses // 3])
+        retries = server.misses // sum(EMPTY.values())
+        assert record["front_key"] == dedup_key(fronts[retries])
         assert record.get("fixed_exit") and record["exit_ip"] == server.answer.decode()
-        assert server.counts == {"exit": server.misses + 6}, server.counts
+        assert server.counts == sum([EMPTY] * retries, SUCCESS), server.counts
     print("PASS", "two workers, verified fallback chains", len(records), "attempts", attempts, flush=True)
 
 

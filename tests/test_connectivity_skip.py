@@ -53,7 +53,7 @@ class PipelineSkipTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             Path(cfg.output_path).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
 
         with patch.object(pipeline, "fetch_subscription", AsyncMock(return_value=copy.deepcopy(ps))), \
-             patch.object(pipeline, "fetch_text", AsyncMock(return_value=INI)), \
+             patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(INI, False))), \
              patch.object(pipeline, "MihomoChecker") as checker, \
              patch.object(pipeline, "_write_output", side_effect=write):
             for index, record in enumerate(records.values(), 1):

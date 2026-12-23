@@ -5,7 +5,7 @@ import re
 import copy
 import textwrap
 import yaml
-from urllib.parse import unquote, urlsplit, parse_qs
+from urllib.parse import unquote, urlsplit, parse_qsl
 
 PROTOCOLS = {"ss", "ssr", "socks5", "http", "vmess", "vless", "snell", "trojan", "hysteria",
              "hysteria2", "wireguard", "tuic", "ssh", "mieru", "anytls", "direct", "dns", "reject"}
@@ -32,7 +32,7 @@ def _skip_certificate(q):
     for key in ('insecure', 'allowInsecure', 'allow_insecure', 'skip-cert-verify'):
         if key not in q:
             continue
-        value = q[key].lower()
+        value = str(q[key]).lower()
         if value not in ('0', '1', 'true', 'false'):
             raise LinkImportError('跳过证书验证参数必须是 0/1 或 true/false')
         values.append(value in ('1', 'true'))
@@ -77,26 +77,71 @@ def _load_document(value):
         return yaml.safe_load(value)
 
 
-def _validate_mport(value):
+def normalize_mport(value):
+    if isinstance(value, (list, tuple)):
+        value = ",".join(str(part).strip() for part in value)
     if not isinstance(value, str):
-        raise LinkImportError('mport 端口跳跃格式无效，须为 1–65535 的端口或端口段')
+        raise LinkImportError("mport 端口跳跃格式无效")
     raw = value.strip()
-    if not raw:
-        raise LinkImportError('mport 端口跳跃格式无效，须为 1–65535 的端口或端口段')
-    parts = raw.split(',')
+    for part in raw.split(","):
+        if not re.fullmatch(r"[0-9]{1,5}(?:-[0-9]{1,5})?", part):
+            raise LinkImportError("mport 端口跳跃格式无效")
+        start, _, end = part.partition("-")
+        if not 1 <= int(start) <= int(end or start) <= 65535:
+            raise LinkImportError("mport 端口范围无效")
+    return raw
+
+
+def hysteria2_ports(node):
+    values = {normalize_mport(node[key]) for key in ("ports", "port-range") if key in node}
+    if len(values) > 1:
+        raise LinkImportError("ports 与 port-range 冲突")
+    return next(iter(values), None)
+
+
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise LinkImportError("节点参数重复")
+        fields[key] = value
+    return fields
+
+
+def ss_plugin_options(plugin, opts):
+    if not isinstance(opts, dict):
+        raise LinkImportError("SS 插件参数无效")
+    if plugin == "obfs":
+        valid = set(opts) <= {"mode", "host"} and opts.get("mode") in ("http", "tls")
+    elif plugin == "v2ray-plugin":
+        valid = (set(opts) <= {"mode", "host", "path", "tls"}
+                 and opts.get("mode", "websocket") == "websocket"
+                 and type(opts.get("tls", False)) is bool)
+    else:
+        valid = False
+    for key in ("host", "path"):
+        if key in opts and (not isinstance(opts[key], str) or not opts[key]
+                            or re.search(r"[;\\\x00-\x1f]", opts[key])):
+            valid = False
+    if not valid:
+        raise LinkImportError("无法无损转换 SS 插件参数，请使用 Clash YAML/JSON")
+    return opts
+
+
+def _parse_plugin(value):
+    plugin, *parts = value.split(";")
+    if plugin in ("obfs-local", "simple-obfs"):
+        plugin = "obfs"
+    fields = []
     for part in parts:
-        if not re.fullmatch(r'[0-9]+(?:-[0-9]+)?', part):
-            raise LinkImportError('mport 端口跳跃格式无效，须为 1–65535 的端口或端口段')
-        if '-' in part:
-            start, end = map(int, part.split('-'))
-            if not 1 <= start <= end <= 65535:
-                raise LinkImportError('mport 端口跳跃范围须在 1–65535 内且起始不大于结束')
-        else:
-            port = int(part)
-            if not 1 <= port <= 65535:
-                raise LinkImportError('mport 端口须在 1–65535 内')
-    field = 'port-range' if len(parts) == 1 and '-' in parts[0] else 'ports'
-    return field, raw
+        key, sep, option = part.partition("=")
+        if plugin == "obfs":
+            key = {"obfs": "mode", "obfs-host": "host"}.get(key, key)
+        fields.append((key, option if sep else True))
+    opts = _unique_fields(fields)
+    if plugin == "v2ray-plugin":
+        opts.setdefault("mode", "websocket")
+    return plugin, ss_plugin_options(plugin, opts)
 
 
 def _clash_node(raw, index):
@@ -112,21 +157,21 @@ def _clash_node(raw, index):
     if not special and not peers:
         if not isinstance(node.get('server'), str) or not node['server'].strip():
             raise ValueError(f"第 {index} 个节点缺少 server")
+        if node['type'] == 'hysteria2':
+            ports = hysteria2_ports(node)
+            if ports:
+                node.pop("port-range", None)
+                node["ports"] = ports
         port = node.get('port')
         if port is not None:
-            if isinstance(port, str) and port.isascii() and port.isdigit():
+            if isinstance(port, str) and re.fullmatch(r"[0-9]{1,5}", port):
                 port = node['port'] = int(port)
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError(f"第 {index} 个节点端口必须是 1–65535 的整数")
-        elif isinstance(node.get('port-range'), str) and re.fullmatch(r'\d+-\d+', node['port-range']):
-            start, end = map(int, node['port-range'].split('-'))
-            if not 1 <= start <= end <= 65535:
-                raise ValueError(f"第 {index} 个节点端口范围无效")
-        elif node['type'] == 'hysteria2' and isinstance(node.get('ports'), str):
-            try:
-                _validate_mport(node['ports'])
-            except LinkImportError:
-                raise ValueError(f"第 {index} 个节点端口范围无效") from None
+        elif node["type"] == "hysteria2" and "ports" in node:
+            pass
+        elif isinstance(node.get("port-range"), str) and "-" in node["port-range"] and "," not in node["port-range"]:
+            normalize_mport(node["port-range"])
         else:
             raise ValueError(f"第 {index} 个节点缺少 port / port-range")
     try:
@@ -173,19 +218,24 @@ def parse_link(link):
         decoded = decode64(payload)
         main, _, query = decoded.partition('/?')
         server, port, protocol, cipher, obfs, password = main.rsplit(':', 5)
-        q = {k: v[-1] for k, v in parse_qs(query).items()}
+        q = _unique_fields(parse_qsl(query))
         node = {'type':'ssr', 'name':decode64(q['remarks']) if q.get('remarks') else 'ssr',
                 'server':server.strip('[]'), 'port':int(port), 'protocol':protocol, 'cipher':cipher,
                 'obfs':obfs, 'password':decode64(password), 'udp':True}
         for source, target in [('obfsparam','obfs-param'),('protoparam','protocol-param')]:
             if q.get(source): node[target]=decode64(q[source])
     elif scheme == "vmess":
-        v = json.loads(decode64(payload.split("#", 1)[0]))
+        v = json.loads(decode64(payload.split("#", 1)[0]), object_pairs_hook=_unique_fields)
         node = {"name": v.get("ps") or "vmess", "type": "vmess", "server": v["add"],
                 "port": int(v["port"]), "uuid": v["id"], "alterId": int(v.get("aid") or 0),
                 "cipher": v.get("scy") or "auto", "tls": v.get("tls") == "tls", "udp": True}
         if node["tls"]:
             node["servername"] = v.get("sni") or v.get("host") or v["add"]
+            if v.get("alpn"):
+                node["alpn"] = v["alpn"].split(",") if isinstance(v["alpn"], str) else v["alpn"]
+            skip = _skip_certificate(v)
+            if skip is not None:
+                node["skip-cert-verify"] = skip
             if v.get("fp"): node["client-fingerprint"] = v["fp"]
         _transport(node, v.get("net"), v.get("host", ""), v.get("path", ""))
     else:
@@ -193,7 +243,9 @@ def parse_link(link):
             raw, sep, fragment = payload.partition("#")
             link = "ss://" + decode64(raw) + (sep + fragment if sep else "")
         u = urlsplit(link)
-        q = {k: vals[-1] for k, vals in parse_qs(u.query, keep_blank_values=True).items()}
+        q = _unique_fields(parse_qsl(u.query, keep_blank_values=True))
+        if "sni" in q and "peer" in q and q["sni"] != q["peer"]:
+            raise LinkImportError("SNI 参数冲突")
         common = {'sni','peer','fp','alpn','insecure','allowInsecure','allow_insecure','skip-cert-verify'}
         ignored_benign = {
             'spx', 'spiderX', 'spider-x', 'authority', 'tfo', 'uot', 'udp',
@@ -218,14 +270,10 @@ def parse_link(link):
         if scheme == "ss":
             credentials = (user + ":" + password) if u.password is not None else decode64(user)
             node["cipher"], node["password"] = credentials.split(":", 1)
-            if q.get("plugin"):
-                parts = q["plugin"].split(";")
-                plugin = {"obfs-local": "obfs", "simple-obfs": "obfs"}.get(parts[0], parts[0])
-                if plugin not in ("obfs", "v2ray-plugin"):
-                    raise ValueError("不支持的 Shadowsocks 插件")
-                opts = dict(part.split("=", 1) if "=" in part else (part, True) for part in parts[1:])
-                node.update(plugin=plugin)
-                node["plugin-opts"] = {({"obfs": "mode", "obfs-host": "host"}.get(k, k)): v for k, v in opts.items()}
+            if common.intersection(q):
+                raise LinkImportError("SS 不支持独立 TLS 参数")
+            if "plugin" in q:
+                node["plugin"], node["plugin-opts"] = _parse_plugin(q["plugin"])
         elif scheme == "vless":
             node["uuid"] = user
             if q.get("flow"): node["flow"] = q["flow"]
@@ -256,11 +304,12 @@ def parse_link(link):
             if q.get("obfs"):
                 node.update(obfs=q["obfs"])
                 node["obfs-password"] = q.get("obfs-password", "")
-            if 'mport' in q:
-                field, mport_value = _validate_mport(q['mport'])
-                node[field] = mport_value
-            if node.get("port") is None and (node.get("port-range") or node.get("ports")):
-                node.pop("port", None)
+            if "obfs-password" in q and not q.get("obfs"):
+                raise LinkImportError("缺少 obfs 类型")
+            if "mport" in q:
+                node["ports"] = normalize_mport(q["mport"])
+                if node["port"] is None:
+                    del node["port"]
         elif scheme == "tuic":
             if q.get('security') not in (None, '', 'tls'):
                 raise LinkImportError('TUIC 只支持 TLS 安全类型')
@@ -310,11 +359,7 @@ def parse_link(link):
         if key in node:
             node[key] = _hostname(node[key])
     has_valid_port = isinstance(node.get("port"), int) and 1 <= node["port"] <= 65535
-    has_hy2_mport = (
-        node["type"] == "hysteria2"
-        and "port" not in node
-        and bool(node.get("port-range") or node.get("ports"))
-    )
+    has_hy2_mport = node["type"] == "hysteria2" and "port" not in node and "ports" in node
     if not node.get("server") or not (has_valid_port or has_hy2_mport):
         raise ValueError("节点缺少合法的服务器地址或端口")
     if node["type"] in ("vless", "vmess", "tuic") and not node.get("uuid"):

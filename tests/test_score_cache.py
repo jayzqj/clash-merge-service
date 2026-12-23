@@ -359,7 +359,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.ig = Mock()
         self.fetch = self.stack.enter_context(patch.object(pipeline, "fetch_subscription", AsyncMock()))
         ini = "[custom]\ncustom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n"
-        self.stack.enter_context(patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)))
+        self.stack.enter_context(patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(ini, False))))
         self.write = self.stack.enter_context(patch.object(pipeline, "_write_output", AsyncMock()))
 
     def run_checks(self, proxies):

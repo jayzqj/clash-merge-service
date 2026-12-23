@@ -226,7 +226,7 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
         store = ExitAttributeStore(self.root)
         store.upsert(parse_ippure_dual({"ip": "1.1.1.30", "isResidential": True, "isBroadcast": False, "countryCode": "US"}).attributes)
         store.close()
-        with patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+        with patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.run_process", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
             report = await pipeline.reapply_rules(cfg, pipeline.ServiceState())
         self.assertTrue(report["ok"], report)
@@ -414,7 +414,7 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
         store.upsert(parse_ippure_dual({"ip": "1.1.1.99", "isResidential": False, "isBroadcast": True, "countryCode": "US"}).attributes)
         store.upsert(parse_ippure_dual({"ip": "2606:4700::9", "isResidential": True, "isBroadcast": False, "countryCode": "US"}).attributes)
         store.close()
-        with patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+        with patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.run_process", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
             report = await pipeline.reapply_rules(cfg, pipeline.ServiceState())
         self.assertTrue(report["ok"], report)
@@ -427,7 +427,7 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
         (self.root / "purity_history.json").write_text(
             json.dumps({config_id(p_v6): {"score": 5, "exit_hash": "x"}}), encoding="utf-8"
         )
-        with patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+        with patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.run_process", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
             rep_eo = await pipeline.reapply_rules(cfg_eo, pipeline.ServiceState())
         self.assertTrue(rep_eo["ok"], rep_eo)
@@ -638,7 +638,7 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
         state = pipeline.ServiceState()
         fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
         with patch("app.pipeline.fetch_subscription", new=AsyncMock(return_value=copy.deepcopy(sub_nodes))), \
-             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.MihomoChecker", new=RealChainFakeChecker), \
              patch("app.pipeline.run_process", return_value=fake_validate):
             rep = await pipeline.run_pipeline(cfg_pipe, state, manual=True)

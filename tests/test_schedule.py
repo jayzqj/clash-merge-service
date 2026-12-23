@@ -206,7 +206,7 @@ class RuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.cfg.data["subscriptions"]=[{"url":"https://example.invalid/sub"}]
         state=pipeline.ServiceState()
         moment=[at("2026-11-18T22:59:00")]
-        async def finish_fetch(*args):
+        async def finish_fetch(*args, **kwargs):
             moment[0]=at("2026-11-18T23:10:00")
             self.cfg.data.update(execution_start="07:00",execution_end="23:00")
             raise RuntimeError("fixture fetch failure after end time")

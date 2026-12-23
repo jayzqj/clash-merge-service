@@ -626,6 +626,7 @@ MAX_SUBSCRIPTIONS = 200
 class SettingsIn(BaseModel):
     run_now: bool = Field(default=True, strict=True)
     interval_seconds: int | None = None
+    full_scan_interval_seconds: int | None = Field(default=None, strict=True)
     execution_start: str | None = None
     execution_end: str | None = None
     notify_enabled: bool | None = None
@@ -788,7 +789,7 @@ async def api_put_config(body: SettingsIn, request: Request,
                 "purity_attr_mode", "attribute_ttl_hours",
                 "attribute_filter_enabled", "attribute_require_residential",
                 "attribute_forbid_broadcast", "attribute_group_enabled",
-                "decision_retention_runs", "backend_keywords", "dynamic_exit_ttl_days",
+                "decision_retention_runs", "backend_keywords", "dynamic_exit_ttl_days", "full_scan_interval_seconds",
                 "source_cache_ttl_hours", "rule_cache_ttl_hours", "exit_dedup_mode",
                 "exit_dedup_max_per_exit", "purity_keep_unscored_on_rate_limit",
                 "check_dns_enabled", "shuffle_test_order",
@@ -920,13 +921,13 @@ async def refresh_source_counts(_user: str = Depends(_check_auth)):
     limit = asyncio.Semaphore(5)
     async with make_client(timeout=15, cfg=cfg) as client:
         client.merge_min_nodes = 0
-        # Count-only downloads bypass the publication threshold.
-        client.merge_cache_root = None
+        # Ignore the publication threshold for counts, but still revoke a rejected source.
+        client.merge_source_cache_ttl_hours = 0
 
         async def count_nodes(source):
             async with limit:
                 try:
-                    nodes = await fetch_subscription(source['url'], client, timeout=15)
+                    nodes = await fetch_subscription(source['url'], client, timeout=15, sub_id=source['id'])
                 except FetchError:
                     return False
                 if not any(row['id'] == source['id'] and row['url'] == source['url'] for row in cfg.subscriptions):

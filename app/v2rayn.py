@@ -9,6 +9,8 @@ import base64
 import json
 from urllib.parse import quote, urlencode
 
+from app.node_links import LinkImportError, hysteria2_ports, ss_plugin_options
+
 
 class UnsupportedNode(ValueError):
     """A credential-free reason why a node cannot be exported."""
@@ -22,25 +24,24 @@ def _quote(value) -> str:
     return quote(str(value), safe="")
 
 
-def _normalize_mport(value) -> str:
-    if isinstance(value, (list, tuple)):
-        raw = ",".join(str(part).strip() for part in value)
+def _ss_plugin(node):
+    plugin = node.get("plugin")
+    try:
+        opts = ss_plugin_options(plugin, node.get("plugin-opts"))
+    except LinkImportError:
+        raise UnsupportedNode("options") from None
+    if plugin == "obfs":
+        parts = ["obfs-local", "obfs=" + opts["mode"]]
+        if "host" in opts:
+            parts.append("obfs-host=" + opts["host"])
     else:
-        raw = str(value).strip()
-    if not raw:
-        raise UnsupportedNode("invalid")
-    for part in raw.split(","):
-        if "-" in part:
-            bounds = part.split("-")
-            if len(bounds) != 2 or not all(b.isascii() and b.isdigit() for b in bounds):
-                raise UnsupportedNode("invalid")
-            start, end = int(bounds[0]), int(bounds[1])
-            if not 1 <= start <= end <= 65535:
-                raise UnsupportedNode("invalid")
-        else:
-            if not part.isascii() or not part.isdigit() or not 1 <= int(part) <= 65535:
-                raise UnsupportedNode("invalid")
-    return raw
+        parts = ["v2ray-plugin", "mode=websocket"]
+        if opts.get("tls"):
+            parts.append("tls")
+        for key in ("host", "path"):
+            if key in opts:
+                parts.append(key + "=" + opts[key])
+    return ";".join(parts)
 
 
 def _transport(node: dict) -> dict:
@@ -49,7 +50,11 @@ def _transport(node: dict) -> dict:
     if network == "ws":
         opts = node.get("ws-opts") or {}
         headers = opts.get("headers") or {}
-        if (set(opts) - {"path", "headers", "v2ray-http-upgrade"}
+        if (not isinstance(headers, dict) or len(headers) > 1
+                or any(not isinstance(value, str) for value in headers.values())
+                or not isinstance(opts.get("path", ""), str)
+                or type(opts.get("v2ray-http-upgrade", False)) is not bool
+                or set(opts) - {"path", "headers", "v2ray-http-upgrade"}
                 or any(key.lower() != "host" for key in headers)):
             raise UnsupportedNode("transport")
         if opts.get("v2ray-http-upgrade"):
@@ -96,13 +101,21 @@ def share_link(node: dict) -> str:
     if smux is True or (isinstance(smux, dict) and bool(smux.get("enabled"))):
         raise UnsupportedNode("options")
     if any(node.get(key) for key in (
-            "plugin", "interface-name", "routing-mark",
+            "interface-name", "routing-mark",
             "certificate", "private-key", "ech-opts")):
         raise UnsupportedNode("options")
-    mport_raw = node.get("ports") if node.get("ports") not in (None, "") else node.get("port-range")
-    if mport_raw not in (None, "") and protocol != "hysteria2":
+    if (node.get("plugin") or node.get("plugin-opts")) and protocol != "ss":
         raise UnsupportedNode("options")
-    mport = _normalize_mport(mport_raw) if (protocol == "hysteria2" and mport_raw not in (None, "")) else None
+    if any(key in node for key in ("ports", "port-range")) and protocol != "hysteria2":
+        raise UnsupportedNode("options")
+    if any(node.get(key) for key in ("hop-interval", "hop-interval-max", "hop-interval-min")):
+        raise UnsupportedNode("options")
+    try:
+        mport = hysteria2_ports(node)
+    except LinkImportError:
+        raise UnsupportedNode("invalid") from None
+    if "skip-cert-verify" in node and type(node["skip-cert-verify"]) is not bool:
+        raise UnsupportedNode("tls")
     if node.get("fingerprint") and protocol != "hysteria2":
         raise UnsupportedNode("tls")
     if node.get("reality-opts") and protocol != "vless":
@@ -114,7 +127,11 @@ def share_link(node: dict) -> str:
     if raw_port is None and protocol == "hysteria2" and mport:
         port = None
     else:
-        port = int(node["port"])
+        if isinstance(raw_port, str) and len(raw_port) <= 5 and raw_port.isascii() and raw_port.isdigit():
+            raw_port = int(raw_port)
+        if type(raw_port) is not int:
+            raise UnsupportedNode("invalid")
+        port = raw_port
         if not 1 <= port <= 65535:
             raise UnsupportedNode("invalid")
     if ":" in server and not server.startswith("["):
@@ -123,6 +140,11 @@ def share_link(node: dict) -> str:
     name = str(node.get("name") or protocol)
     query = {}
     if protocol == "ss":
+        if any(key in node for key in ("skip-cert-verify", "servername", "sni", "alpn", "client-fingerprint")) or node.get("tls"):
+            raise UnsupportedNode("tls")
+        if node.get("plugin") or node.get("plugin-opts"):
+            query["plugin"] = _ss_plugin(node)
+            address += "/"
         credentials = f"{node['cipher']}:{node['password']}"
         # SIP002 requires plaintext, percent-encoded userinfo for SS2022.
         auth = (_quote(node["cipher"]) + ":" + _quote(node["password"])

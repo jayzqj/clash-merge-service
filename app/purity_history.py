@@ -28,9 +28,21 @@ def _key(proxy: dict) -> str:
     return hashlib.sha256(dedup_key(proxy).encode("utf-8")).hexdigest()
 
 
-def _rate_limited(record: dict) -> bool:
-    cooldown = record.get("score_cooldown") or {}
-    return bool(record.get("rate_limited") or cooldown.get("rate_limited"))
+def score_rate_limited(rec: dict) -> bool:
+    """Whether the verified node qualifies for rate-limit fallback."""
+    if (not rec.get("connected") or rec.get("exit_rejection") or rec.get("exit_local_only")
+            or rec.get("exit_unverified") or rec.get("purity_ip_mismatch") or rec.get("purity_mismatch_ip")):
+        return False
+    cooldown = rec.get("score_cooldown")
+    if rec.get("rate_limited") is True or (isinstance(cooldown, dict) and cooldown.get("rate_limited") is True):
+        return True
+    # Older probes may only carry the individual request failures.
+    return any(
+        isinstance(failure, dict) and failure.get("source") == "评分接口"
+        and (failure.get("status") == 429 or "Cloudflare 验证页" in failure.get("reason", ""))
+        and (not failure.get("exit_ip") or normalized_ip(failure["exit_ip"]) == normalized_ip(rec.get("exit_ip")))
+        for failure in rec.get("score_failures") or []
+    )
 
 
 def _valid_score(score) -> bool:
@@ -223,7 +235,7 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
         key = dedup_key(proxy)
         rec = results.setdefault(key, {"measured": False, "attempts": 0})
         cached_key = _key(proxy)
-        if rec.get("exit_unverified") or rec.get("purity_ip_mismatch") or rec.get("exit_local_only"):
+        if rec.get("exit_unverified") or rec.get("exit_local_only") or rec.get("exit_rejection"):
             rec.update(score=None, score_source="none", measured=False)
             continue
         cached = history.get(cached_key, {})
@@ -231,11 +243,18 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
         if exit_ip:
             exit_hash = _exit_hash(exit_ip)
             if cached.get("exit_hash") != exit_hash:
+                # Reapply reads node history without the current probe's mismatch flag.
+                history.pop(cached_key, None)
                 cached = {"exit_hash": exit_hash}
+        if rec.get("purity_ip_mismatch") or rec.get("purity_mismatch_ip"):
+            rec.update(score=None, score_source="none", measured=False)
+            continue
         # Stage 1: maintain fraudScore Track A only (CF/IG retired from main flow).
         rec.pop("cf_score", None)
         rec.pop("ig_score", None)
         source = "score_source"
+        if rec.get(source) == "ipquery_fallback":
+            rec.update(score=None, score_source="none", measured=False)
         valid = valid_score("score", rec.get("score"))
         if valid and (rec.get("measured") or rec.get(source) in ("daily", "history")):
             if rec.get("measured"):
@@ -247,10 +266,8 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
             rec["score"] = cached["score"]
             rec[source] = "history"
         else:
-            rec["score"] = None
-            if (purity_enabled
-                    and rec.get("connected")
-                    and _rate_limited(rec)):
+            rec.update(score=None, score_source="none", measured=False)
+            if purity_enabled and score_rate_limited(rec):
                 ipquery = rec.get("ipquery")
                 if (isinstance(ipquery, dict)
                         and exit_ip
@@ -280,7 +297,7 @@ def filter_by_purity(cfg, proxies: list[dict], purity: dict) -> tuple[list[dict]
     exit_only = getattr(cfg, "purity_attr_mode", cfg.data.get("purity_attr_mode", "shadow")) == "exit_only"
     enabled = bool(cfg.data.get("purity_filter_enabled", False)) and not exit_only
     threshold = cfg.data.get("purity_threshold", 15)
-    keep_rate_limited = bool(cfg.data.get("purity_keep_unscored_on_rate_limit", False))
+    keep_rate_limited = cfg.data.get("purity_enabled", True) and cfg.data.get("purity_keep_unscored_on_rate_limit", False)
     kept = proxies
     rate_limit_kept = 0
     if enabled:
@@ -289,7 +306,7 @@ def filter_by_purity(cfg, proxies: list[dict], purity: dict) -> tuple[list[dict]
             rec = purity.get(dedup_key(p), {})
             if rec.get("connectivity_skipped") or (_valid_score(rec.get("score")) and rec["score"] <= threshold):
                 kept.append(p)
-            elif keep_rate_limited and rec.get("score") is None and _rate_limited(rec):
+            elif keep_rate_limited and rec.get("score") is None and score_rate_limited(rec):
                 kept.append(p)
                 rate_limit_kept += 1
     return kept, {"purity_filter_enabled": enabled,

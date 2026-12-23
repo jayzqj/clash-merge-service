@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from app.fixed_exit import entry_route_group
-from app.merge import safe_config_summary
+from app.merge import dedup_key, safe_config_summary
+from app.purity_history import score_rate_limited
 
 log = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS source_refs (
     alias_name       TEXT NOT NULL,
     upstream_exit_ip TEXT,
     imported_at      TEXT NOT NULL,
+    requires_front   INTEGER CHECK (requires_front IN (0, 1)),
     PRIMARY KEY (run_id, config_id, source_id, alias_name)
 );
 
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS publish_decisions (
     country_code     TEXT,
     purity_score     INTEGER,
     purity_source    TEXT,
+    score_rate_limited INTEGER,
     attr_status      TEXT,
     is_residential   INTEGER,
     is_broadcast     INTEGER,
@@ -217,6 +220,9 @@ _METRIC_KEYS = (
     "total_nodes",
     "skipped_nodes",
     "early_finish",
+    "hot_check",
+    "hot_check_saved",
+    "hot_check_input",
 )
 
 FUNNEL_STAGES: tuple[tuple[str, str, str, str, str], ...] = (
@@ -318,6 +324,9 @@ def init_db(path: Path) -> sqlite3.Connection:
     conn = _connect(path)
     try:
         conn.executescript(SCHEMA_SQL)
+        if "requires_front" not in {row[1] for row in conn.execute("PRAGMA table_info(source_refs)")}:
+            # NULL distinguishes older runs without role evidence from a verified direct role.
+            conn.execute("ALTER TABLE source_refs ADD COLUMN requires_front INTEGER CHECK (requires_front IN (0, 1))")
         if "targets_json" not in {row[1] for row in conn.execute("PRAGMA table_info(chain_probes)")}:
             conn.execute("ALTER TABLE chain_probes ADD COLUMN targets_json TEXT")
         existing_cols = {
@@ -329,6 +338,7 @@ def init_db(path: Path) -> sqlite3.Connection:
             ("attr_error_reason", "TEXT"),
             ("network_source", "TEXT"),
             ("entry_group_id", "TEXT"),
+            ("score_rate_limited", "INTEGER"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE publish_decisions ADD COLUMN {col_name} {col_type}")
@@ -418,6 +428,7 @@ class DecisionRecorder:
         self._observations: list[tuple] = []
         self._decisions: dict[str, dict] = {}
         self._probe_id_by_cid: dict[str, str] = {}
+        self.scan_digest: str | None = None
 
     def _safe_exec(self, label: str, fn):
         if self._disabled:
@@ -430,7 +441,8 @@ class DecisionRecorder:
             return None
 
     def register_proxy(self, proxy: dict, *, source_id: str = "", source_type: str = "subscription",
-                       source_origin: str = "local_measured", upstream_exit_ip: str | None = None) -> str:
+                       source_origin: str = "local_measured", upstream_exit_ip: str | None = None,
+                       requires_front: bool | None = None) -> str:
         summary = safe_config_summary(proxy)
         cid = summary["config_id"]
         now = now_iso()
@@ -440,10 +452,12 @@ class DecisionRecorder:
             self._source_refs.append((
                 self.run_id, cid, str(source_id)[:64], source_type, source_origin,
                 alias, upstream_exit_ip if source_origin == "upstream_mcii" else None, now,
+                _bool_int(requires_front),
             ))
         return cid
 
-    def record_source_refs(self, sources: list[tuple[str, list[dict]]], source_meta: dict[str, dict] | None = None):
+    def record_source_refs(self, sources: list[tuple[str, list[dict]]], source_meta: dict[str, dict] | None = None,
+                           *, front_required: set[tuple[str, str]] | None = None):
         meta = source_meta or {}
         for source_id, proxies in sources:
             info = meta.get(source_id, {})
@@ -451,8 +465,9 @@ class DecisionRecorder:
             s_origin = info.get("source_origin", "local_measured")
             for p in proxies:
                 up_ip = p.get("exit_ip") if s_origin == "upstream_mcii" else None
+                requires_front = (source_id, dedup_key(p)) in front_required if front_required is not None else None
                 self.register_proxy(p, source_id=source_id, source_type=s_type,
-                                    source_origin=s_origin, upstream_exit_ip=up_ip)
+                                    source_origin=s_origin, upstream_exit_ip=up_ip, requires_front=requires_front)
 
     def _group_fields(self, proxy: dict, exit_group_key: str | None) -> dict:
         group = entry_route_group(proxy).encode("utf-8")
@@ -487,6 +502,7 @@ class DecisionRecorder:
             "country_code": rec.get("country") if isinstance(rec.get("country"), str) else None,
             "purity_score": score,
             "purity_source": str(rec.get("score_source") or "none") if score is not None else "none",
+            "score_rate_limited": int(score_rate_limited(rec)),
             "attr_status": "disabled" if self.mode == "exit_only" else rec.get("attr_status"),
             "is_residential": _bool_int(rec.get("is_residential")),
             "is_broadcast": _bool_int(rec.get("is_broadcast")),
@@ -610,6 +626,7 @@ class DecisionRecorder:
             "country_code": record.get("country") if isinstance(record.get("country"), str) else None,
             "purity_score": score,
             "purity_source": str(record.get("score_source") or "none") if score is not None else "none",
+            "score_rate_limited": int(score_rate_limited(record)),
             "attr_status": "disabled" if self.mode == "exit_only" else record.get("attr_status"),
             "is_residential": _bool_int(record.get("is_residential")),
             "is_broadcast": _bool_int(record.get("is_broadcast")),
@@ -630,28 +647,73 @@ class DecisionRecorder:
             "assigned_groups": json.dumps(assigned_groups or [], ensure_ascii=False),
         }
 
+    def previous_winner_routes(self) -> dict[str, str | None]:
+        """Read winners and their optional tested fronts from the same successful round."""
+        if self._disabled or not self.db_path.exists():
+            return {}
+        try:
+            conn = _connect(self.db_path)
+            try:
+                rows = conn.execute(
+                    "SELECT config_id, front_config_id FROM publish_decisions "
+                    "WHERE decision_role = 'winner' AND run_id = ("
+                    "SELECT run_id FROM runs WHERE ok = 1 AND kind IN ('full', 'exit_only') "
+                    "ORDER BY started_at DESC, rowid DESC LIMIT 1)"
+                )
+                return dict(rows)
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError) as exc:
+            log.warning("Cannot read previous winners: %s", type(exc).__name__)
+            return {}
+
     def previous_winners(self) -> set[str]:
-        def _query():
+        return set(self.previous_winner_routes())
+
+    def hot_check_ids(self, interval: int) -> set[str]:
+        """Only a complete scan can start the next full-scan interval."""
+        if not self.scan_digest or self._disabled:
+            return set()
+        try:
             if not self.db_path.exists():
                 return set()
             conn = _connect(self.db_path)
             try:
-                row = conn.execute(
-                    "SELECT run_id FROM runs WHERE ok = 1 AND kind IN ('full', 'exit_only') "
-                    "ORDER BY started_at DESC, run_id DESC LIMIT 1"
-                ).fetchone()
-                if not row:
-                    return set()
-                rows = conn.execute(
-                    "SELECT config_id FROM publish_decisions WHERE run_id = ? AND decision_role = 'winner'",
-                    (row[0],),
-                ).fetchall()
-                return {r[0] for r in rows}
+                runs = conn.execute(
+                    "SELECT run_id, finished_at, metrics_json, ok, early_finish FROM runs "
+                    "WHERE kind IN ('full', 'exit_only') "
+                    "ORDER BY started_at DESC, rowid DESC"
+                )
+                for run_id, finished, raw, ok, early_finish in runs:
+                    metrics = json.loads(raw or "{}")
+                    if not isinstance(metrics, dict):
+                        return set()
+                    # A failed hot check invalidates older baselines until a complete scan succeeds.
+                    if metrics.get("hot_check") is True:
+                        if not ok:
+                            return set()
+                        continue
+                    if not ok or early_finish or metrics.get("partial_sources") is True:
+                        continue
+                    if metrics.get("scan_digest") != self.scan_digest:
+                        return set()
+                    end = datetime.fromisoformat(finished)
+                    if end.tzinfo is None:
+                        end = end.replace(tzinfo=CST)
+                    if not 0 <= (datetime.now(CST) - end).total_seconds() < interval:
+                        return set()
+                    rows = conn.execute(
+                        "SELECT config_id, front_config_id, decision_role FROM publish_decisions "
+                        "WHERE run_id = ? AND decision_role IN ('winner', 'standby')", (run_id,)
+                    ).fetchall()
+                    if len(rows) != metrics.get("scan_decisions") or not any(r[2] == "winner" for r in rows):
+                        return set()
+                    return {cid for node, front, _ in rows for cid in (node, front) if cid is not None}
             finally:
                 conn.close()
-
-        result = self._safe_exec("previous_winners", _query)
-        return result if isinstance(result, set) else set()
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            log.warning("Cannot read full scan: %s", type(exc).__name__)
+        return set()
 
     def flush(self, report: dict, *, ok: bool, publish_version: str | None = None) -> bool:
         def _write():
@@ -659,6 +721,12 @@ class DecisionRecorder:
             try:
                 finished_at = report.get("finished_at") or now_iso()
                 metrics = _sanitized_metrics(report)
+                if report.get("sources_failed") or report.get("sources_cache_fallback"):
+                    metrics["partial_sources"] = True
+                if ok and self.scan_digest and not report.get("hot_check") and not report.get("early_finish"):
+                    metrics["scan_digest"] = self.scan_digest
+                    metrics["scan_decisions"] = sum(
+                        d["decision_role"] in ("winner", "standby") for d in self._decisions.values())
                 conn.execute(
                     """INSERT OR REPLACE INTO runs (
                         run_id, kind, mode, started_at, finished_at, ok, early_finish,
@@ -697,8 +765,8 @@ class DecisionRecorder:
                     conn.executemany(
                         """INSERT OR IGNORE INTO source_refs (
                             run_id, config_id, source_id, source_type, source_origin,
-                            alias_name, upstream_exit_ip, imported_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                            alias_name, upstream_exit_ip, imported_at, requires_front
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         self._source_refs,
                     )
                 if self._probes:
@@ -727,7 +795,7 @@ class DecisionRecorder:
                         """INSERT OR REPLACE INTO publish_decisions (
                             run_id, config_id, probe_id, display_name, protocol,
                             exit_ip, ip_family, exit_status, country_code,
-                            purity_score, purity_source, attr_status,
+                            purity_score, purity_source, score_rate_limited, attr_status,
                             is_residential, is_broadcast, asn, as_organization, network_source,
                             attr_checked_at, attr_expires_at, attr_error_reason,
                             exit_group_key, entry_group_id, decision_role, standby_rank,
@@ -736,7 +804,7 @@ class DecisionRecorder:
                         ) VALUES (
                             :run_id, :config_id, :probe_id, :display_name, :protocol,
                             :exit_ip, :ip_family, :exit_status, :country_code,
-                            :purity_score, :purity_source, :attr_status,
+                            :purity_score, :purity_source, :score_rate_limited, :attr_status,
                             :is_residential, :is_broadcast, :asn, :as_organization, :network_source,
                             :attr_checked_at, :attr_expires_at, :attr_error_reason,
                             :exit_group_key, :entry_group_id, :decision_role, :standby_rank,
@@ -817,9 +885,11 @@ def get_run_funnel(db_path: Path, run_id: str = "latest") -> dict | None:
             inp = metrics.get(in_key)
             kept = metrics.get(kept_key)
             rej = metrics.get(rej_key)
+            if stage == "exit_history" and metrics.get("hot_check"):
+                inp = metrics.get("hot_check_input")
             # Fallbacks for early_finish, connectivity disabled, or legacy metric keys
             if stage == "exit_history" and metrics.get("early_finish"):
-                proto_kept = int(metrics.get("protocol_kept") or 0)
+                proto_kept = int(inp or 0)
                 skipped = int(metrics.get("skipped_nodes") or 0)
                 completed = int(metrics.get("completed_nodes") if metrics.get("completed_nodes") is not None else max(0, proto_kept - skipped))
                 if skipped > 0:
@@ -1157,12 +1227,16 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
             ).fetchall()
             peers = [dict(p) for p in peer_rows]
 
+        # Detail can be read before the first post-upgrade flush migrates the database.
+        role_column = "requires_front" if "requires_front" in {
+            col[1] for col in conn.execute("PRAGMA table_info(source_refs)")
+        } else "NULL AS requires_front"
         src_rows = conn.execute(
-            """SELECT source_id, source_type, source_origin, alias_name, upstream_exit_ip, imported_at
+            f"""SELECT source_id, source_type, source_origin, alias_name, upstream_exit_ip, imported_at, {role_column}
                FROM source_refs WHERE run_id = ? AND config_id = ? ORDER BY imported_at ASC""",
             (resolved, config_id),
         ).fetchall()
-        sources = [dict(s) for s in src_rows]
+        sources = [dict(s, requires_front=_int_bool(s["requires_front"])) for s in src_rows]
 
         row_keys = set(row.keys())
         attr_checked_at = row["attr_checked_at"] if "attr_checked_at" in row_keys else None

@@ -13,12 +13,12 @@ from unittest.mock import AsyncMock, patch
 import yaml
 from fastapi.testclient import TestClient
 
-from app import web
+from app import fetcher, web
 from app.config import Config, DEFAULTS
 from app.decision_store import DecisionRecorder, get_node_detail, query_nodes, telemetry_path
 from app.fixed_exit import IPQUERY, SITES, ExitHistory, sample_exit
 from app.merge import config_id, dedup_key
-from app.pipeline import ServiceState, run_pipeline
+from app.pipeline import ServiceState, reapply_rules, run_pipeline
 from app.progress import RunProgress
 from app.purity import MihomoChecker, retest_node
 
@@ -75,6 +75,33 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
             return "\n".join(parts)
         finally:
             conn.close()
+
+    def test_hot_check_routes_use_last_complete_matching_scan(self):
+        winner = dict(name="US winner", type="ss", server="one.invalid", port=443)
+        standby = dict(winner, name="US standby", port=444)
+        front = dict(winner, name="US front", port=445)
+        first = DecisionRecorder(self.cfg)
+        first.scan_digest = "scan-a"
+        first.record_winner(winner, {}, front_config_id=config_id(front))
+        first.record_rejection(standby, "exit_dedup", record={}, standby_rank=1)
+        self.assertTrue(first.flush({}, ok=True))
+
+        reader = DecisionRecorder(self.cfg)
+        reader.scan_digest = "scan-a"
+        self.assertEqual(reader.previous_winner_routes(), {config_id(winner): config_id(front)})
+        self.assertEqual(reader.previous_winners(), {config_id(winner)})
+        expected = {config_id(p) for p in (winner, standby, front)}
+        for report in ({"hot_check": True}, {"sources_failed": ["offline"]},
+                       {"sources_cache_fallback": ["cached"]}, {"early_finish": True}):
+            rec = DecisionRecorder(self.cfg)
+            rec.scan_digest = "scan-a"
+            rec.record_winner(standby, {})
+            self.assertTrue(rec.flush(report, ok=True))
+            self.assertEqual(reader.previous_winner_routes(), {config_id(standby): None})
+            self.assertEqual(reader.hot_check_ids(3600), expected)
+        self.assertEqual(reader.hot_check_ids(0), set())
+        reader.scan_digest = "scan-b"
+        self.assertEqual(reader.hot_check_ids(3600), set())
 
     def test_source_counts_match_filtered_tabs_across_aliases_and_pages(self):
         rec = DecisionRecorder(self.cfg, kind="full", mode="shadow")
@@ -201,6 +228,161 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as error:
                 _retest_chain(self.cfg, detail)
             self.assertEqual(error.exception.status_code, 409)
+
+    async def test_rejected_imported_backend_keeps_source_role_after_rename_and_source_edit(self):
+        back = dict(name="US home", type="socks5", server="home.example.com", port=1080)
+        ordinary = dict(back, name="US normal", port=1081)
+        imported = dict(back, **{"dialer-proxy": "PRIVATE_IMPORTED_TARGET"})
+        self.cfg.subscriptions[0]["min_nodes"] = 1
+        body = yaml.safe_dump({"proxies": [ordinary, imported]}).encode()
+        with (patch("app.fetcher.read_body", return_value=({}, body)),
+              patch("app.pipeline.fetch_text_cached", return_value=(MINIMAL_INI, False)),
+              patch.object(MihomoChecker, "_run_stage", return_value={
+                  dedup_key(ordinary): {"connected": False, "measured": False, "score": None},
+              }) as stage,
+              patch("app.pipeline._write_output", new=AsyncMock())):
+            report = await run_pipeline(self.cfg, self.state, manual=True)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(stage.call_args.args[0], [ordinary])
+        self.assertEqual(report["backend_fronts_tried"], 0)
+        db = telemetry_path(self.cfg.path)
+        detail = get_node_detail(db, config_id(back))
+        self.assertEqual(detail["node"]["decision_role"], "rejected")
+        self.assertEqual(detail["probe"]["front_chain"], [])
+        self.assertIs(detail["sources"][0]["requires_front"], True)
+        self.assertIs(get_node_detail(db, config_id(ordinary))["sources"][0]["requires_front"], False)
+        self.assertNotIn("PRIVATE_IMPORTED_TARGET", self._dump_sqlite_text(db))
+
+        snapshot = self.root / "node-review" / "latest.json"
+        review = json.loads(snapshot.read_bytes())
+        for row in review["rows"]:
+            self.assertNotIn("dialer-proxy", row["proxy"])
+            row["proxy"]["name"] = "renamed"
+        snapshot.write_text(json.dumps(review), encoding="utf-8")
+        self.cfg.subscriptions[0].update(url="https://changed.invalid/feed", name="new", backend=False)
+        client = TestClient(web.app, headers={"X-Requested-With": "XMLHttpRequest"})
+        self.addCleanup(client.close)
+        client.auth = (web.ADMIN_USER, "pw123")
+        with (patch.object(web, "CFG", self.cfg), patch.object(web, "_admin_password", "pw123"),
+              patch("app.api_nodes.retest_node", return_value={"connected": True}) as probe):
+            run_id = detail["run_id"]
+            response = client.post(f"/api/nodes/{config_id(back)}/retest?run_id={run_id}")
+            self.assertEqual(response.status_code, 409, response.text)
+            probe.assert_not_called()
+            self.cfg.subscriptions[0]["backend"] = True
+            response = client.post(f"/api/nodes/{config_id(ordinary)}/retest?run_id={run_id}")
+            self.assertEqual(response.status_code, 200, response.text)
+            probe.assert_called_once_with(self.cfg, ordinary, None)
+
+    def test_legacy_source_roles_read_before_and_after_migration(self):
+        from fastapi import HTTPException
+        from app.api_nodes import _retest_chain
+
+        node = dict(name="US home", type="socks5", server="home.example.com", port=1080)
+        old = DecisionRecorder(self.cfg)
+        old.register_proxy(node, source_id="sub-alpha")
+        old.record_rejection(node, "connectivity")
+        self.assertTrue(old.flush({}, ok=True))
+        db = telemetry_path(self.cfg.path)
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("ALTER TABLE source_refs DROP COLUMN requires_front")
+        finally:
+            conn.close()
+        self.cfg.subscriptions[0]["backend"] = True
+        with patch("app.api_nodes._snapshot_proxies", return_value=[node]):
+            detail = get_node_detail(db, config_id(node), run_id=old.run_id)
+            self.assertIsNone(detail["sources"][0]["requires_front"])
+            with self.assertRaises(HTTPException) as error:
+                _retest_chain(self.cfg, detail)
+            self.assertEqual(error.exception.status_code, 409)
+        current = DecisionRecorder(self.cfg)
+        current.register_proxy(node, source_id="sub-alpha", requires_front=True)
+        current.record_rejection(node, "connectivity")
+        self.assertTrue(current.flush({}, ok=True))
+        legacy = get_node_detail(db, config_id(node), run_id=old.run_id)
+        self.assertIsNone(legacy["sources"][0]["requires_front"])
+        updated = get_node_detail(db, config_id(node), run_id=current.run_id)
+        self.assertIs(updated["sources"][0]["requires_front"], True)
+
+    def test_retest_backend_evidence_reaches_mihomo_config(self):
+        self.cfg.subscriptions[0]["backend"] = True
+        self.cfg.data["backend_keywords"] = ["ISP"]
+        front = dict(name="front", type="socks5", server="front.example.com", port=443)
+        back = dict(name="US home", type="socks5", server="home.example.com", port=1080)
+        keyword = dict(back, name="JP isp", port=1081)
+        self.out_path.parent.mkdir()
+        self.out_path.write_text(yaml.safe_dump({"proxies": [front, back, keyword]}))
+        rec = DecisionRecorder(self.cfg)
+        rec.record_source_refs([("sub-alpha", [back]), ("other", [front, keyword])])
+        rec.record_winner(back, {}, front_config_id=config_id(front))
+        rec.record_probe(keyword, {}, front_chain_cids=[config_id(front)])
+        rec.record_winner(keyword, {})
+        self.assertTrue(rec.flush({}, ok=True))
+        configs = []
+
+        def launch(args, **kwargs):
+            configs.append(yaml.safe_load(Path(args[2]).read_bytes()))
+            return SimpleNamespace(poll=lambda: None)
+
+        client = TestClient(web.app, headers={"X-Requested-With": "XMLHttpRequest"})
+        self.addCleanup(client.close)
+        with (patch.object(web, "CFG", self.cfg), patch.object(web, "_admin_password", "pw123"),
+              patch("app.purity.shutil.which", return_value="mihomo"),
+              patch("app.purity.start_process", side_effect=launch), patch("app.purity.stop_process"),
+              patch("app.purity.httpx.get", return_value=SimpleNamespace(status_code=200)),
+              patch.object(MihomoChecker, "_wait_for_exit_listeners"),
+              patch.object(MihomoChecker, "confirm_http_success", side_effect=lambda url, names: set(names)),
+              patch("app.purity.STOPPING.wait", return_value=False),
+              patch.object(MihomoChecker, "_probe_once", return_value=45)):
+            client.auth = (web.ADMIN_USER, "pw123")
+            for node in (back, keyword):
+                response = client.post(f"/api/nodes/{config_id(node)}/retest?run_id={rec.run_id}")
+                self.assertEqual(response.status_code, 200, response.text)
+                target, hop = configs[-1]["proxies"]
+                self.assertEqual(target["server"], node["server"])
+                self.assertEqual(target["dialer-proxy"], hop["name"])
+                self.assertEqual(hop["server"], front["server"])
+
+    def test_retest_missing_or_conflicting_front_never_probes_directly(self):
+        self.cfg.subscriptions[0]["backend"] = True
+        self.cfg.data["backend_keywords"] = ["住宅"]
+        back = dict(name="US", type="socks5", server="home.example.com", port=1080)
+        keyword = dict(back, name="住宅", port=1081)
+        imported = dict(back, name="import", port=1082, **{"dialer-proxy": "front"})
+        conflict = dict(back, name="conflict", port=1083)
+        front = dict(back, name="front", port=1084)
+        nodes = [back, keyword, imported, conflict, front]
+        self.out_path.parent.mkdir()
+        self.out_path.write_text(yaml.safe_dump({"proxies": nodes}))
+        rec = DecisionRecorder(self.cfg)
+        rec.record_source_refs([("sub-alpha", [back]), ("other", nodes[1:])])
+        rec.record_probe(conflict, {}, front_chain_cids=[config_id(front)])
+        for node in nodes:
+            rec.record_winner(node, {}, front_config_id=config_id(back) if node == conflict else None)
+        self.assertTrue(rec.flush({}, ok=True))
+        client = TestClient(web.app, headers={"X-Requested-With": "XMLHttpRequest"})
+        self.addCleanup(client.close)
+        with (patch.object(web, "CFG", self.cfg), patch.object(web, "_admin_password", "pw123"),
+              patch("app.api_nodes.retest_node") as probe):
+            client.auth = (web.ADMIN_USER, "pw123")
+            for node in nodes[:-1]:
+                response = client.post(f"/api/nodes/{config_id(node)}/retest?run_id={rec.run_id}")
+                self.assertEqual(response.status_code, 409, node["name"])
+            probe.assert_not_called()
+
+    async def test_reapply_records_pinned_front_for_retest(self):
+        front = dict(name="US front", type="socks5", server="front.example.com", port=443)
+        back = dict(name="US home", type="socks5", server="home.example.com", port=1080,
+                    **{"dialer-proxy": front["name"]})
+        self.out_path.parent.mkdir()
+        self.out_path.write_text(yaml.safe_dump({"proxies": [front, back]}))
+        with (patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))),
+              patch("app.pipeline._write_output", new=AsyncMock())):
+            report = await reapply_rules(self.cfg, self.state)
+        self.assertTrue(report["ok"], report)
+        detail = get_node_detail(telemetry_path(self.cfg.path), config_id(back))
+        self.assertEqual(detail["node"]["front_config_id"], config_id(front))
 
     def test_retest_isolated_median_fallback_failure_and_cleanup(self):
         node = {"name": "JP", "type": "anytls", "server": "jp.example.com", "port": 443}
@@ -425,6 +607,57 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             conn.close()
 
+    async def test_download_uses_matching_history_and_reports_ua_without_urls(self):
+        self.cfg.data.update(fetch_direct_fallback=False, min_nodes_per_subscription=5)
+        small = self.cfg.subscriptions[0]
+        for sid in ("explicit", "zero", "changed", "large", "new"):
+            self.cfg.subscriptions.append({"id": sid, "url": f"https://{sid}.invalid/{SECRET_SUB_TOKEN}"})
+        _, explicit, zero, changed, large, new = self.cfg.subscriptions
+        explicit["min_nodes"] = 3
+        zero["min_nodes"] = 0
+        for source in (small, explicit, zero, changed):
+            self.state.record_count(source, 3)
+        self.state.record_count(large, 20)
+        changed["url"] += "/new"
+        counts = {small["url"]: 2, explicit["url"]: 2, zero["url"]: 1,
+                  changed["url"]: 4, large["url"]: 5, new["url"]: 4}
+        offline = False
+
+        async def read_body(client, url, *, headers, **kwargs):
+            count = counts[url]
+            if url == small["url"]:
+                if offline:
+                    raise fetcher.FetchError("fetch", "offline", kind="transient")
+                if headers["User-Agent"] == fetcher.PRIMARY_SUBSCRIPTION_UA:
+                    count = 1
+            nodes = [dict(name=f"US {i}", type="socks5", server="node.example.com", port=1000 + i)
+                     for i in range(count)]
+            return {}, yaml.safe_dump({"proxies": nodes}).encode()
+
+        with (patch("app.fetcher.read_body", side_effect=read_body),
+              patch("app.pipeline.fetch_text_cached", side_effect=fetcher.FetchError("fetch-ini", "stop"))):
+            report = await run_pipeline(self.cfg, self.state, manual=True)
+            self.assertEqual(report["failed_step"], "fetch-ini")
+            self.assertEqual([s["id"] for s in report["sources_failed"]], ["explicit", "changed", "new"])
+            routes = report["source_routes"]
+            self.assertEqual([r["id"] for r in routes if r["ua_fallback"]], [small["id"]])
+            self.assertNotIn(SECRET_SUB_TOKEN, json.dumps(routes))
+            self.assertEqual(self.state.source_count(small), 2)
+            self.assertEqual(self.state.source_count(zero), 1)
+            self.assertEqual(self.state.source_count(large), 5)
+            self.assertIsNone(self.state.source_count(changed))
+
+            offline = True
+            self.cfg.data["subscriptions"] = [small]
+            self.state.record_count(small, 3)
+            self.state.source_counts[small["id"]]["time"] = "2026-01-01 00:00:00"
+            before = copy.deepcopy(self.state.source_counts)
+            report = await run_pipeline(self.cfg, self.state, manual=True)
+            self.assertEqual(report["source_routes"], [
+                {"id": small["id"], "route": "cache-fallback", "ua_fallback": False}])
+            self.assertEqual(report["sources_cache_fallback"], [small["id"]])
+            self.assertEqual(self.state.source_counts, before)
+
     async def test_corrupted_telemetry_db_does_not_block_publish(self):
         # Write garbage bytes into telemetry.sqlite3
         db_path = telemetry_path(self.cfg.path)
@@ -476,7 +709,7 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
 
         fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
         with patch("app.pipeline.fetch_subscription", new=AsyncMock(return_value=nodes)), \
-             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.MihomoChecker", new=FakeChecker), \
              patch("app.pipeline.run_process", return_value=fake_validate):
             report = await run_pipeline(self.cfg, self.state, manual=True)
@@ -558,12 +791,12 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
                     raise TimeoutError()
                 return SimpleNamespace(status_code=200, text=self._ip)
 
-        async def fake_fetch(url, _client):
+        async def fake_fetch(url, _client, *, sub_id, min_nodes_override, allow_cache_fallback):
             return [copy.deepcopy(p_mcii)] if url == mcii_url else [copy.deepcopy(p_node)]
 
         fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
         with patch("app.pipeline.fetch_subscription", new=fake_fetch), \
-             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.MihomoChecker", new=FakeChecker), \
              patch("app.pipeline.run_process", return_value=fake_validate):
             report = await run_pipeline(self.cfg, self.state, manual=True)
@@ -647,14 +880,14 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
                     self.exit_history.verify(proxies, out)
                 return out
 
-        async def fake_fetch(url, _client):
+        async def fake_fetch(url, _client, *, sub_id, min_nodes_override, allow_cache_fallback):
             if "s1." in url:
                 return [copy.deepcopy(dup_node), copy.deepcopy(ok_node)]
             return [copy.deepcopy(dup_node)]
 
         fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
         with patch("app.pipeline.fetch_subscription", new=fake_fetch), \
-             patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+             patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.MihomoChecker", new=FakeChecker), \
              patch("app.pipeline.run_process", return_value=fake_validate):
             report = await run_pipeline(self.cfg, self.state, manual=True)

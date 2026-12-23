@@ -13,6 +13,18 @@ from app.purity import MihomoChecker, diversify_fronts
 from app.fetcher import fetch_subscription
 
 
+def shard_worker(cfg):
+    """Keep the worker's cancellation and channel state while isolating the core."""
+    worker = MihomoChecker(cfg)
+    worker.proc = Mock()
+    worker.proc.poll.return_value = None
+    worker.start = Mock(return_value=True)
+    worker.stop = Mock()
+    worker.connection_batch = Mock()
+    worker.check_one = Mock()
+    return worker
+
+
 def node(name, port=8080):
     return {"name": name, "type": "http", "server": "127.0.0.1", "port": port}
 
@@ -34,8 +46,7 @@ class ConnectivityTests(unittest.TestCase):
 
     def test_score_service_failure_does_not_change_connectivity(self):
         p=node('normal')
-        fake = Mock()
-        fake.proc.poll.return_value=None
+        fake = shard_worker(self.cfg)
         fake.connection_batch.return_value={p['name']:12}
         fake.check_one.return_value={'measured':False,'score':None,'attempts':2,'score_error':'timeout'}
         checker = MihomoChecker(self.cfg)
@@ -118,8 +129,7 @@ class SkipConnectivityTests(unittest.TestCase):
 
     def test_skipped_node_is_not_sampled_but_connected_and_scored(self):
         normal, rn = node('normal', 1), node('US racknerd', 2)
-        fake = Mock()
-        fake.proc.poll.return_value = None
+        fake = shard_worker(self.cfg)
         fake.connection_batch.return_value = {}
         fake.check_one.return_value = {'measured': True, 'score': 3, 'attempts': 1}
         checker = MihomoChecker(self.cfg)
@@ -131,12 +141,12 @@ class SkipConnectivityTests(unittest.TestCase):
         self.assertTrue(rec['connected'])
         self.assertTrue(rec['connectivity_skipped'])
         self.assertEqual(rec['score'], 3)
-        fake.check_one.assert_called_once_with(rn, count_failure=False)
+        fake.check_one.assert_called_once()
+        self.assertEqual(fake.check_one.call_args.args[0], rn)
 
     def test_shard_of_only_skipped_nodes_never_runs_connectivity(self):
         rn = node('racknerd', 2)
-        fake = Mock()
-        fake.proc.poll.return_value = None
+        fake = shard_worker(self.cfg)
         fake.check_one.return_value = {'measured': False, 'score': None, 'attempts': 2}
         checker = MihomoChecker(self.cfg)
         with patch('app.purity.MihomoChecker', return_value=fake):

@@ -368,6 +368,7 @@ class ExitHistory:
                 or raw_ttl < 0):
             raw_ttl = 7
         self.ttl_days = raw_ttl
+        self.default_purity = data.get('purity_info_url', DEFAULTS['purity_info_url']) == DEFAULTS['purity_info_url']
         self.path = cfg.path.parent / 'fixed_exits.json'
         self.entries = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
         if not isinstance(self.entries, dict):
@@ -388,7 +389,7 @@ class ExitHistory:
             marked_at = datetime.strptime(marked.strip(), '%Y-%m-%d %H:%M:%S').replace(tzinfo=CST)
         except ValueError:
             return False
-        return (now_cst() - marked_at) > timedelta(days=self.ttl_days)
+        return (now_cst() - marked_at) >= timedelta(days=self.ttl_days)
 
     def _previous(self, proxy, record):
         entry = self.entries.get(self.identity(proxy))
@@ -455,14 +456,18 @@ class ExitHistory:
         return len(keys)
 
     def warp_general_ip(self, record, address, *, mismatch=False):
-        if not is_cf_warp_ip(address):
+        if not is_cf_warp_ip(address) or address in (self.local_ip, self.local_v6):
+            return None
+        # CDN ownership alone does not establish a separate IPv4 egress.
+        if ':' not in address and not address.startswith('104.28.'):
             return None
         sites = set(record.get('exit_ip_sites', {}).get(address, ()))
         if mismatch:
-            if DEFAULTS['purity_info_url'] not in sites:
+            if not self.default_purity or DEFAULTS['purity_info_url'] not in sites:
                 return None
         else:
-            provider = record.get('exit_lookup')
+            # ip.sb may have supplied the final lookup after Trace returned a different IP.
+            provider = record.get('exit_lookup') if record.get('trace_ip') == address else None
             if provider in TRACE_SITES:
                 sites.add(TRACE_SITES[provider])
             if provider == 'ipquery' or TRACE_SITES['trace'] not in sites:
@@ -476,8 +481,9 @@ class ExitHistory:
         candidate = next(iter(candidates))
         if is_cf_warp_ip(candidate) or (':' in candidate) != (':' in address):
             return None
-        local = self.local_v6 if ':' in candidate else self.local_ip
-        return candidate if repeated_sources(samples, local) else None
+        if len(samples) != 2 or sum(a == b == candidate for a, b in zip(*samples)) < 2:
+            return None
+        return candidate
 
     def evaluate(self, proxy, record):
         samples = [[public_ip(ip) for ip in row] for row in record.get('exit_samples', [])]
@@ -487,20 +493,26 @@ class ExitHistory:
         record.pop('cf_warp_split_ip', None)
         trace_ip = public_ip(record.get('trace_ip'))
         warp_trace_ip = trace_ip if self.warp_general_ip(record, trace_ip) else None
+        if relaxed and trace_ip and record.get('exit_lookup') == 'ipsb':
+            trace_sites = [ip for ip, urls in record.get('exit_ip_sites', {}).items()
+                           if TRACE_SITES['trace'] in urls]
+            if len(trace_sites) == 1 and self.warp_general_ip(record, trace_sites[0]) == trace_ip:
+                warp_trace_ip = trace_sites[0]
         mismatch_ip = public_ip(record.get('purity_mismatch_ip'))
         warp_mismatch = bool(self.warp_general_ip(record, mismatch_ip, mismatch=True))
+        split_ips = {ip for ip in (warp_trace_ip, mismatch_ip if warp_mismatch else None) if ip}
         if warp_trace_ip:
             record['cf_warp_split_ip'] = warp_trace_ip
         if relaxed:
             for value, urls in record.get('exit_ip_sites', {}).items():
                 if (address := public_ip(value)) and KNOWN_SITES.intersection(urls):
-                    if address == warp_trace_ip or (warp_mismatch and address == mismatch_ip):
+                    if address in split_ips:
                         continue
                     addresses.add(address)
             if trace_ip and trace_ip != warp_trace_ip:
                 addresses.add(trace_ip)
             if record.get('measured') and (address := public_ip(record.get('exit_ip'))):
-                if address != warp_trace_ip:
+                if address not in split_ips:
                     addresses.add(address)
             if not addresses:
                 return UNKNOWN, []
@@ -516,7 +528,7 @@ class ExitHistory:
         probes = {address for field in ('trace_ip', 'exit_ip')
                   if (address := public_ip(record.get(field)))
                   and (':' in address) == is_v6
-                  and address != warp_trace_ip}
+                  and address not in split_ips}
         if relaxed:
             probes.intersection_update(addresses)
         else:
@@ -610,25 +622,38 @@ class ExitHistory:
                 probed_ip = record.get('exit_ip')
                 if probed_ip not in observed:
                     record['exit_ip'] = observed[0]
-                if probed_ip is not None and probed_ip != record['exit_ip']:
-                    # Hard invariant: never attach probed_ip's score, country, or exit attributes to a different exit IP
-                    # (preserve strict-mode geoip fallback when scoring/attributes are disabled).
+                rebound = probed_ip is not None and probed_ip != record['exit_ip']
+                mismatch = record.get('purity_ip_mismatch') or record.get('purity_mismatch_ip')
+                split = record.get('cf_warp_split_ip')
+                if rebound or mismatch or (split and not probed_ip):
+                    same_ip_lookup = (
+                        record.get('exit_lookup') in TRACE_SITES
+                        and public_ip(record.get('trace_ip')) == record['exit_ip']
+                        and not record.get('measured') and valid_country_code(record.get('country'))
+                    )
                     strict_geoip_only = (
-                        self.verification not in ('relaxed', 'optional')
-                        and probed_ip != record.get('cf_warp_split_ip')
+                        not split and not mismatch and self.verification == 'strict'
                         and record.get('exit_lookup') in ('trace', 'ipsb')
-                        and not record.get('measured')
-                        and record.get('score') is None
+                        and not record.get('measured') and record.get('score') is None
                         and record.get('attr_status') in (None, 'disabled')
                     )
                     for stale_key in (
-                        'score', 'measured', 'score_source',
+                        'score', 'measured', 'score_source', 'match', 'ippure_url', '_dual_result',
                         'is_residential', 'is_broadcast', 'asn', 'as_organization', 'network_source',
                         'attr_status', 'attr_checked_at', 'attr_expires_at', 'attr_error_reason',
+                        'ip_family', 'rate_limited', 'score_cooldown', 'score_failures',
                     ):
                         record.pop(stale_key, None)
-                    if not strict_geoip_only:
-                        record.pop('country', None)
+                    same_ip_mmdb = probed_ip == record['exit_ip'] and (
+                        record.get('exit_lookup') == 'mmdb' or record.get('country_source') == 'mmdb'
+                    )
+                    if not (strict_geoip_only or same_ip_mmdb or same_ip_lookup):
+                        for field in ('country', 'country_source', 'country_rejected', 'exit_lookup'):
+                            record.pop(field, None)
+                        primary = record.get('ipquery')
+                        if (isinstance(primary, dict) and public_ip(primary.get('ip')) == record['exit_ip']
+                                and (country := valid_country_code(primary.get('country')))):
+                            record.update(country=country, exit_lookup='ipquery')
                 elif probed_ip is None and self.verification in ('relaxed', 'optional') and record.get('trace_ip') and record.get('trace_ip') != record['exit_ip']:
                     record.pop('country', None)
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)
@@ -710,16 +735,33 @@ def _tie_break_basis(winner_rec: dict, winner_cid: str, peer_rec: dict, peer_cid
     return 'config_id'
 
 
-def _exit_group_key(proxy: dict, record: dict, cid: str,
-                    dedup_mode: str = 'exit_protocol') -> tuple[str, str]:
-    protocol = str(proxy.get('type', '')).lower()
-    raw_exit = record.get('exit_ip')
-    exit_ip = raw_exit.strip() if isinstance(raw_exit, str) else ''
-    if exit_ip:
-        if dedup_mode == 'entry_subnet':
-            return f'{protocol}|{exit_ip}|{entry_route_group(proxy)}', exit_ip
-        return f'{protocol}|{exit_ip}', exit_ip
-    return f'unverified|{cid}', ''
+def exit_group_key(protocol, exit_ip, cid, mode, entry):
+    if not exit_ip:
+        return f'unverified|{cid}'
+    base = f'{protocol.lower()}|{exit_ip}'
+    return f'{base}|{entry}' if mode == 'entry_subnet' else base
+
+
+def select_exit_winners(ranked_ids, entries, mode, limit):
+    """Take distinct routes first, then fill remaining slots in quality order."""
+    if type(limit) is not int or limit <= 1:
+        return ranked_ids[:1], set()
+    if mode == 'entry_subnet':
+        return ranked_ids[:limit], set()
+    chosen = ranked_ids[:1]
+    seen = {entries[chosen[0]]}
+    for cid in ranked_ids[1:]:
+        entry = entries[cid]
+        if entry and entry not in seen:
+            chosen.append(cid)
+            seen.add(entry)
+            if len(chosen) == limit:
+                break
+    diverse = set(chosen[1:])
+    if len(chosen) < limit:
+        remaining = [cid for cid in ranked_ids[1:] if cid not in diverse]
+        chosen.extend(remaining[:limit - len(chosen)])
+    return chosen, diverse
 
 
 def best_per_exit(proxies, records, rejected, *,
@@ -727,10 +769,7 @@ def best_per_exit(proxies, records, rejected, *,
                   decisions_out: dict | None = None,
                   dedup_mode: str = 'exit_protocol',
                   max_per_exit: int = 1):
-    mode = dedup_mode if dedup_mode in ('exit_protocol', 'entry_subnet') else 'exit_protocol'
-    limit = (max(1, max_per_exit)
-             if isinstance(max_per_exit, int) and not isinstance(max_per_exit, bool)
-             else 1)
+    entries = {}
     prev_set = set(prev_winners) if prev_winners else set()
     groups: dict[str, list[tuple[dict, dict, str, str]]] = {}
     meta: list[tuple[dict, str, str, str]] = []
@@ -738,7 +777,10 @@ def best_per_exit(proxies, records, rejected, *,
         key = dedup_key(proxy)
         cid = config_id(proxy)
         record = records.get(key, {})
-        gkey, exit_ip = _exit_group_key(proxy, record, cid, mode)
+        raw_exit = record.get('exit_ip')
+        exit_ip = raw_exit.strip() if isinstance(raw_exit, str) else ''
+        entries[cid] = entry_route_group(proxy)
+        gkey = exit_group_key(str(proxy.get('type', '')), exit_ip, cid, dedup_mode, entries[cid])
         groups.setdefault(gkey, []).append((proxy, record, cid, exit_ip))
         meta.append((proxy, cid, gkey, exit_ip))
 
@@ -748,36 +790,10 @@ def best_per_exit(proxies, records, rejected, *,
             items,
             key=lambda item: (*quality(item[1]), 0 if item[2] in prev_set else 1, item[2]),
         )
-        if limit == 1 or len(ranked) <= 1:
-            winners = ranked[:1]
-            standbys = ranked[1:]
-            diverse_cids: set[str] = set()
-        else:
-            winners = []
-            selected_cids: set[str] = set()
-            diverse_cids = set()
-            if mode == 'exit_protocol':
-                seen_entries: set[str] = set()
-                for item in ranked:
-                    egroup = entry_route_group(item[0])
-                    if egroup in seen_entries:
-                        continue
-                    seen_entries.add(egroup)
-                    winners.append(item)
-                    selected_cids.add(item[2])
-                    if len(winners) > 1:
-                        diverse_cids.add(item[2])
-                    if len(winners) == limit:
-                        break
-            if len(winners) < limit:
-                for item in ranked:
-                    if item[2] in selected_cids:
-                        continue
-                    winners.append(item)
-                    selected_cids.add(item[2])
-                    if len(winners) == limit:
-                        break
-            standbys = [item for item in ranked if item[2] not in selected_cids]
+        by_id = {item[2]: item for item in ranked}
+        chosen, diverse_cids = select_exit_winners(list(by_id), entries, dedup_mode, max_per_exit)
+        winners = [by_id[cid] for cid in chosen]
+        standbys = [item for item in ranked if item[2] not in chosen]
 
         w_proxy, w_rec, w_cid, _w_ip = winners[0]
         winners_by_group[gkey] = [item[0] for item in winners]
@@ -795,12 +811,12 @@ def best_per_exit(proxies, records, rejected, *,
                 decisions_out[cid] = {
                     'exit_group_key': gkey,
                     'decision_role': 'winner',
-                    'standby_rank': rank,
+                    'standby_rank': 0,
                     'winner_config_id': cid,
                     'tie_break_basis': basis,
                     'group_size': len(ranked),
                 }
-            for offset, (_proxy, rec, cid, _ip) in enumerate(standbys, start=len(winners)):
+            for offset, (_proxy, rec, cid, _ip) in enumerate(standbys, start=1):
                 decisions_out[cid] = {
                     'exit_group_key': gkey,
                     'decision_role': 'standby',

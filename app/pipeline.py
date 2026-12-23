@@ -42,7 +42,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import inspect
 import json
 import logging
 import os
@@ -57,17 +56,16 @@ from pathlib import Path
 import yaml
 
 from app import converter as converter_mod
-from app import fetcher as fetcher_mod
 from app.attribute_filter import add_attribute_group, filter_by_attributes
 from app.availability import load_availability, update_availability
 from app.connectivity import (ensure_ipv6_entries, filter_connected,
                               retain_chain_dependencies, pin_tested_chains)
 from app.config import Config
-from app.converter import apply_exclude, parse_ini
+from app.converter import apply_exclude, parse_ini, validate_remote_ini as _validate_ini
 from app.decision_store import DecisionRecorder
 from app.dialer import (CURRENT_FRONT_KEYWORD, DEFAULT_BACKEND_KEYWORDS, fill_backend_groups, front_group_from_ini,
-                        inject_dialer, is_backend, is_http, is_static, is_udp)
-from app.fetcher import FetchError, fetch_subscription, fetch_text, make_client
+                        has_dialer, inject_dialer, is_backend, is_http, is_static, is_udp)
+from app.fetcher import FetchError, fetch_subscription, fetch_text_cached, make_client
 from app.groups import add_low_purity_group, tested_fronts, fill_current_front_groups
 from app.merge import (config_id, dedup_key, filter_by_country, internal_server, merge_proxies, prefix_purity_names,
                        sort_by_purity, unique_name)
@@ -154,84 +152,12 @@ def _now_cst() -> str:
     return datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _supports_kwarg(fn, name: str) -> bool:
-    try:
-        return name in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
-
-def _fetch_subscription_soft(sub: dict, client):
-    kwargs = {}
-    if _supports_kwarg(fetch_subscription, "allow_cache_fallback"):
-        kwargs["allow_cache_fallback"] = True
-    if _supports_kwarg(fetch_subscription, "sub_id"):
-        kwargs["sub_id"] = sub.get("id")
-    if _supports_kwarg(fetch_subscription, "min_nodes_override"):
-        mn = sub.get("min_nodes")
-        kwargs["min_nodes_override"] = mn if type(mn) is int else None
-    return fetch_subscription(sub["url"], client, **kwargs)
-
-
-async def _fetch_ini_text_soft(cfg: Config, client, report: dict) -> str:
-    cached_fn = getattr(fetcher_mod, "fetch_text_cached", None)
-    if cached_fn is not None and fetch_text is fetcher_mod.fetch_text:
-        kwargs = {}
-        if _supports_kwarg(cached_fn, "cache_kind"):
-            kwargs["cache_kind"] = "ini"
-        if _supports_kwarg(cached_fn, "allow_cache_fallback"):
-            kwargs["allow_cache_fallback"] = True
-        if _supports_kwarg(cached_fn, "validator"):
-            kwargs["validator"] = parse_ini
-        before_fb = list(getattr(client, "merge_cache_fallbacks", None) or [])
-        res = await cached_fn(cfg.ini_url, client, **kwargs)
-        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], str):
-            ini_text, used_cache = res
-            if used_cache:
-                report["ini_cached_fallback"] = True
-            return ini_text
-        after_fb = list(getattr(client, "merge_cache_fallbacks", None) or [])
-        if (len(after_fb) > len(before_fb)
-                or getattr(client, "merge_routes", {}).get(cfg.ini_url) == "cache"):
-            report["ini_cached_fallback"] = True
-        return res
-    return await fetch_text(cfg.ini_url, client)
-
-
-def _call_best_per_exit(cfg: Config, proxies, records, rejected, **kwargs):
-    if _supports_kwarg(best_per_exit, "dedup_mode"):
-        kwargs["dedup_mode"] = cfg.data.get("exit_dedup_mode", "exit_protocol")
-    if _supports_kwarg(best_per_exit, "max_per_exit"):
-        kwargs["max_per_exit"] = cfg.data.get("exit_dedup_max_per_exit", 1)
-    return best_per_exit(proxies, records, rejected, **kwargs)
-
-
-def _previous_front_map(recorder: DecisionRecorder) -> dict[str, str]:
-    try:
-        db_path = getattr(recorder, "db_path", None)
-        if not db_path or not Path(db_path).exists():
-            return {}
-        from app.decision_store import _connect as _telemetry_connect
-        conn = _telemetry_connect(Path(db_path))
-        try:
-            row = conn.execute(
-                "SELECT run_id FROM runs WHERE ok = 1 AND kind IN ('full', 'exit_only') "
-                "ORDER BY started_at DESC, run_id DESC LIMIT 1"
-            ).fetchone()
-            if not row:
-                return {}
-            rows = conn.execute(
-                "SELECT config_id, front_config_id FROM publish_decisions "
-                "WHERE run_id = ? AND decision_role = 'winner' "
-                "AND front_config_id IS NOT NULL AND front_config_id != ''",
-                (row[0],),
-            ).fetchall()
-            return {str(r[0]): str(r[1]) for r in rows if r[0] and r[1]}
-        finally:
-            conn.close()
-    except Exception:
-        log.debug("pipeline: failed to load previous front map", exc_info=True)
-        return {}
+async def _fetch_ini(cfg: Config, client, report: dict):
+    text, cached = await fetch_text_cached(
+        cfg.ini_url, client, cache_kind="ini", allow_cache_fallback=True, validator=_validate_ini)
+    if cached:
+        report["ini_cached_fallback"] = True
+    return text, parse_ini(text)
 
 
 class StepTimer:
@@ -278,9 +204,17 @@ class ServiceState:
             'count': count, 'time': now_cst().strftime('%Y-%m-%d %H:%M:%S')}
 
     def source_count(self, source, since=''):
-        entry = self.source_counts.get(source['id'])
+        entry = self.source_counts.get(source.get('id'))
         if entry and entry['time'] >= since and entry['url_hash'] == hashlib.sha256(source['url'].encode()).hexdigest():
             return entry['count']
+        return None
+
+    def source_minimum(self, source: dict, global_minimum: int) -> int | None:
+        if "min_nodes" in source:
+            return source["min_nodes"]
+        previous = self.source_count(source)
+        if type(previous) is int and previous > 0:
+            return min(global_minimum, (previous + 1) // 2)
         return None
 
     def status(self) -> dict:
@@ -346,15 +280,15 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
     new = len(doc.get("proxies") or [])
     prev = _published_proxy_count(Path(cfg.output_path))
     report["guard_previous_proxies"] = prev
-    intentional = sum(report.get(key, 0) for key in (
+    # A hot check covers only the previous shortlist. Exclusions cannot offset lost output.
+    intentional = 0 if report.get("hot_check") else sum(report.get(key, 0) for key in (
         "country_excluded", "protocol_excluded", "connectivity_excluded", "country_review_excluded",
         "purity_filter_excluded", "attribute_filter_excluded", "renamed_keyword_excluded", "chain_dependency_excluded",
-        "exit_history_skipped", "fixed_exit_excluded", "exit_dedup_removed"))
+        "exit_history_skipped", "fixed_exit_excluded", "exit_dedup_removed", "skipped_nodes"))
     if not new and (report.get('fixed_exit_excluded') or report.get('exit_history_skipped')):
         raise FetchError('guard', '出口筛选后无可发布节点，已保留原订阅')
     if report.get("early_finish") and not new:
         raise FetchError("guard", "提前结束后没有可发布的节点，已保留原订阅")
-    intentional += report.get("skipped_nodes", 0)
     empty_by_filter = intentional > 0 and new == 0
     if new == 0 and not empty_by_filter:
         raise FetchError("guard", "new output has 0 proxies, not publishing")
@@ -566,15 +500,16 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         proxies = doc.get("proxies") or []
         if not proxies:
             raise FetchError("load", "published file has no proxies")
+        for proxy in proxies:
+            proxy.pop("_backend_source", None)
         backend_keywords = tuple(cfg.backend_keywords)
         # Published names contain generated labels which may match a keyword.
         # A node referenced by a tested chain was a front in the original round.
-        pinned_names = {p.get("dialer-proxy") for p in proxies if not is_udp(p)}
+        pinned_names = {p["dialer-proxy"] for p in proxies if not is_udp(p) and has_dialer(p)}
         static_keys = {dedup_key(p) for p in proxies
                        if p["name"] not in pinned_names and is_static(p, backend_keywords)}
         backend_keys = static_keys | {
-            dedup_key(p) for p in proxies if not is_udp(p)
-            and isinstance(p.get("dialer-proxy"), str) and p["dialer-proxy"].strip()
+            dedup_key(p) for p in proxies if not is_udp(p) and has_dialer(p)
         }
         backend_keywords = ()
         report["proxies_in"] = len(proxies)
@@ -586,8 +521,7 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         step = "fetch-ini"
         step_timer.start(step)
         async with make_client(timeout=60, cfg=cfg) as client:
-            ini_text = await _fetch_ini_text_soft(cfg, client, report)
-            ini = parse_ini(ini_text)
+            ini_text, ini = await _fetch_ini(cfg, client, report)
             records = published_scores(cfg, proxies)
             stripped = [dict(proxy, name=strip_score_prefix(proxy["name"])) for proxy in proxies]
             prefix_settings = (
@@ -663,8 +597,13 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         publish_ver = _publish_version(out_path)
         groups_by_name = _assigned_groups_by_name(doc)
         for p in doc.get("proxies", []):
-            rec = records.get(dedup_key(p), {})
-            recorder.record_winner(p, rec, assigned_groups=groups_by_name.get(str(p.get("name", "")), []))
+            key = dedup_key(p)
+            front_key = pinned.get(key)
+            recorder.record_winner(
+                p, records.get(key, {}),
+                assigned_groups=groups_by_name.get(str(p.get("name", "")), []),
+                front_config_id=hashlib.sha256(front_key.encode()).hexdigest() if front_key else None,
+            )
     except FetchError as e:
         report.update({"ok": False, "failed_step": e.step,
                        "error": e.reason, "finished_at": _now_cst(),
@@ -722,12 +661,12 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     exit_decisions: dict[str, dict] = {}
     precheck_chain_cids: set[str] = set()
     purity_ref: dict = {}
-    prev_winners = recorder.previous_winners()
-    prev_front_map = _previous_front_map(recorder)
     backend_keywords = tuple(cfg.backend_keywords)
     step = "country-filter"
     step_timer.start(step)
     try:
+        previous_routes = await asyncio.to_thread(recorder.previous_winner_routes)
+        prev_winners = set(previous_routes)
         report["included_countries"] = cfg.included_countries
         report["exit_verification"] = cfg.data.get("exit_verification", "strict")
         report["exit_policy"] = cfg.data.get("exit_policy", "subnet")
@@ -743,10 +682,16 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             # Sources are fetched concurrently (one slow airport no
             # longer serializes the rest); results keep config order.
             results = await state.progress.run_step(asyncio.gather(
-                *(_fetch_subscription_soft(s, client) for s in subs),
+                *(fetch_subscription(s["url"], client, sub_id=s.get("id"),
+                                     min_nodes_override=state.source_minimum(s, client.merge_min_nodes),
+                                     allow_cache_fallback=True)
+                  for s in subs),
                 return_exceptions=True))
             fetched: list[tuple[str, list[dict]]] = []
             failed: list[dict] = []
+            backend_keys: set[str] = set()
+            static_keys: set[str] = set()
+            front_required: set[tuple[str, str]] = set()
             for s, res in zip(subs, results):
                 if isinstance(res, BaseException):
                     if not isinstance(res, Exception):
@@ -760,14 +705,34 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     failed.append({"id": s.get("id"), "name": s.get("name"), "url": s["url"], "error": reason})
                     log.warning("fetch: source %s failed, skipping: %s", s.get("id"), reason)
                     continue
-                fetched.append((s.get("id", "?"), res))
-                state.record_count(s, len(res))
+                nodes = []
+                for raw in res:
+                    proxy = dict(raw)
+                    proxy.pop("_backend_source", None)
+                    # An imported target requests a chain, never supplies the tested front.
+                    needs_front = s.get("backend") is True or has_dialer(proxy)
+                    proxy.pop("dialer-proxy", None)
+                    keyword_match = is_static(proxy, backend_keywords)
+                    if keyword_match:
+                        static_keys.add(dedup_key(proxy))
+                    if not is_udp(proxy) and (needs_front or keyword_match or is_http(proxy)):
+                        key = dedup_key(proxy)
+                        front_required.add((s.get("id", "?"), key))
+                        if needs_front:
+                            backend_keys.add(key)
+                    nodes.append(proxy)
+                fetched.append((s.get("id", "?"), nodes))
+                if s.get("id") and client.merge_routes.get(s["url"]) != "cache-fallback":
+                    state.record_count(s, len(res))
                 log.info("fetch: %s -> %d nodes", s.get("id"), len(res))
             report["sources_ok"] = len(fetched)
             report["sources_failed"] = failed
-            report["source_routes"] = [{"id": s.get("id"), "route": getattr(client, "merge_routes", {}).get(s["url"], "failed")}
-                                       for s in subs]
-            cache_fallbacks = getattr(client, "merge_cache_fallbacks", None)
+            report["source_routes"] = [
+                {"id": s.get("id"), "route": client.merge_routes.get(s["url"], "failed"),
+                 "ua_fallback": s["url"] in client.merge_ua_fallbacks}
+                for s in subs
+            ]
+            cache_fallbacks = client.merge_cache_fallbacks
             if cache_fallbacks:
                 report["sources_cache_fallback"] = list(cache_fallbacks)
             if not fetched:
@@ -799,26 +764,13 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     source_meta[sid] = {"source_type": "subscription", "source_origin": "local_measured"}
                 try:
                     local = is_node_source(url) or internal_host(_httpx.URL(url).host)
-                except Exception:  # noqa: BLE001 - unparsable: treat as remote
+                except _httpx.InvalidURL:
                     local = False
                 if local:
                     trusted.add(sid)
             source_ids = {}
-            backend_source_ids = {s.get("id", "?") for s in subs if s.get("backend") is True}
-            backend_keys: set[str] = set()
-            static_keys = set()
-            for sid, nodes in fetched:
-                for proxy in nodes:
-                    if is_static(proxy, backend_keywords):
-                        static_keys.add(dedup_key(proxy))
-                    if is_udp(proxy):
-                        continue
-                    if sid in backend_source_ids:
-                        backend_keys.add(dedup_key(proxy))
-                    elif isinstance(proxy.get("dialer-proxy"), str) and proxy.get("dialer-proxy").strip():
-                        backend_keys.add(dedup_key(proxy))
             racknerd = [proxy for _, nodes in fetched for proxy in nodes if is_racknerd(proxy)]
-            recorder.record_source_refs(fetched, source_meta=source_meta)
+            recorder.record_source_refs(fetched, source_meta=source_meta, front_required=front_required)
             fetched = [(source, [proxy for proxy in nodes if not is_racknerd(proxy)]) for source, nodes in fetched]
             merged, mstats = merge_proxies(fetched, trusted=trusted, included_countries=included_countries,
                                           source_ids=source_ids, review=review)
@@ -830,10 +782,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
 
             step = "fetch-ini"
             step_timer.start(step)
-            ini_text = await state.progress.run_step(_fetch_ini_text_soft(cfg, client, report))
+            ini_text, ini = await state.progress.run_step(_fetch_ini(cfg, client, report))
             step = "prefilter"
             step_timer.start(step)
-            ini = parse_ini(ini_text)
             to_test, pre_excluded = apply_exclude(
                 merged, ini,
                 name_of=lambda p: normalize_name(str(p.get("name", "")), None))
@@ -848,6 +799,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             custom_front_key = None
             if cfg.check_front_enabled and cfg.check_front:
                 front = copy.deepcopy(cfg.check_front)
+                front.pop("_backend_source", None)
+                front.pop("dialer-proxy", None)
                 if dedup_key(front) not in {dedup_key(p) for p in to_test}:
                     custom_front_key = dedup_key(front)
                     country = country_from_name(str(front.get("name", "")))
@@ -874,7 +827,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             backend_keys.update(dedup_key(p) for p in to_test if is_static(p, backend_keywords))
             chain_options = dict(backend_keywords=(), backend_keys=backend_keys)
             front_probes = []
-            if any(is_backend(proxy, backend_keywords, backend_keys) and not is_udp(proxy) for proxy in to_test):
+            if any(is_backend(proxy, (), backend_keys) and not is_udp(proxy) for proxy in to_test):
                 keys = {dedup_key(proxy) for proxy in to_test}
                 names = {proxy['name'] for proxy in to_test}
                 for proxy in racknerd:
@@ -885,6 +838,32 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     names.add(name)
                     keys.add(dedup_key(proxy))
                     front_probes.append(dict(proxy, name=name))
+            full_interval = cfg.data.get("full_scan_interval_seconds", 0)
+            periodic = (type(full_interval) is int and 300 <= full_interval <= 604800
+                        and full_interval > cfg.interval_seconds)
+            report.update(hot_check=False, hot_check_saved=0)
+            if periodic and not failed and not cache_fallbacks and not report.get("ini_cached_fallback") and eligible:
+                # Include source changes, names used by filters and per-node backend overrides.
+                # Only the digest is persisted, never the inputs.
+                settings = {k: v for k, v in cfg.data.items()
+                            if k not in ("subscriptions", "wechat_webhook", "notify_enabled")}
+                pool = sorted((config_id(p), p["name"], dedup_key(p) in backend_keys,
+                               sorted(source_ids.get(dedup_key(p), ()))) for p in eligible + racknerd)
+                inputs = json.dumps([settings, subs, ini_text, pool], sort_keys=True, ensure_ascii=False)
+                recorder.scan_digest = hashlib.sha256(inputs.encode()).hexdigest()
+                if not manual:
+                    hot_ids = await asyncio.to_thread(recorder.hot_check_ids, full_interval)
+                    if hot_ids and hot_ids <= {item[0] for item in pool}:
+                        selected = [p for p in eligible if config_id(p) in hot_ids
+                                    or dedup_key(p) == custom_front_key]
+                        if selected:
+                            to_test = selected
+                            saved = len(eligible) - len(selected)
+                            if not any(is_backend(p, (), backend_keys) and not is_udp(p)
+                                       for p in selected):
+                                saved += len(front_probes)
+                                front_probes = []
+                            report.update(hot_check=True, hot_check_saved=saved, hot_check_input=len(selected))
             step = "connectivity"
             step_timer.start(step)
             report["purity_workers"] = cfg.purity_workers
@@ -893,7 +872,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             checker.exit_history = ExitHistory(cfg)
             checker.purity_cooldown = state.purity_cooldown
             checker.prev_winners = prev_winners
-            checker.prev_front_map = prev_front_map
+            checker.prev_front_map = {cid: front for cid, front in previous_routes.items() if front}
             checker.backend_keywords = ()
             checker.backend_keys = backend_keys
             checker.progress = state.progress.update
@@ -905,6 +884,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 state.progress.end_checks()
                 if isinstance(checker.summary, dict):
                     report.update(checker.summary)
+            if report["hot_check"] and not purity:
+                raise FetchError("guard", "主备快检未返回检测样本，已保留原订阅")
             if state.progress.finish_requested.is_set():
                 total_nodes = len(to_test)
                 tested = [proxy for proxy in to_test if dedup_key(proxy) in purity]
@@ -966,6 +947,9 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 report["connectivity_skip_keywords"] = cfg.connectivity_skip_keywords
                 report["connectivity_skipped"] = [proxy["name"] for proxy in candidates
                                                   if purity[dedup_key(proxy)].get("connectivity_skipped")]
+                # Standalone RackNerd nodes bypass the independent connectivity stage.
+                report["connectivity_skipped"].extend(
+                    proxy["name"] for proxy in racknerd if cfg.skips_connectivity(proxy))
                 report["connectivity_skipped_count"] = len(report["connectivity_skipped"])
                 rejected['连通性失败'] = review.removed('连通性失败', candidates, kept)
             else:
@@ -1036,13 +1020,14 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             rejected[DUPLICATE] = []
             winners = kept
             if report['exit_dedup_enabled']:
-                winners = _call_best_per_exit(
-                    cfg,
+                winners = best_per_exit(
                     [proxy for proxy in kept if not is_racknerd(proxy)],
                     purity,
                     rejected[DUPLICATE],
                     prev_winners=prev_winners,
                     decisions_out=exit_decisions,
+                    dedup_mode=cfg.data.get("exit_dedup_mode", "exit_protocol"),
+                    max_per_exit=cfg.data.get("exit_dedup_max_per_exit", 1),
                 ) + active
             review.removed(DUPLICATE, kept, winners)
             report.update(exit_dedup_removed=len(rejected[DUPLICATE]), exit_dedup_kept=len(winners))
@@ -1052,6 +1037,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report['chain_final_excluded'] = len(final_chain_removed)
             report['chain_dependency_excluded'] = len(rejected['前置失效'])
             report["chain_dependency_kept"] = len(kept)
+            if report["hot_check"] and not kept:
+                raise FetchError("guard", "主备快检后无可发布节点，已保留原订阅")
 
             step = "sort"
             step_timer.start(step)
@@ -1126,6 +1113,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
 
             step = "guard"
             step_timer.start(step)
+            if periodic and not doc.get("proxies") and (not eligible or report["hot_check"]):
+                raise FetchError("guard", "没有可发布的候选节点，已保留原订阅")
             _guard_output(cfg, doc, report)
 
             step = "write"
@@ -1183,8 +1172,10 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                     )
                     if stage_code == "exit_dedup" and pcid in exit_decisions:
                         dm = exit_decisions[pcid]
+                        front_key = (rec or {}).get("front_key")
                         recorder.record_rejection(
                             p, stage_code, reason_label, record=rec,
+                            front_config_id=hashlib.sha256(front_key.encode()).hexdigest() if front_key else None,
                             exit_group_key=dm.get("exit_group_key"),
                             standby_rank=dm.get("standby_rank"),
                             winner_config_id=dm.get("winner_config_id"),
@@ -1218,7 +1209,12 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
     # Notify (master switch; success AND failure, never node-change alone).
     if cfg.notify_enabled and cfg.wechat_webhook:
         if report["ok"]:
-            await send_wechat(cfg.wechat_webhook, success_text(report))
+            notices = []
+            if report.get("sources_cache_fallback"):
+                notices.append(f"本轮有 {len(report['sources_cache_fallback'])} 个订阅源使用了上次成功下载的节点。")
+            if report.get("ini_cached_fallback") or report.get("base_cached_fallback"):
+                notices.append("规则源下载失败，本轮沿用本地缓存的规则模板。")
+            await send_wechat(cfg.wechat_webhook, "\n".join([*notices, success_text(report)]))
         else:
             await send_wechat(cfg.wechat_webhook, failure_text(
                 str(report.get("failed_step", step)),

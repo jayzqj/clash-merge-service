@@ -14,8 +14,10 @@ from app import pipeline, web
 from app.availability import load_availability, update_availability
 from app.config import Config, DEFAULTS
 from app.fetcher import FetchError
+from app.fixed_exit import _ipquery_result
+from app.groups import low_purity_members
 from app.merge import dedup_key, prefix_purity_names, sort_by_purity
-from app.purity_history import apply_history, filter_by_purity
+from app.purity_history import apply_history, filter_by_purity, published_scores
 from app.ippure import CF_SCORE_METHOD
 
 
@@ -197,6 +199,51 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         applied_off = apply_history(self.cfg, [p_ok], {dedup_key(p_ok): dict(records[dedup_key(p_ok)])})
         self.assertIsNone(applied_off[dedup_key(p_ok)]["score"])
 
+    def test_mismatched_score_after_exit_change_cannot_reappear_on_reapply(self):
+        proxy = node()
+        key = dedup_key(proxy)
+        first = dict(connected=True, exit_ip="8.8.8.8", fixed_exit=True, measured=True, score=3)
+        apply_history(self.cfg, [proxy], {key: first})
+        self.assertEqual(published_scores(self.cfg, [proxy])[key]["score"], 3)
+        migrated = dict(connected=True, exit_ip="9.9.9.9", dynamic_exit_passed=True,
+                        measured=False, score=None, purity_ip_mismatch=True, purity_mismatch_ip="8.8.8.8")
+        scored = apply_history(self.cfg, [proxy], {key: migrated})
+        self.assertIsNone(scored[key]["score"])
+        renamed = dict(proxy, name="?% JP 9.9.9.9")
+        records = published_scores(self.cfg, [renamed])
+        self.assertIsNone(records[key].get("score"))
+        self.assertEqual(low_purity_members([renamed], {renamed["name"]: records[key].get("score")}), [])
+
+    def test_forwarded_rate_limit_details_and_unscored_group_membership(self):
+        self.cfg.data.update(purity_filter_enabled=True, purity_keep_unscored_on_rate_limit=True)
+        ps = [node(i) for i in range(7)]
+        ip = "8.8.4.4"
+        query = _ipquery_result({"ip": ip, "risk": {"risk_score": 0, "is_datacenter": False}})
+        limited = {"source": "评分接口", "status": 429, "exit_ip": ip}
+        rec = dict(connected=True, exit_ip=ip, ipquery=query, score_failures=[limited])
+        records = {
+            dedup_key(ps[0]): rec,
+            dedup_key(ps[1]): dict(rec, ipquery=None, score_failures=[
+                dict(limited, status=403, reason="评分接口 · HTTP 403 Cloudflare 验证页")]),
+            dedup_key(ps[2]): dict(rec, score_failures=[dict(limited, status=403)]),
+            dedup_key(ps[3]): dict(rec, purity_mismatch_ip="9.9.9.9", measured=True, score=4),
+            dedup_key(ps[4]): dict(rec, connected=False),
+            dedup_key(ps[5]): dict(connected=True, exit_ip=ip, ipquery=query, score_cooldown={"seconds": 5}),
+            dedup_key(ps[6]): dict(connected=True, exit_ip=ip, ipquery=query,
+                                   score_cooldown={"seconds": 5, "rate_limited": False}),
+        }
+        scored = apply_history(self.cfg, ps, records)
+        kept, stats = filter_by_purity(self.cfg, ps, scored)
+        self.assertEqual(kept, ps[:2])
+        self.assertEqual(stats["purity_rate_limit_kept"], 1)
+        self.assertEqual(scored[dedup_key(ps[0])]["score_source"], "ipquery_fallback")
+        self.assertEqual(low_purity_members(kept, {p["name"]: scored[dedup_key(p)]["score"] for p in kept}),
+                         [ps[0]["name"]])
+        self.assertEqual(json.loads((self.root / "purity_history.json").read_text()), {})
+        self.cfg.data["purity_enabled"] = False
+        off = apply_history(self.cfg, ps, scored)
+        self.assertEqual(filter_by_purity(self.cfg, ps, off)[0], [])
+
     def test_filter_by_purity_optional_keep_unscored_on_rate_limit(self):
         p_rl = node(0)
         p_cd = node(1)
@@ -296,7 +343,7 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         history = self.root / "purity_history.json"
         saved = history.read_bytes()
         ini = "[custom]\ncustom_proxy_group=🚀 手动选择`select`.*\nruleset=🚀 手动选择,[]FINAL\n"
-        with patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)), \
+        with patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(ini, False))), \
              patch.object(pipeline, "_write_output", AsyncMock()) as write:
             for purity, prefix in ((True, "0% "), (False, "")):
                 self.cfg.data.update(purity_enabled=purity)
@@ -308,7 +355,7 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(history.read_bytes(), saved)
                 Path(self.cfg.output_path).write_text(yaml.safe_dump(doc), encoding="utf-8")
 
-    async def run_round(self, ps, records, during_check=None):
+    async def run_round(self, ps, records, during_check=None, *, ini_cached=False):
         async def write(cfg, doc):
             Path(cfg.output_path).write_text(yaml.safe_dump(doc), encoding="utf-8")
 
@@ -322,7 +369,7 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
 
         ini = "[custom]\ncustom_proxy_group=🚀 手动选择`select`.*\nruleset=🚀 手动选择,[]FINAL\n"
         with patch.object(pipeline, "fetch_subscription", AsyncMock(return_value=copy.deepcopy(ps))), \
-             patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)), \
+             patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(ini, ini_cached))), \
              patch.object(pipeline, "MihomoChecker") as checker, \
              patch.object(pipeline, "_write_output", side_effect=write):
             checker.return_value.check_all.side_effect = check
@@ -397,7 +444,8 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["purity_filter_excluded"], 3)
 
     async def test_skipped_nodes_keep_current_historical_and_missing_scores(self):
-        ps = [node(i, name=f"美国 RackNerd {i}") if i < 3 else node(i)
+        self.cfg.data["connectivity_skip_keywords"] = ["免测"]
+        ps = [node(i, name=f"美国 免测 {i}") if i < 3 else node(i)
               for i in range(6)]
         previous = result(ps[1], 80)
         previous[dedup_key(ps[1])]['exit_ip'] = '8.8.4.2'
@@ -440,6 +488,15 @@ class PipelineTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc['proxies'], [])
         self.assertEqual(report['ordinary_nodes_out'], 0)
         self.assertEqual(report['static_nodes_out'], 0)
+
+    async def test_cached_rules_notification_omits_source_details(self):
+        self.cfg.data.update(notify_enabled=True, wechat_webhook="https://example.invalid/webhook")
+        node_us = node()
+        with patch.object(pipeline, "send_wechat", AsyncMock(return_value=True)) as send:
+            await self.run_round([node_us], result(node_us, 5), ini_cached=True)
+        message = send.await_args.args[1]
+        self.assertIn("缓存的规则模板", message)
+        self.assertNotIn(self.cfg.ini_url, message)
 
     async def test_success_notification_uses_round_filter_and_actual_next_schedule(self):
         self.cfg.data.update(notify_enabled=True, wechat_webhook="https://example.invalid/webhook",

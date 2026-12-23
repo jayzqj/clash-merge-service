@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from app.decision_store import _connect
-from app.groups import TEST_INTERVAL, TEST_TOLERANCE, TEST_URL
+from app.fixed_exit import exit_group_key, quality, select_exit_winners
+from app.groups import TEST_INTERVAL, TEST_TOLERANCE, TEST_URL, THRESHOLD
 from app.merge import dedup_key
 
 ATTRIBUTE_GROUP_NAME = "🏠 住宅非广播优选"
@@ -120,7 +121,7 @@ def _passes_policy(row: dict, *, mode: str, purity_on: bool, purity_filter: bool
         return True
     if purity_filter and mode != "exit_only":
         score = row.get("purity_score")
-        if score is None or score > purity_threshold:
+        if not row.get("keep_unscored") and (score is None or score > purity_threshold):
             return False
     if mode == "dual_track" and purity_on and attr_filter:
         if req_res and row.get("is_residential") != 1:
@@ -152,6 +153,14 @@ def _row_entry_route_group(row: dict) -> str | None:
     return None
 
 
+def _preview_rank(row):
+    rank = row["standby_rank"]
+    if row["exit_only"]:
+        # Exit success counts were not persisted. Retain the recorded order.
+        return (0, 0, rank if rank is not None else float("inf"), row["config_id"])
+    return (*quality(row), rank if rank is not None else float("inf"), row["config_id"])
+
+
 def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> dict:
     """Dry-run policy diff against the latest successful full/exit_only telemetry run."""
     empty = {
@@ -173,21 +182,19 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
     try:
         baseline = conn.execute(
             "SELECT run_id FROM runs WHERE ok = 1 AND kind IN ('full', 'exit_only') "
-            "ORDER BY started_at DESC, run_id DESC LIMIT 1"
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1"
         ).fetchone()
         if not baseline:
             return empty
         resolved = baseline["run_id"]
-        columns = {r[1] for r in conn.execute("PRAGMA table_info(publish_decisions)")}
-        entry_column = "d.entry_group_id" if "entry_group_id" in columns else "NULL"
+        # Read pre-migration databases without altering them. Old rows lack
+        # the per-decision signal and entry token even after a schema upgrade.
         rows = [
             dict(r) for r in conn.execute(
-                f"""SELECT d.config_id, d.display_name, d.protocol, d.exit_ip, d.decision_role,
-                          d.standby_rank, d.exit_group_key, d.reject_stage,
-                          d.purity_score, d.is_residential, d.is_broadcast,
-                          d.assigned_groups,
-                          COALESCE(p.connectivity_skipped, 0) AS connectivity_skipped,
-                          {entry_column} AS entry_group_id
+                """SELECT d.*,
+                          p.exit_only, p.attempts AS connectivity_attempts,
+                          p.successes AS connectivity_successes, p.delay_ms,
+                          COALESCE(p.connectivity_skipped, 0) AS connectivity_skipped
                    FROM publish_decisions d
                    LEFT JOIN chain_probes p ON p.probe_id = d.probe_id
                    WHERE d.run_id = ?""",
@@ -210,14 +217,26 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
         or r.get("reject_stage") in ("purity_filter", "attribute_filter")
     ]
 
-    mode = draft_overrides.get("purity_attr_mode", cfg.data.get("purity_attr_mode", "shadow"))
-    purity_on = bool(draft_overrides.get("purity_enabled", cfg.data.get("purity_enabled", True)))
-    purity_filter = bool(draft_overrides.get("purity_filter_enabled", cfg.data.get("purity_filter_enabled", False)))
-    purity_threshold = float(draft_overrides.get("purity_threshold", cfg.data.get("purity_threshold", 15)))
-    attr_filter = bool(draft_overrides.get("attribute_filter_enabled", cfg.data.get("attribute_filter_enabled", False)))
-    req_res = bool(draft_overrides.get("attribute_require_residential", cfg.data.get("attribute_require_residential", False)))
-    forbid_bc = bool(draft_overrides.get("attribute_forbid_broadcast", cfg.data.get("attribute_forbid_broadcast", False)))
-    attr_group = bool(draft_overrides.get("attribute_group_enabled", cfg.data.get("attribute_group_enabled", False)))
+    settings = {**cfg.data, **draft_overrides}
+    mode = settings.get("purity_attr_mode", "shadow")
+    purity_on = bool(settings.get("purity_enabled", True))
+    purity_filter = bool(settings.get("purity_filter_enabled", False))
+    purity_threshold = float(settings.get("purity_threshold", 15))
+    attr_filter = bool(settings.get("attribute_filter_enabled", False))
+    req_res = bool(settings.get("attribute_require_residential", False))
+    forbid_bc = bool(settings.get("attribute_forbid_broadcast", False))
+    attr_group = bool(settings.get("attribute_group_enabled", False))
+
+    keep_unscored = (purity_on and purity_filter and mode != "exit_only"
+                     and settings.get("purity_keep_unscored_on_rate_limit", False))
+    missing_limit = False
+    for row in toggle_pool:
+        if not purity_on and row["purity_source"] == "ipquery_fallback":
+            row["purity_score"] = None
+        if keep_unscored and row["purity_score"] is None and not row["connectivity_skipped"]:
+            if row.get("score_rate_limited") is None:
+                missing_limit = True
+            row["keep_unscored"] = row.get("score_rate_limited") == 1
 
     eligible = [
         r for r in toggle_pool
@@ -228,78 +247,27 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
         )
     ]
 
-    # Simulate per-exit-group deduplication & standby promotion (stable order: standby_rank, config_id).
-    dedup_enabled = bool(draft_overrides.get("exit_dedup_enabled", cfg.data.get("exit_dedup_enabled", True)))
-    raw_dedup_mode = draft_overrides.get("exit_dedup_mode", cfg.data.get("exit_dedup_mode", "exit_protocol"))
-    dedup_mode = raw_dedup_mode if raw_dedup_mode in ("exit_protocol", "entry_subnet") else "exit_protocol"
-    raw_max_per_exit = draft_overrides.get("exit_dedup_max_per_exit", cfg.data.get("exit_dedup_max_per_exit", 1))
-    max_per_exit = (
-        max(1, raw_max_per_exit)
-        if isinstance(raw_max_per_exit, int) and not isinstance(raw_max_per_exit, bool)
-        else 1
-    )
-    eligible.sort(key=lambda r: (
-        r["standby_rank"] if r.get("standby_rank") is not None else 999,
-        r["config_id"],
-    ))
+    dedup_mode = settings.get("exit_dedup_mode", "exit_protocol")
+    limit = settings.get("exit_dedup_max_per_exit", 1)
+    eligible.sort(key=_preview_rank)
+    projected_winners = eligible
     missing_entry = False
-
-    def entry_key(row: dict) -> str:
-        nonlocal missing_entry
-        group = _row_entry_route_group(row)
-        if group:
-            return group
-        missing_entry = True
-        return f"cid:{row['config_id']}"
-
-    if not dedup_enabled:
-        projected_winners = eligible
-    else:
-        grouped: dict[str, list[dict]] = {}
-        row_keys: list[tuple[dict, str | None]] = []
-        for r in eligible:
-            exit_ip = r.get("exit_ip")
-            if exit_ip:
-                proto = (r.get("protocol") or "").lower()
-                if dedup_mode == "entry_subnet":
-                    gkey = f"{proto}|{exit_ip}|{entry_key(r)}"
-                else:
-                    gkey = f"{proto}|{exit_ip}"
-            else:
-                gkey = r.get("exit_group_key")
-            row_keys.append((r, gkey))
-            if gkey:
-                grouped.setdefault(gkey, []).append(r)
-
-        selected_ids: set[str] = set()
-        for gkey, members in grouped.items():
-            if max_per_exit == 1 or len(members) <= 1:
-                selected_ids.add(members[0]["config_id"])
-                continue
-            chosen: list[dict] = []
-            chosen_ids: set[str] = set()
-            if dedup_mode == "exit_protocol":
-                seen_entries: set[str] = set()
-                for m in members:
-                    egroup = entry_key(m)
-                    if egroup in seen_entries:
-                        continue
-                    seen_entries.add(egroup)
-                    chosen.append(m)
-                    chosen_ids.add(m["config_id"])
-                    if len(chosen) == max_per_exit:
-                        break
-            if len(chosen) < max_per_exit:
-                for m in members:
-                    if m["config_id"] in chosen_ids:
-                        continue
-                    chosen.append(m)
-                    chosen_ids.add(m["config_id"])
-                    if len(chosen) == max_per_exit:
-                        break
-            selected_ids.update(chosen_ids)
-
-        projected_winners = [r for r, gkey in row_keys if not gkey or r["config_id"] in selected_ids]
+    if settings.get("exit_dedup_enabled", True):
+        entries = {}
+        groups_by_exit = {}
+        for row in eligible:
+            cid = row["config_id"]
+            entry = _row_entry_route_group(row)
+            if not entry and row["exit_ip"] and (dedup_mode == "entry_subnet" or (type(limit) is int and limit > 1)):
+                missing_entry = True
+            entries[cid] = entry or f"cid:{cid}"
+            key = exit_group_key(row["protocol"], row["exit_ip"], cid, dedup_mode, entries[cid])
+            groups_by_exit.setdefault(key, []).append(cid)
+        selected = set()
+        for members in groups_by_exit.values():
+            chosen, _ = select_exit_winners(members, entries, dedup_mode, limit)
+            selected.update(chosen)
+        projected_winners = [r for r in eligible if r["config_id"] in selected]
 
     projected_ids = {r["config_id"] for r in projected_winners}
     added = [r["display_name"] for r in projected_winners if r["config_id"] not in current_ids]
@@ -309,7 +277,7 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
     cur_lp_count = sum("🎯 纯净优选" in _parse_groups(r.get("assigned_groups")) for r in current_winners)
     proj_lp_count = sum(
         (r.get("protocol") or "").lower() != "http"
-        and r.get("purity_score") is not None and r["purity_score"] <= 15
+        and r.get("purity_score") is not None and r["purity_score"] <= THRESHOLD
         for r in projected_winners
     ) if mode != "exit_only" else 0
     groups = [{
@@ -339,9 +307,12 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
     elif any(g["emptied"] for g in groups):
         emptied_names = "、".join(g["name"] for g in groups if g["emptied"])
         guard_warning = f"新策略将使分组 {emptied_names} 变为 REJECT（空成员）。"
+
+    if missing_limit:
+        guard_warning = (guard_warning or "") + "旧记录缺少逐节点限流信息，未知的无分节点按未获豁免估算。"
     if missing_entry:
-        warning = "历史记录缺少入口分组标识，已将未知入口视为独立分组，预览结果可能与实际去重不同。"
-        guard_warning = (guard_warning or "") + warning
+        note = "历史记录缺少入口分组标识，已将未知入口视为独立分组，预览结果可能与实际去重不同。"
+        guard_warning = (guard_warning or "") + note
 
     return {
         "has_baseline": True,

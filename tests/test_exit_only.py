@@ -57,7 +57,7 @@ class ExitOnlyTests(unittest.TestCase):
         self.score = stack.enter_context(patch.object(MihomoChecker, "_score_connected", autospec=True))
         self.fetch = stack.enter_context(patch.object(pipeline, "fetch_subscription", AsyncMock()))
         rules = "[custom]\ncustom_proxy_group=Test`select`.*\nruleset=Test,[]FINAL\n"
-        stack.enter_context(patch.object(pipeline, "fetch_text", AsyncMock(return_value=rules)))
+        stack.enter_context(patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(rules, False))))
         self.write = stack.enter_context(patch.object(pipeline, "_write_output", AsyncMock()))
 
     def run_pipeline(self, proxies):
@@ -106,7 +106,7 @@ class ExitOnlyTests(unittest.TestCase):
     def test_cancel_during_fetch_leaves_scheduler_task_alive(self):
         state = pipeline.ServiceState()
 
-        async def fetch(*args):
+        async def fetch(*args, **kwargs):
             self.assertTrue(state.progress.request_cancel(state.progress.run_id))
             await asyncio.sleep(5)
 

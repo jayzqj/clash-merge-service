@@ -1,9 +1,8 @@
 """Unit and real-core tests for engine optimizations (dual-stack DNS, SmartShuffle,
 ExitLane concurrency in standard mode, MMDB fallback, sticky fronts, dead-backend early stop,
-extended backend detection, and cross-module soft wiring)."""
+extended backend detection, and pipeline integration)."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import os
 import shutil
@@ -19,14 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 
-from app import fetcher as fetcher_mod
 from app import pipeline
 from app.config import Config, DEFAULTS
 from app.decision_store import DecisionRecorder
 from app.dialer import fill_backend_groups, inject_dialer, is_backend, is_static
 from app.fixed_exit import DYNAMIC, ExitHistory
 from app.merge import config_id, dedup_key
-from app.mihomo_yaml import dump_mihomo
 from app.progress import RunProgress
 from app.purity import (
     DEFAULT_CHECK_DNS,
@@ -104,13 +101,15 @@ class ConfigAndDialerTests(unittest.TestCase):
     def test_extended_backend_recognition_without_mutating_dedup_key(self):
         socks = make_node("US ISP-Home 01", 1080, protocol="socks5")
         ordinary = make_node("US 普通", 443, protocol="vless")
-        marked = make_node("US marked", 1081, protocol="socks5", _backend_source=True)
+        marked = make_node("US marked", 1081, protocol="socks5", **{"dialer-proxy": "verified"})
         key_before = dedup_key(socks)
 
         self.assertFalse(is_static(socks))
         self.assertTrue(is_static(socks, keywords=["静态", "isp-home"]))
         self.assertTrue(is_backend(socks, keywords=["静态", "ISP-HOME"]))
         self.assertTrue(is_backend(marked))
+        self.assertFalse(is_backend(marked, backend_keys=set()))
+        self.assertFalse(is_backend(dict(ordinary, _backend_source=True)))
         self.assertTrue(is_backend(ordinary, backend_keys={dedup_key(ordinary)}))
         self.assertEqual(dedup_key(socks), key_before)
 
@@ -219,13 +218,60 @@ class BuildConfigAndDnsTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=30,
                 )
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                passed = checker.connection_batch(nodes)
+                with patch("app.purity.FALLBACK_URL", cfg.data["connectivity_url"]):
+                    passed = checker.connection_batch(nodes)
                 self.assertEqual(set(passed), {"direct-1", "direct-2", "direct-3"})
             finally:
                 checker.stop()
 
 
 class SmartShuffleTests(unittest.TestCase):
+    def test_worker_batches_interleave_entries_only_on_enabled_initial_checks(self):
+        a = [make_node(f"A{i}", 1000 + i, "1.1.1.1") for i in range(6)]
+        b = [make_node(f"B{i}", 2000 + i, "8.8.8.8") for i in range(6)]
+        mixed = [p for pair in zip(a, b) for p in pair]
+
+        def start(worker, shard):
+            worker.proc = Mock()
+            worker.proc.poll.return_value = None
+            return True
+
+        def sample(worker, batch, *, start=0):
+            batches[worker.worker_id].append((start, [p["name"] for p in batch]))
+            return {}
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(MihomoChecker, "start", start),
+              patch.object(MihomoChecker, "stop"),
+              patch.object(MihomoChecker, "connection_batch", sample)):
+            for nodes, enabled, retest in ((a + b, True, False), (mixed, True, False),
+                                           (a + b, False, False), (a + b, True, True)):
+                with self.subTest(first_pair=nodes[:2], enabled=enabled, retest=retest):
+                    data = dict(DEFAULTS, mihomo_workdir=folder, purity_workers=2,
+                                connectivity_batch_size=3, shuffle_test_order=enabled)
+                    checker = MihomoChecker(Config(data, Path(folder) / "config.json"))
+                    original = copy.deepcopy(nodes)
+                    batches = [[], []]
+                    if retest:
+                        records = checker._run_stage(nodes, retest=True)
+                    else:
+                        records = checker.check_all(nodes)
+                        self.assertEqual(list(records), list(map(dedup_key, original)))
+                    self.assertEqual(nodes, original)
+                    self.assertEqual(len(records), 12)
+                    for worker, calls in enumerate(batches):
+                        size = 2 if retest else 3
+                        self.assertEqual([offset for offset, _ in calls], list(range(0, 6, size)))
+                        names = [name for _, batch in calls for name in batch]
+                        expected = [p["name"] for p in original[worker::2]]
+                        if enabled and not retest:
+                            for _, batch in calls:
+                                self.assertEqual(len(batch), 3)
+                                self.assertEqual({name[0] for name in batch}, {"A", "B"})
+                            self.assertEqual(sum(name.startswith("A") for name in names), 3)
+                        else:
+                            self.assertEqual(names, expected)
+
     def test_preserves_order_within_single_batch_or_single_bucket(self):
         same_subnet = [make_node(f"n{i}", 1000 + i, server=f"8.8.4.{i + 1}") for i in range(6)]
         self.assertEqual(smart_shuffle_proxies(same_subnet, batch_size=2), same_subnet)
@@ -269,6 +315,42 @@ class StandardModeExitLaneTests(unittest.TestCase):
             notify_enabled=False,
         )
         self.cfg = Config(data=data, path=self.root / "config.json")
+
+    def test_strict_trace_split_scores_only_the_stable_exit(self):
+        self.cfg.data.update(exit_verification="strict", exit_policy="fixed", included_countries=["US"])
+        general = "8.8.8.8"
+        proxy = make_node("line", 443)
+        for trace, allowed in (("104.28.3.4", True), ("1.1.1.1", False)):
+            with self.subTest(trace=trace):
+                checker = MihomoChecker(self.cfg)
+                checker.exit_history = ExitHistory(self.cfg)
+                checker.score_cache = Mock()
+                checker.score_cache.check.side_effect = lambda ip, field, fetch, enabled: fetch()
+                record = dict(connected=True, exit_samples=[[general] * 3] * 2)
+                response = httpx.Response(200, request=httpx.Request("GET", checker.info_url),
+                                          json={"ip": general, "countryCode": "US", "fraudScore": 5})
+                with (patch.object(checker, "_select"),
+                      patch.object(checker, "_query_exit", return_value=(trace, "JP", None)),
+                      patch.object(checker, "_info_once", return_value=response) as info):
+                    checker._score_connected(checker, proxy, record)
+                self.assertEqual(record["trace_ip"], trace)
+                self.assertEqual(record["exit_ip"], general)
+                self.assertNotEqual(record.get("country"), "JP")
+                checker.exit_history.verify([proxy], {dedup_key(proxy): record})
+                if allowed:
+                    self.assertNotIn("exit_precheck_rejected", record)
+                    self.assertEqual(checker.score_cache.check.call_args.args[0], general)
+                    info.assert_called_once()
+                    self.assertEqual(record["cf_warp_split_ip"], trace)
+                    self.assertTrue(record["fixed_exit"])
+                    self.assertEqual(record["exit_ip"], general)
+                    self.assertEqual(record["country"], "US")
+                    self.assertEqual(record["score"], 5)
+                else:
+                    info.assert_not_called()
+                    checker.score_cache.check.assert_not_called()
+                    self.assertTrue(record["exit_precheck_rejected"])
+                    self.assertEqual(record["exit_rejection"], DYNAMIC)
 
     def test_standard_mode_parallel_exit_lanes_have_no_crosstalk(self):
         checker = MihomoChecker(self.cfg)
@@ -331,6 +413,62 @@ class StandardModeExitLaneTests(unittest.TestCase):
             self.assertTrue(rec["connected"])
             self.assertEqual(rec["exit_ip"], f"8.8.4.{idx + 1}")
             self.assertEqual(rec["score"], idx + 1)
+
+    def test_worker_lanes_run_trace_and_scoring_with_their_own_sessions(self):
+        owner = MihomoChecker(self.cfg)
+        owner.exit_history = ExitHistory(self.cfg)
+        nodes = [make_node(f"line-{i}", 1100 + i) for i in range(2)]
+        addresses = {p["name"]: f"8.8.8.{i + 1}" for i, p in enumerate(nodes)}
+        selected = {}
+        sessions = {}
+        sync = threading.Barrier(2, timeout=5)
+
+        def start(worker, shard):
+            worker.proc = Mock()
+            worker.proc.poll.return_value = None
+            worker.exit_lanes = [ExitLane(worker, 21001), ExitLane(worker, 21002)]
+            return True
+
+        def select(worker, name, group):
+            selected[group] = name
+
+        def sample(lane, proxy):
+            lane._select(proxy["name"])
+            sync.wait()
+            return [[addresses[proxy["name"]]] * 3] * 2
+
+        def session(worker, timeout, headers, ipv4, proxy):
+            lane = next(lane for lane in worker.exit_lanes if lane.password in proxy)
+            name = selected[lane.group]
+            sessions.setdefault(name, []).append(lane.port)
+            ip = addresses[name]
+            client = Mock()
+            def get(url):
+                request = httpx.Request("GET", url)
+                if url == worker.info_url:
+                    return httpx.Response(200, request=request, json={"ip": ip, "fraudScore": int(ip[-1])})
+                return httpx.Response(503, request=request)
+            client.get.side_effect = get
+            return MagicMock(__enter__=Mock(return_value=client))
+
+        with (patch.object(MihomoChecker, "start", start), patch.object(MihomoChecker, "stop"),
+              patch.object(MihomoChecker, "_select", select),
+              patch.object(MihomoChecker, "_score_session", session),
+              patch.object(MihomoChecker, "connection_batch", return_value=dict.fromkeys(addresses, 10)),
+              patch("app.purity.sample_exit", sample),
+              patch("app.purity.lookup_mmdb_country", return_value="JP") as lookup):
+            self.cfg.data["purity_workers"] = 1
+            records = owner.check_all(nodes)
+        for name, ports in sessions.items():
+            self.assertEqual(len(set(ports)), 1)
+            self.assertGreaterEqual(len(ports), 2)
+        self.assertEqual({ports[0] for ports in sessions.values()}, {21001, 21002})
+        self.assertEqual(lookup.call_count, 2)
+        for p in nodes:
+            rec = records[dedup_key(p)]
+            self.assertEqual(rec["exit_ip"], addresses[p["name"]])
+            self.assertEqual(rec["country"], "JP")
+            self.assertEqual(rec["score"], int(rec["exit_ip"][-1]))
 
     def test_exit_lane_methods_bind_own_selector_and_socks5_port(self):
         checker = MihomoChecker(self.cfg)
@@ -468,6 +606,39 @@ class MmdbFallbackTests(unittest.TestCase):
         self.assertEqual(record.get("exit_ip"), "8.8.8.8")
         self.assertNotIn("country_rejected", record)
 
+    def test_strict_transit_name_queries_exit_without_purity_or_mmdb(self):
+        self.cfg.data.update(exit_verification="strict", included_countries=["US"])
+        checker = MihomoChecker(self.cfg)
+        proxy = make_node("🇭🇰 → 🇺🇸 中转", 443)
+        record = dict(connected=True, exit_samples=[["8.8.8.8"] * 3] * 2)
+        with (patch.object(checker, "_select") as select,
+              patch.object(checker, "_query_exit", return_value=("8.8.8.8", "US", None)) as query,
+              patch("app.purity.lookup_mmdb_country", return_value=None)):
+            checker._score_connected(checker, proxy, record)
+
+        select.assert_called_once_with(proxy["name"])
+        query.assert_called_once()
+        self.assertEqual(record["trace_ip"], "8.8.8.8")
+        self.assertEqual(record["country"], "US")
+        self.assertNotIn("country_rejected", record)
+
+    def test_worker_uses_main_database_and_rejects_unconfirmed_or_conflicting_ips(self):
+        checker = MihomoChecker(self.cfg, worker_id=2)
+        lane = ExitLane(checker, 21001)
+        record = dict(exit_ip="8.8.8.8", exit_samples=[["8.8.8.8"] * 3] * 2)
+        with patch("app.purity.lookup_mmdb_country", return_value="US") as lookup:
+            for change in (dict(exit_samples=[]), dict(trace_ip="1.1.1.1"),
+                           dict(purity_mismatch_ip="1.1.1.1"), dict(exit_unverified=True),
+                           dict(country="JP"), dict(exit_ip_sites={"1.1.1.1": ["trace"]})):
+                sample = dict(record, **change)
+                self.assertIsNone(lane._apply_mmdb_fallback(sample))
+                self.assertEqual(sample, dict(record, **change))
+            lookup.assert_not_called()
+            self.assertEqual(lane._apply_mmdb_fallback(record), "US")
+            dirs = lookup.call_args.args[1]
+            self.assertEqual(dirs[0], self.root)
+            self.assertNotIn(checker.workdir, dirs)
+
     def test_exit_trace_and_score_connected_fill_country_via_mmdb_callback(self):
         checker = MihomoChecker(self.cfg)
         proxy = make_node("unlabeled", 443)
@@ -555,12 +726,25 @@ class BackendStickyAndEarlyStopTests(unittest.TestCase):
         self.assertEqual(calls[3], (["静态-miss"], "F2"))
         self.assertEqual(attempts, 4)
 
-    def test_dead_backend_early_stops_after_4_zero_response_fronts_across_2_servers(self):
-        fronts = [make_node(f"F{i}", 100 + i, server=f"1.1.{i // 2}.1") for i in range(6)]
+    def healthy_fronts(self, fronts):
+        return {dedup_key(front): dict(connected=True, connectivity_attempts=3,
+                                       connectivity_successes=3, exit_ip=f"8.8.4.{i + 1}",
+                                       country=("US", "JP")[i % 2], fixed_exit=True)
+                for i, front in enumerate(fronts)}
+
+    def zero(self, front):
+        return dict(connected=False, connectivity_attempts=3, connectivity_successes=0,
+                    connectivity_targets=[dict(attempts=3, successes=0, failures={"检测请求超时": 3})],
+                    front_key=dedup_key(front))
+
+    def test_dead_backend_early_stops_only_after_four_independent_healthy_fronts(self):
+        fronts = [make_node(f"F{i}", 100 + i, server=f"1.1.{i}.1",
+                            protocol=("vless", "ss")[i % 2]) for i in range(6)]
         dead = make_node("静态-dead", 9001, protocol="http")
         flaky = make_node("静态-flaky", 9002, protocol="http")
 
         checker = MihomoChecker(self.cfg)
+        self.cfg.data["purity_delay_screen"] = False
         progress = RunProgress()
         checker.progress = progress.update
         progress.update(total=8, total_nodes=2)
@@ -576,11 +760,12 @@ class BackendStickyAndEarlyStopTests(unittest.TestCase):
                 elif p == flaky and front == fronts[5]:
                     out[dedup_key(p)] = {"connected": True, "connectivity_successes": 3, "front_key": dedup_key(front)}
                 else:
-                    out[dedup_key(p)] = {"connected": False, "connectivity_successes": 0, "front_key": dedup_key(front)}
+                    out[dedup_key(p)] = self.zero(front)
             return out
 
         with patch.object(checker, "_run_stage", side_effect=fake_stage):
-            records, pending, attempts, tried = checker._check_backends([dead, flaky], fronts, units=4)
+            records, pending, attempts, tried = checker._check_backends(
+                [dead, flaky], fronts, units=4, front_results=self.healthy_fronts(fronts))
 
         self.assertEqual(tried_by_node["静态-dead"], ["F0", "F1", "F2", "F3"])
         self.assertTrue(records[dedup_key(dead)].get("backend_dead_early_stop"))
@@ -588,6 +773,40 @@ class BackendStickyAndEarlyStopTests(unittest.TestCase):
         self.assertTrue(records[dedup_key(flaky)]["connected"])
         self.assertEqual(pending, [])
         self.assertEqual(progress.completed_nodes, 1)
+
+    def test_incomplete_or_correlated_failures_reach_the_working_front(self):
+        back = make_node("back", 8080, protocol="http")
+        checker = MihomoChecker(self.cfg)
+        for case in ("two_servers", "same_exit", "skipped", "missing", "partial", "short", "protocol", "country"):
+            with self.subTest(case=case):
+                fronts = [make_node(f"F{i}", i + 1, server=f"1.1.{i // 2 if case == 'two_servers' else i}.1",
+                                    protocol="ss" if i % 2 and case != "protocol" else "vless") for i in range(5)]
+                healthy = self.healthy_fronts(fronts)
+                first = healthy[dedup_key(fronts[0])]
+                if case == "skipped":
+                    first["connectivity_skipped"] = True
+                if case == "same_exit":
+                    first["exit_ip"] = "8.8.4.2"
+                if case == "country":
+                    for evidence in healthy.values():
+                        evidence["country"] = "US"
+
+                def stage(nodes, front):
+                    record = self.zero(front)
+                    if case == "missing":
+                        record.pop("connectivity_targets")
+                    if case == "short":
+                        record["connectivity_targets"][0]["attempts"] = 2
+                    if case == "partial":
+                        record["connectivity_targets"].insert(0, dict(attempts=3, successes=1))
+                    record["connected"] = front == fronts[-1]
+                    return {dedup_key(back): record}
+
+                with patch.object(checker, "_run_stage", stage):
+                    records, pending, attempts, _ = checker._check_backends([back], fronts, 4, healthy)
+                self.assertEqual(attempts, 5)
+                self.assertEqual(pending, [])
+                self.assertTrue(records[dedup_key(back)]["connected"])
 
     def test_primary_response_prevents_early_stop_when_fallback_fails(self):
         checker = MihomoChecker(self.cfg)
@@ -629,7 +848,7 @@ class BackendStickyAndEarlyStopTests(unittest.TestCase):
         self.assertEqual(len(calls), 6)
 
 
-class SoftWiringTests(unittest.IsolatedAsyncioTestCase):
+class PipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -645,25 +864,16 @@ class SoftWiringTests(unittest.IsolatedAsyncioTestCase):
         )
         self.cfg = Config(data=data, path=self.root / "config.json")
 
-    async def test_soft_wiring_helpers_adapt_to_extended_signatures(self):
+    async def test_source_cache_and_dedup_configuration(self):
+        self.cfg.data.update(subscriptions=[dict(id="sub-1", url="https://a.invalid/sub", min_nodes=12)],
+                             cloudflare_enabled=False, execution_start="00:00", execution_end="23:59")
         seen_sub = {}
 
         async def ext_fetch_sub(url, client, allow_cache_fallback=False, sub_id=None, min_nodes_override=None):
             seen_sub.update(url=url, allow_cache_fallback=allow_cache_fallback,
                             sub_id=sub_id, min_nodes_override=min_nodes_override)
-            return []
+            return [make_node("JP test", 443)]
 
-        with patch.object(pipeline, "fetch_subscription", ext_fetch_sub):
-            await pipeline._fetch_subscription_soft(
-                {"id": "sub-1", "url": "https://a.invalid/sub", "min_nodes": 12},
-                SimpleNamespace(),
-            )
-        self.assertEqual(
-            seen_sub,
-            {"url": "https://a.invalid/sub", "allow_cache_fallback": True, "sub_id": "sub-1", "min_nodes_override": 12},
-        )
-
-        # fetch_text_cached soft wiring
         seen_ini = {}
 
         async def fake_cached(url, client, cache_kind=None, allow_cache_fallback=False, validator=None):
@@ -673,20 +883,18 @@ class SoftWiringTests(unittest.IsolatedAsyncioTestCase):
 
         report = {}
         client = SimpleNamespace(merge_cache_fallbacks=[], merge_routes={})
-        with patch.object(fetcher_mod, "fetch_text_cached", fake_cached, create=True):
-            text = await pipeline._fetch_ini_text_soft(self.cfg, client, report)
+        with patch.object(pipeline, "fetch_text_cached", fake_cached):
+            text, _ = await pipeline._fetch_ini(self.cfg, client, report)
         self.assertEqual(text, "[custom]\n")
-        self.assertTrue(report.get("ini_cached_fallback"))
+        self.assertTrue(report["ini_cached_fallback"])
         self.assertEqual(seen_ini["cache_kind"], "ini")
         self.assertIs(seen_ini["allow_cache_fallback"], True)
+        self.assertIs(seen_ini["validator"], pipeline._validate_ini)
+        patched = "[custom]\npatched"
+        with patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(patched, False))):
+            text2, _ = await pipeline._fetch_ini(self.cfg, client, {})
+        self.assertEqual(text2, patched)
 
-        # Monkeypatched pipeline.fetch_text still wins for test isolation
-        with patch.object(fetcher_mod, "fetch_text_cached", fake_cached, create=True), \
-             patch.object(pipeline, "fetch_text", AsyncMock(return_value="[custom]\npatched")):
-            text2 = await pipeline._fetch_ini_text_soft(self.cfg, client, {})
-        self.assertEqual(text2, "[custom]\npatched")
-
-        # best_per_exit soft wiring
         seen_dedup = {}
 
         def ext_best_per_exit(proxies, records, rejected, *, prev_winners=None, decisions_out=None,
@@ -694,8 +902,20 @@ class SoftWiringTests(unittest.IsolatedAsyncioTestCase):
             seen_dedup.update(dedup_mode=dedup_mode, max_per_exit=max_per_exit)
             return list(proxies)
 
-        with patch.object(pipeline, "best_per_exit", ext_best_per_exit):
-            pipeline._call_best_per_exit(self.cfg, [], {}, [])
+        rules = "[custom]\ncustom_proxy_group=Test`select`.*\nruleset=Test,[]FINAL\n"
+        def checked(nodes):
+            return {dedup_key(p): dict(connected=True, fixed_exit=True, country="JP", exit_ip="8.8.8.8",
+                                       delay_ms=10, measured=True, score=5) for p in nodes}
+
+        with (patch.object(pipeline, "best_per_exit", ext_best_per_exit),
+              patch.object(pipeline, "fetch_subscription", ext_fetch_sub),
+              patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(rules, False))),
+              patch.object(pipeline, "_write_output", AsyncMock()),
+              patch.object(MihomoChecker, "check_all", side_effect=checked)):
+            result = await pipeline.run_pipeline(self.cfg, pipeline.ServiceState(), manual=True)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(seen_sub, dict(url="https://a.invalid/sub", allow_cache_fallback=True,
+                                        sub_id="sub-1", min_nodes_override=12))
         self.assertEqual(seen_dedup, {"dedup_mode": "entry_subnet", "max_per_exit": 2})
 
     def test_previous_front_map_loads_latest_successful_run(self):
@@ -710,7 +930,7 @@ class SoftWiringTests(unittest.IsolatedAsyncioTestCase):
         bad.flush({"total_in": 0}, ok=False)
 
         fresh = DecisionRecorder(self.cfg, kind="full", mode="dual_track")
-        mapping = pipeline._previous_front_map(fresh)
+        mapping = fresh.previous_winner_routes()
         self.assertEqual(mapping, {config_id(back): config_id(front)})
 
 

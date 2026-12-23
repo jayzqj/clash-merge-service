@@ -6,7 +6,8 @@ string/array records, with in-process caching keyed on ``(path, mtime_ns, size)`
 from __future__ import annotations
 
 from collections.abc import Sequence
-from functools import lru_cache
+from collections import OrderedDict
+from threading import Lock
 import ipaddress
 from pathlib import Path
 import struct
@@ -314,13 +315,33 @@ def _extract_country(record: object) -> str | None:
     return None
 
 
-@lru_cache(maxsize=16)
-def _load_reader(resolved_path: str, mtime_ns: int, file_size: int) -> _MMDBReader | None:
-    del mtime_ns, file_size
+# Worker directories normally link to the same files. Keep at most the
+# primary and fallback database, replacing stale versions in place.
+_readers: OrderedDict[Path, tuple[tuple[int, int, int], _MMDBReader | None]] = OrderedDict()
+_reader_lock = Lock()
+
+
+def _load_reader(candidate: Path) -> _MMDBReader | None:
     try:
-        raw = Path(resolved_path).read_bytes()
-        return _MMDBReader(raw)
-    except (OSError, _MMDBFormatError, ValueError, TypeError, struct.error):
+        path = candidate.resolve(strict=True)
+        with _reader_lock:
+            stat = path.stat()
+            version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            cached = _readers.get(path)
+            if cached and cached[0] == version:
+                _readers.move_to_end(path)
+                return cached[1]
+            _readers.pop(path, None)
+            del cached
+            if len(_readers) >= 2:
+                _readers.popitem(last=False)
+            try:
+                reader = _MMDBReader(path.read_bytes())
+            except (ValueError, TypeError, struct.error):
+                reader = None
+            _readers[path] = (version, reader)
+            return reader
+    except (OSError, RuntimeError):
         return None
 
 
@@ -351,14 +372,7 @@ def lookup_mmdb_country(ip: str | object, search_dirs: Sequence[Path | str] = ()
 
     for directory in _iter_unique_dirs(search_dirs):
         for filename in MMDB_FILENAMES:
-            candidate = directory / filename
-            try:
-                stat = candidate.stat()
-            except OSError:
-                continue
-            if not candidate.is_file() or stat.st_size <= 0:
-                continue
-            reader = _load_reader(str(candidate), stat.st_mtime_ns, stat.st_size)
+            reader = _load_reader(directory / filename)
             if reader is None:
                 continue
             try:

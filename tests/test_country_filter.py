@@ -13,7 +13,7 @@ from app import pipeline
 from app.config import Config, DEFAULTS
 from app.fetcher import FetchError
 from app.ippure import CF_SCORE_METHOD
-from app.merge import dedup_key, merge_proxies
+from app.merge import dedup_key, filter_by_country, merge_proxies
 from app.names import (
     CC_TO_CN,
     countries_in_name,
@@ -22,6 +22,7 @@ from app.names import (
     has_country_flag,
     initial_country_decision,
     normalize_name,
+    resolved_country,
 )
 from app.purity import MihomoChecker, build_mihomo_config
 
@@ -112,6 +113,27 @@ class CountryNames(unittest.TestCase):
         self.assertEqual(normalize_name("大陆 深圳"), "🇨🇳 中国大陆 深圳")
         self.assertEqual(normalize_name("中國大陸 深圳"), "🇨🇳 中国大陆 深圳")
 
+    def test_transit_review_requires_exit_country(self):
+        self.assertEqual(initial_country_decision("入口 → US", {"US"}), (True, None))
+        self.assertEqual(initial_country_decision("香港 → 美", {"US"}), (True, None))
+        self.assertEqual(initial_country_decision("港 → 美", {"JP"}), (False, "HK"))
+        routes = [node(name, i) for i, name in enumerate(
+            ("HK -> US", "US → HK", "US ⇒ 家宽", "🇺🇸🇯🇵", "US"), 1)]
+        merged, _ = merge_proxies([("fixture", routes)], included_countries={"US"})
+        records = {dedup_key(proxy): {"country": code}
+                   for proxy, code in zip(routes, ("US", "HK", None, "ZZ"))}
+        kept, stats = filter_by_country(merged, records, {"US"})
+        self.assertEqual(kept, [routes[0], routes[4]])
+        self.assertEqual(stats["country_not_selected"], 1)
+        self.assertEqual(stats["country_unresolved"], 2)
+
+    def test_explicit_exit_requirement_overrides_single_country_label(self):
+        record = {"requires_exit_country": True, "country": "ZZ"}
+        self.assertIsNone(resolved_country("US", record))
+        record["country"] = "JP"
+        self.assertEqual(resolved_country("US", record), "JP")
+        self.assertEqual(resolved_country("HK → US", record), "JP")
+
     def test_multi_country_and_directional_initial_country_decision(self):
         self.assertEqual(countries_in_name("🇭🇰->🇺🇸 家宽落地"), ["HK", "US"])
         self.assertEqual(countries_in_name("HK -> US"), ["HK", "US"])
@@ -192,8 +214,8 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
         patches.enter_context(patch('app.purity.sample_exit', side_effect=lambda worker, proxy:
                                     [[f"8.8.4.{proxy['port'] % 250}"] * 3] * 2))
         patches.enter_context(patch.object(MihomoChecker, "_exit_trace", return_value=(None, None)))
-        patches.enter_context(patch.object(pipeline, "fetch_text", AsyncMock(return_value=(
-            "[custom]\nexclude_remarks=过期\ncustom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n"))))
+        ini = "[custom]\nexclude_remarks=过期\ncustom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n"
+        patches.enter_context(patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(ini, False))))
         patches.enter_context(patch.object(pipeline, "_write_output", self.write))
 
     async def test_finish_during_scoring_only_publishes_completed_nodes(self):
@@ -449,7 +471,7 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
                                  "front_key": dedup_key(front)},
         }
         ini = "[custom]\nexclude_remarks=新加坡\ncustom_proxy_group=all`select`.*\nruleset=all,[]FINAL\n"
-        with patch.object(pipeline, "fetch_text", AsyncMock(return_value=ini)), \
+        with patch.object(pipeline, "fetch_text_cached", AsyncMock(return_value=(ini, False))), \
              patch.object(MihomoChecker, "check_all", return_value=records):
             report = await pipeline.run_pipeline(self.cfg, self.state)
         self.assertTrue(report["ok"], report)

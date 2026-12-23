@@ -286,6 +286,25 @@ class SyntheticMMDBTests(unittest.TestCase):
             self.assertIsNone(lookup_mmdb_country("8.8.8.8", []))
             self.assertIsNone(lookup_mmdb_country("8.8.8.8", [root / "missing"]))
 
+    def test_concurrent_cold_start_and_replacement(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from app import mmdb
+
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "Country.mmdb"
+            network = ipaddress.ip_network("8.8.8.0/24")
+            for code in ("JP", "US", "DE"):
+                db.write_bytes(_build_mmdb([(network, _enc_str(code))]))
+                stat = db.stat()
+                os.utime(db, ns=(stat.st_atime_ns, stat.st_mtime_ns + ord(code[0]) * 1_000_000))
+                with patch.object(mmdb, "_MMDBReader", wraps=_MMDBReader) as create:
+                    with ThreadPoolExecutor(8) as workers:
+                        results = list(workers.map(lambda _: lookup_mmdb_country("8.8.8.8", [folder]), range(16)))
+                    self.assertEqual(results, [code] * 16)
+                    self.assertEqual(create.call_count, 1)
+                self.assertLessEqual(len(mmdb._readers), 2)
+
     def test_cache_refreshes_when_file_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / "Country.mmdb"

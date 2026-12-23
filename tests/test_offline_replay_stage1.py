@@ -683,7 +683,7 @@ class OfflineReplayStage1Tests(unittest.IsolatedAsyncioTestCase):
             state = ServiceState()
             fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
             with patch("app.pipeline.fetch_subscription", new=AsyncMock(return_value=copy.deepcopy(nodes))), \
-                 patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+                 patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
                  patch("app.pipeline.MihomoChecker", new=make_checker_factory(exit_only_mode=(mode == "exit_only"), early_finish=early)), \
                  patch("app.pipeline.run_process", return_value=fake_validate):
                 report = await run_pipeline(cfg, state, manual=True)
@@ -729,7 +729,7 @@ class OfflineReplayStage1Tests(unittest.IsolatedAsyncioTestCase):
 
         # S63-S64: reapply path deterministic replay
         fake_validate = SimpleNamespace(returncode=0, stdout="", stderr="")
-        with patch("app.pipeline.fetch_text", new=AsyncMock(return_value=MINIMAL_INI)), \
+        with patch("app.pipeline.fetch_text_cached", new=AsyncMock(return_value=(MINIMAL_INI, False))), \
              patch("app.pipeline.run_process", return_value=fake_validate):
             ra1 = await reapply_rules(cfg1, st1)
             adoc1 = yaml.safe_load((d1 / "output" / "output.yaml").read_text(encoding="utf-8"))

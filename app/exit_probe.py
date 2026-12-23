@@ -329,6 +329,8 @@ class ExitProbeCoordinator:
                 "as_organization": None,
                 "attr_error_reason": raw.get("score_error") or dual.error_reason,
                 "score_error": raw.get("score_error") or dual.error_reason,
+                "rate_limited": bool(raw.get("rate_limited")),
+                "score_cooldown": raw.get("score_cooldown"),
             }
 
         # Valid IP match: persist Track A and Track B INDEPENDENTLY
@@ -363,6 +365,7 @@ class ExitProbeCoordinator:
             "ippure_url": raw.get("ippure_url"),
             "attempts": raw.get("attempts", 1),
             "score_failures": raw.get("score_failures", []),
+            "rate_limited": bool(raw.get("rate_limited")),
         }
         if purity.score_valid and purity.score is not None:
             if self.score_cache is not None:

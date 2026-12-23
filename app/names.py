@@ -296,28 +296,28 @@ def initial_country_decision(
     if not included:
         return True, primary
     codes = countries_in_name(text)
-    has_arrow = bool(_ARROW_RX.search(text))
-    unrecognized_arrow_target = False
-    if has_arrow:
-        segments = _ARROW_RX.split(text)
-        if not countries_in_name(segments[-1]):
-            unrecognized_arrow_target = True
+    if _ARROW_RX.search(text):
+        target = _ARROW_RX.split(text)[-1].strip()
+        if not countries_in_name(target) and target not in _TRANSIT_TARGET_CC:
+            return True, None
+        if target in _TRANSIT_TARGET_CC and _TRANSIT_TARGET_CC[target] not in codes:
+            codes.append(_TRANSIT_TARGET_CC[target])
+        if not codes or not included.isdisjoint(codes):
+            return True, None
+        return False, primary or codes[0]
     if not codes:
         return True, None
-    if len(codes) == 1 and not unrecognized_arrow_target:
-        code = codes[0]
-        if code in included:
-            return True, primary or code
-        return False, primary or code
-    if unrecognized_arrow_target or any(code in included for code in codes):
+    if len(codes) > 1 and not included.isdisjoint(codes):
         return True, None
-    return False, primary or codes[0]
+    return codes[0] in included, primary or codes[0]
 
 
 def resolved_country(name: str, record: dict) -> str | None:
     country = valid_country_code(record.get("country"))
     if country or record.get("requires_exit_country"):
         return country
+    if _ARROW_RX.search(name) or len(countries_in_name(name)) > 1:
+        return None
     return country_from_name(name)
 
 
