@@ -22,8 +22,10 @@ import Pagination from '@/components/common/Pagination.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import ClearScoreCache from '@/components/ClearScoreCache.vue'
 import Icon from '@/components/icons/Icon.vue'
+import SourceApi from './SourceApi.vue'
 
 const props = defineProps<{ running: boolean }>()
+const showApi = ref(false)
 
 const columns = [
   { key: 'ip', label: '出口 IP / 订阅来源' },
@@ -232,6 +234,9 @@ async function save() {
   <div class="page-title">
     <h1>属性与评分缓存</h1>
     <div class="actions">
+      <button type="button" class="btn btn-secondary" :disabled="!config" @click="showApi = true">
+        <Icon name="book" size="sm" />API 文档
+      </button>
       <ClearScoreCache :running="running" @cleared="load(1)" />
       <button type="button" class="btn btn-primary" :disabled="busy || running" @click="open('add')">
         <Icon name="plus" size="sm" />新增评分
@@ -241,6 +246,7 @@ async function save() {
   <p class="hint mb-4">
     同一精确出口 IP 的节点共享缓存；IPPure 纯净度（轨道 A）与出口属性（轨道 B）分表独立存储、分开筛选。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
   </p>
+  <SourceApi v-if="showApi && config" :config="config" scores-only @close="showApi = false" />
 
   <section class="panel overflow-hidden scores">
     <div class="filter-bar flex-wrap">

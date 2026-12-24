@@ -211,16 +211,24 @@ def published_scores(cfg, proxies):
         name = proxy.get("name", "")
         ip = normalized_ip(name.rpartition(" ")[2])
         entry = history.get(_key(proxy), {})
+        if ip and entry.get("exit_hash") != _exit_hash(ip):
+            entry = {}
         prefix = SCORE_PREFIX.match(name)
         if ip in fresh:
-            record = {"score": fresh[ip]["score"], "score_source": "daily"}
+            record = {"score": fresh[ip]["score"], "score_source": "daily",
+                      "purity_measured_at": fresh[ip]["updated"]}
+            country = valid_country_code(fresh[ip].get("country") or entry.get("country"))
+            if country:
+                record["country"] = country
         elif prefix and prefix.group("ipquery"):
             record = {"score": parse_score(name), "score_source": "ipquery_fallback"}
         elif (score_cache.score_fresh(entry.get("purity_measured_at"))
               and (not ip or entry.get("exit_hash") == _exit_hash(ip))):
-            record = entry
+            record = dict(entry, score_source="history", measured=False)
         else:
             record = {}
+        if ip:
+            record["exit_ip"] = ip
         results[dedup_key(proxy)] = record
     return results
 
@@ -239,6 +247,8 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
     purity_enabled = bool(cfg.data.get("purity_enabled", True))
     history = load_history(cfg)
     now = score_cache.now_cst().isoformat()
+    fresh = {_exit_hash(row["ip"]): row for row in list_ip_scores(cfg.path.parent)
+             if "score" in row and score_cache.score_fresh(row["updated"])}
     results = {k: dict(v) for k, v in purity.items()}
     for proxy in proxies:
         key = dedup_key(proxy)
@@ -264,6 +274,11 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
         source = "score_source"
         if rec.get(source) == "ipquery_fallback":
             rec.update(score=None, score_source="none", measured=False)
+        cached_score = fresh.get(_exit_hash(exit_ip) if exit_ip else cached.get("exit_hash"))
+        if cached_score and not rec.get("measured"):
+            rec.update(score=cached_score["score"], measured=False,
+                       score_source="daily" if purity_enabled and exit_ip else "history",
+                       purity_measured_at=cached_score["updated"])
         valid = valid_score("score", rec.get("score"))
         if valid and (rec.get("measured") or rec.get(source) in ("daily", "history")):
             if rec.get("measured"):
@@ -277,6 +292,7 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
               and score_cache.score_fresh(cached.get("purity_measured_at"))):
             rec["score"] = cached["score"]
             rec[source] = "history"
+            rec["purity_measured_at"] = cached["purity_measured_at"]
         else:
             rec.update(score=None, score_source="none", measured=False)
             if purity_enabled and score_rate_limited(rec):

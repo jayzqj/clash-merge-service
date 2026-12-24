@@ -28,6 +28,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager, closing
+from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -231,6 +232,7 @@ async def lifespan(app: FastAPI):
     global CFG, STATE
     CFG = Config.load()
     runtime.ensure_subscription_api_token(CFG.path.parent)
+    runtime.ensure_score_ingest_api_token(CFG.path.parent)
     os.environ["CLASH_MERGE_SUB_TOKEN"] = runtime.ensure_subscription_token(CFG.path.parent)
     for error in CFG.output_path_errors():
         log.error("config: %s — rounds will fail until config.json is fixed", error)
@@ -1292,7 +1294,8 @@ def api_ingest_ippure_scores(payload: ScoreIngestBatch,
         with closing(ScoreCache(_cfg().path.parent)) as cache:
             if cache.failed or cache._db is None:
                 raise HTTPException(status_code=503, detail="IPPure 评分缓存不可用")
-            stamp = now_cst().isoformat()
+            checked_at = now_cst()
+            stamp = checked_at.isoformat()
             try:
                 with cache._db:
                     cache._db.executemany(
@@ -1308,6 +1311,9 @@ def api_ingest_ippure_scores(payload: ScoreIngestBatch,
                 log.warning("external IPPure score ingest failed: %s", type(error).__name__)
                 raise HTTPException(status_code=503, detail="IPPure 评分写入失败，请稍后重试") from None
         return {"ok": True, "accepted": len(normalized), "updated_at": stamp,
+                "expires_at": (checked_at + timedelta(hours=24)).isoformat(),
+                "saved_only": True, "run_started": False,
+                "note": "评分已保存，下轮检测或重新应用规则时更新订阅",
                 "items": [{"ip": ip, "score": score} for ip, score in normalized]}
     finally:
         state.lock.release()

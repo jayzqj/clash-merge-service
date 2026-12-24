@@ -64,6 +64,28 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+describe('评分录入 API 文档', () => {
+  it('评分缓存可打开独立文档，示例携带评分 Token 并说明生效时机', async () => {
+    await visit('score-cache')
+    await click('API 文档')
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(dialog.querySelector('.modal-title')?.textContent).toContain('IPPure 评分录入 API')
+    const examples = Array.from(dialog.querySelectorAll('pre.code')).map(item => item.textContent || '')
+    expect(examples).toHaveLength(2)
+    for (const command of examples) {
+      expect(command).toContain('/api/ippure-scores')
+      expect(command).toContain('X-IPPure-Ingest-Token: ' + config.score_ingest_api_auth.token)
+      expect(command).toContain('X-Requested-With: XMLHttpRequest')
+      expect(command).not.toContain('clash_merge_source_auth')
+    }
+    expect(examples[1]).toContain('"score":0')
+    expect(dialog.textContent).toContain('expires_at')
+    expect(dialog.textContent).toContain('重新应用规则')
+    const download = Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.trim() === '下载 Markdown')
+    expect(download?.disabled).toBe(false)
+  })
+})
+
 describe('MCII 节点管理', () => {
   it('全部托管需确认，并显示当前账号及进度', async () => {
     const account = {id:'1',email:'user@example.org',items:[],valid:true,capacity:200,limit:200,backups:[]}

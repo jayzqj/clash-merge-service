@@ -24,7 +24,7 @@ from app.ig import IGRiskClient
 from app.ippure import CF_SCORE_METHOD, CloudflareIPMismatch
 from app.merge import dedup_key
 from app.purity import MihomoChecker
-from app.purity_history import apply_history, clear_score_cache, filter_by_purity, load_history
+from app.purity_history import apply_history, clear_score_cache, filter_by_purity, load_history, published_scores
 from app.schedule import CST
 from app.score_cache import ScoreCache, cache_counts
 
@@ -262,6 +262,57 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         self.assertEqual(self.client.post(endpoint, headers=headers, json={
             "scores": [{"ip": "192.0.2.11", "score": 10}]
         }).status_code, 409)
+
+    def test_external_score_overrides_node_history_and_preserves_reapply_exit(self):
+        self.stack.enter_context(patch.object(web, "now_cst", self.clock))
+        proxy = self.seed()[0]
+        with closing(ScoreCache(self.root)) as cache:
+            cache._write(self.ip, "score", {"score": 24, "country": "JP"})
+        key = dedup_key(proxy)
+        before = load_history(self.cfg)
+        response = self.client.post("/api/ippure-scores",
+                                    headers={web.SCORE_INGEST_API_HEADER: web._score_ingest_api_token()},
+                                    json={"scores": [{"ip": self.ip, "score": 62}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = response.json()
+        self.assertTrue(saved["saved_only"])
+        self.assertEqual(datetime.fromisoformat(saved["expires_at"])
+                         - datetime.fromisoformat(saved["updated_at"]), timedelta(hours=24))
+        self.assertEqual(load_history(self.cfg), before)
+        for record in ({"connected": False, "measured": False},
+                       {"connected": True, "exit_ip": self.ip, "measured": False}):
+            result = apply_history(self.cfg, [proxy], {key: record})[key]
+            self.assertEqual(result["score"], 62)
+            self.assertEqual(result["purity_measured_at"], saved["updated_at"])
+            self.assertFalse(result["measured"])
+        renamed = dict(proxy, name=f"24% JP {self.ip}")
+        published = published_scores(self.cfg, [renamed])[key]
+        self.assertEqual(published["score"], 62)
+        self.assertEqual(published["exit_ip"], self.ip)
+        self.assertEqual(published["purity_measured_at"], saved["updated_at"])
+        self.assertEqual(published["country"], "JP")
+
+    def test_invalid_external_batch_never_writes_partial_scores(self):
+        token = web._score_ingest_api_token()
+        headers = {web.SCORE_INGEST_API_HEADER: token}
+        invalid_items = [
+            {"ip": "invalid", "score": 5},
+            {"ip": "192.0.2.11", "score": -1},
+            {"ip": "192.0.2.11", "score": 101},
+            {"ip": "192.0.2.11", "score": True},
+            {"ip": "192.0.2.11", "score": 1.5},
+        ]
+        for invalid in invalid_items:
+            with self.subTest(invalid=invalid):
+                response = self.client.post("/api/ippure-scores", headers=headers, json={
+                    "scores": [{"ip": "192.0.2.10", "score": 0}, invalid]})
+                self.assertEqual(response.status_code, 400)
+                with closing(ScoreCache(self.root)) as cache:
+                    self.assertIsNone(cache.fresh_score("192.0.2.10"))
+        duplicate = self.client.post("/api/ippure-scores", headers=headers, json={
+            "scores": [{"ip": "2001:db8::1", "score": 1},
+                       {"ip": "2001:0db8::1", "score": 2}]})
+        self.assertEqual(duplicate.status_code, 400)
 
     def test_legacy_scores_use_published_names(self):
         proxies = self.seed()
