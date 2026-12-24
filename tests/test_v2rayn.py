@@ -235,16 +235,18 @@ class SubscriptionTests(unittest.TestCase):
         front = "0% 【本轮前置-1】 🇺🇸 美国 RackNerd · VLESS Reality 192.0.2.1"
         back = "2% 🇺🇸 美国 静态31 192.0.2.2"
         other = "3% 🇯🇵 日本 🔄 @channel 2001:db8::1"
-        nodes = [node(name=front), node(name=back, **{"dialer-proxy": front}), node(name=other)]
+        nodes = [node(name=front), node(name=back, **{"dialer-proxy": front}), node(name=other),
+                 node(name="4% 🇺🇸 美国 静态32 192.0.2.3", **{"dialer-proxy": front})]
         group = {"name": "🎯 纯净优选", "type": "select", "proxies": [other, back, "DIRECT"]}
         path = self.publish(nodes)
         original = yaml.safe_dump({"proxies": nodes, "proxy-groups": [group]}, allow_unicode=True)
         path.write_text(original, encoding="utf-8")
         doc = yaml.safe_load(self.client.get(self.path.replace(".txt", ".yaml")).content)
         names = [p["name"] for p in doc["proxies"]]
-        self.assertEqual(names, ["0% 🇺🇸 美国01 🚪 192.0.2.1", "2% 🇺🇸 美国02 192.0.2.2",
-                                 "3% 🇯🇵 日本01 🔄 2001:db8::1"])
+        self.assertEqual(names, ["0% 🇺🇸 美国01 🚪×2 192.0.2.1", "2% 🇺🇸 美国02 192.0.2.2",
+                                 "3% 🇯🇵 日本01 🔄 2001:db8::1", "4% 🇺🇸 美国03 192.0.2.3"])
         self.assertEqual(doc["proxies"][1]["dialer-proxy"], names[0])
+        self.assertEqual(doc["proxies"][3]["dialer-proxy"], names[0])
         self.assertEqual(doc["proxy-groups"][0]["proxies"], [names[2], names[1], "DIRECT"])
         self.assertEqual(path.read_text(encoding="utf-8"), original)
         self.cfg.data["purity_enabled"] = False

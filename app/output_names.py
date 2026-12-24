@@ -28,6 +28,7 @@ def subscription_names(doc, show_score):
     """Number all nodes before protocol filtering so both clients share the same IDs."""
     used = BUILTIN_OUTBOUNDS | {g["name"] for g in doc.get("proxy-groups", [])}
     counts = Counter()
+    front_counts = front_usage(doc["proxies"])
     mapping = {}
     for proxy in doc["proxies"]:
         old = proxy["name"]
@@ -44,7 +45,9 @@ def subscription_names(doc, show_score):
             tail = ""
         rotation = EXIT_MARKER_RX.search(old)
         icons = []
-        if FRONT_MARKER_RX.search(old):
+        if front_counts[old]:
+            icons.append(f"🚪×{front_counts[old]}")
+        elif FRONT_MARKER_RX.search(old):
             icons.append("🚪")
         if rotation:
             icons.append(rotation.group().strip())
