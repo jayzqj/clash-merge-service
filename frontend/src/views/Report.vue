@@ -81,12 +81,14 @@ const groups = computed(() => {
     { title: '出口 IP 与地区查询', icon: 'pulse', rows: [
       ['查询节点', result.exit_lookup_total],
       ['IPQuery 成功', result.exit_ipquery_success],
+      ['IPinfo 请求', result.exit_ipinfo_requests],
+      ['IPinfo 补回地区', result.exit_ipinfo_success],
       ['Cloudflare Trace 成功', result.exit_trace_success],
       ['ip.sb 补回', result.exit_ipsb_success],
       ['最终查询失败', result.exit_lookup_failed],
       ['未取得有效 IP', result.exit_missing_ip],
       ['取得 IP 但缺少地区', result.exit_missing_country]
-    ], note: '仅在主接口未返回完整 IP 和地区时使用 ip.sb。统计包含评分时的出口查询，地区筛选结果另计。' },
+    ], note: 'IPinfo 请求按节点最后一次链路检测统计。补回地区仅计入与最终出口 IP 一致并采用的结果。地区筛选结果另计。' },
     { title: '检测与评分', icon: 'pulse', rows: [
       ['连通性规则', exitOnly ? '仅验证出口可用性，未单独测速' : result.connectivity_rounds ? `每个目标检测 ${result.connectivity_rounds} 次，任一目标至少通过 ${Math.floor(Number(result.connectivity_rounds) / 2) + 1} 次` : null],
       ['出口验证', result.exit_verification ? { strict: '严格验证', relaxed: '宽松验证', optional: '不强制验证' }[result.exit_verification] : null],

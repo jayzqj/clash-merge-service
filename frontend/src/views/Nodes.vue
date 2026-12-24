@@ -21,6 +21,7 @@ import {
   exitStatusBadge,
   formatTime,
   modeLabel,
+  networkSourceLabel,
   puritySourceLabel,
   rejectStageLabel,
   residentialBadge,
@@ -711,7 +712,7 @@ onUnmounted(() => {
                       </span>
                     </div>
                     <small v-if="row.asn || row.as_organization" class="truncate max-w-[220px]">
-                      <span v-if="row.network_source === 'ipquery'">IPQuery · </span>
+                      <span v-if="networkSourceLabel(row.network_source)">{{ networkSourceLabel(row.network_source) }} · </span>
                       {{ row.asn ? `AS${row.asn}` : '' }}{{ row.asn && row.as_organization ? ' · ' : '' }}{{ row.as_organization || '' }}
                     </small>
                   </td>

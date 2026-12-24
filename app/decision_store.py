@@ -373,6 +373,8 @@ def source_group_for_url(url: str) -> str:
     lower = (url or "").lower()
     if "api.ipquery.io" in lower:
         return "ipquery"
+    if "api.ipinfo.io" in lower:
+        return "ipinfo"
     if "ippure" in lower:
         return "ippure"
     if "cdn-cgi/trace" in lower:

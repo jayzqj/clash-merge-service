@@ -2,6 +2,8 @@
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -43,12 +45,22 @@ class LocalProxy(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        path = urlsplit(self.path).path
         with self.server.lock:
-            self.server.counts[urlsplit(self.path).path] += 1
+            self.server.counts[path] += 1
             unavailable = sum(self.server.counts.values()) <= self.server.misses
         time.sleep(0.025)
         body = b"" if unavailable else self.server.answer
-        if body and urlsplit(self.path).path == "/trace":
+        if path.startswith("/lite/"):
+            if self.headers.get("Authorization") != "Bearer fixture-only":
+                body = b""
+            elif body:
+                body = json.dumps(dict(ip=body.decode(), country_code="SG", asn="AS13335")).encode()
+        elif self.headers.get("Authorization"):
+            self.server.auth_leaked = True
+        elif path == "/ipquery":
+            body = json.dumps(dict(ip=body.decode())).encode() if self.server.partial else b""
+        elif body and path == "/trace":
             body = b"ip=" + body + b"\nloc=US\n"
         if self.server.conflict and self.path.endswith("site2"):
             body = b"9.9.9.9"
@@ -83,8 +95,11 @@ def local_probes(base):
         trace = {key: f"{base}/{key}" for key in fixed_exit.TRACE_SITES}
         stack.enter_context(patch.dict(fixed_exit.TRACE_SITES, trace))
         stack.enter_context(patch.object(fixed_exit, "IPQUERY", base + "/ipquery"))
+        for module in (fixed_exit, purity):
+            stack.enter_context(patch.object(module, "IPINFO", base + "/lite/me"))
+            stack.enter_context(patch.object(module, "IPINFO_LOOKUP", base + "/lite/{ip}"))
         stack.enter_context(patch.object(fixed_exit, "KNOWN_SITES",
-                                         urls.union(trace.values(), [fixed_exit.IPQUERY, base + "/info"])))
+                                         urls.union(trace.values(), [fixed_exit.IPQUERY, fixed_exit.IPINFO, base + "/info"])))
         stack.enter_context(patch.object(purity, "FALLBACK_URL", base + "/fallback"))
         # Exercise online attribution even when the developer has installed a local country database.
         stack.enter_context(patch.object(purity, "lookup_mmdb_country", return_value=None))
@@ -102,6 +117,8 @@ def verify(binary):
             server.lock = threading.Lock()
             server.counts = Counter()
             server.misses = 0
+            server.partial = False
+            server.auth_leaked = False
             server.delay_status = 503 if index == 0 else 204
             server.conflict = index == 1
             server.answer = b"" if index == 2 else f"8.8.8.{index + 1}".encode()
@@ -173,6 +190,42 @@ def verify(binary):
                     assert servers[-1].counts == SUCCESS
                     print("PASS", "single node, main listener only", flush=True)
                     verify_fallback(checker, proxies[4:], servers[4:])
+        verify_ipinfo(binary, proxies[3:], servers[3:], base, front)
+
+
+def verify_ipinfo(binary, proxies, servers, base, front):
+    # Each fake proxy supplies a unique address. Bypassing the selector would hit server 0.
+    for index, server in enumerate(servers):
+        server.counts.clear()
+        server.misses = 0
+        server.partial = index % 2 == 1
+    with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, IPINFO_TOKEN="fixture-only", NO_PROXY="*", no_proxy="*"):
+        mixed, controller = local_ports()
+        settings = dict(DEFAULTS, connectivity_enabled=False, purity_enabled=False, purity_workers=1,
+                        exit_verification="relaxed", exit_policy="any", exit_lanes_per_worker=2,
+                        mihomo_bin=str(binary), mihomo_workdir=directory, mihomo_mixed_port=mixed,
+                        mihomo_controller_port=controller, check_dns_enabled=False, purity_info_url=base + "/info")
+        cfg = Config(settings, Path(directory) / "config.json")
+        checker = MihomoChecker(cfg)
+        checker.exit_history = ExitHistory(cfg)
+        records = checker._run_stage(proxies, front)
+        checker._verify_exits(proxies, records)
+        for proxy, server in zip(proxies, servers):
+            record = records[dedup_key(proxy)]
+            ip = server.answer.decode()
+            endpoint = "/lite/" + (ip if server.partial else "me")
+            assert server.counts == Counter({"/ipquery": 1, endpoint: 1}), server.counts
+            assert record["exit_ip"] == ip and record["country"] == "SG"
+            assert record["network_source"] == record["exit_lookup"] == "ipinfo"
+            assert not server.auth_leaked and "fixture-only" not in str(record)
+        # The local target is reachable, but a closed proxy listener must never allow a direct GET.
+        with patch.object(checker, "_select"):
+            samples = fixed_exit.sample_exit(checker, proxies[0])
+        assert not any(ip for row in samples for ip in row)
+        assert all(o["status"] == "http_err" and o["error_detail"] == "请求失败"
+                   for o in checker.exit_round_observations), checker.exit_site_stats
+        print("PASS IPinfo via two lanes, distinct exits, IP and country fallback, NO_PROXY=*", flush=True)
 
 
 def verify_fallback(checker, proxies, servers):

@@ -26,8 +26,10 @@ from app.config import Config, DEFAULTS
 from app.attribute_filter import filter_by_attributes
 from app.attribute_store import ExitAttributeStore
 from app.exit_probe import ExitProbeCoordinator
-from app.fixed_exit import (CHANGED, DYNAMIC, TRACE_SITES, UNKNOWN, ExitHistory, add_site,
-                            best_per_exit, entry_route_group, local_ipv4, local_ipv6, public_ip, public_ipv4, repeated_sources, requires_external_exit, sample_exit)
+from app.fixed_exit import (CHANGED, DYNAMIC, IPINFO, IPINFO_LOOKUP, TRACE_SITES, UNKNOWN,
+                            ExitHistory, add_site, best_per_exit, entry_route_group, local_ipv4, local_ipv6,
+                            public_ip, public_ipv4, repeated_sources, requires_external_exit, sample_exit,
+                            sampled_country)
 from app.dialer import DEFAULT_BACKEND_KEYWORDS, is_backend, is_http, is_udp
 from app.ippure import CHROME_HEADERS, INFO_HEADERS
 from app.ippure_parser import parse_ippure_dual
@@ -359,10 +361,10 @@ class _ProbeChannel:
     def _exit_trace(self, proxy, record=None):
         if record is None:
             record = {}
-        primary = record.get("ipquery")
-        if primary and primary["country"] and primary["ip"] == record.get("exit_ip"):
-            record["exit_lookup"] = "ipquery"
-            return primary["ip"], primary["country"]
+        provider, country = sampled_country(record, record.get("exit_ip"))
+        if country:
+            record["exit_lookup"] = provider
+            return record["exit_ip"], country
         record["exit_lookup"] = "failed"
         try:
             self._select(str(proxy["name"]))
@@ -814,7 +816,8 @@ class MihomoChecker(_ProbeChannel):
         with open(log_path, _log_mode(log_path), encoding="utf-8") as logfile:
             self.proc = start_process(
                 [binary, "-f", str(cfg_path), "-d", str(self.workdir)],
-                stdout=logfile, stderr=subprocess.STDOUT)
+                stdout=logfile, stderr=subprocess.STDOUT,
+                env={key: value for key, value in os.environ.items() if key != "IPINFO_TOKEN"})
         for _ in range(30):
             if self._stage_aborted():
                 self.stop()
@@ -877,8 +880,12 @@ class MihomoChecker(_ProbeChannel):
 
     def _score_session(self, timeout, headers, ipv4, proxy=None):
         scheme = "socks5" if ipv4 else "http"
+        # libcurl can honor NO_PROXY even when the application specifies a proxy.
+        options = {CurlOpt.NOPROXY: b""}
+        if ipv4:
+            options[CurlOpt.IPRESOLVE] = 1
         return curl_requests.Session(proxy=proxy or f"{scheme}://127.0.0.1:{self.mixed_port}",
-                                     curl_options={CurlOpt.IPRESOLVE: 1} if ipv4 else {},
+                                     curl_options=options,
                                      timeout=timeout, trust_env=False, allow_redirects=False,
                                      default_headers=False, headers=headers)
 
@@ -1058,9 +1065,8 @@ class MihomoChecker(_ProbeChannel):
 
         # A name is useful for screening but cannot locate the sampled address.
         # For already labelled strict nodes try local evidence before adding a probe.
-        primary = record.get("ipquery") or {}
-        has_primary = primary.get("ip") == record.get("exit_ip") and valid_country_code(primary.get("country"))
-        if not enabled and not is_relaxed and advertised and not has_primary:
+        _, sampled_location = sampled_country(record, record.get("exit_ip"))
+        if not enabled and not is_relaxed and advertised and not sampled_location:
             self._apply_mmdb_fallback(record)
         needs_lookup = is_relaxed or bool(sampled) or not advertised
         if not enabled and needs_lookup and not valid_country_code(record.get("country")):
@@ -1101,7 +1107,8 @@ class MihomoChecker(_ProbeChannel):
                 record["exit_ip"] = address
             if record.get("country") and not record.get("purity_ip_mismatch"):
                 record["country_source"] = "ippure"
-            if trace_ip and trace_ip == record.get("exit_ip") and (record.get("exit_lookup") == "ipquery" or not record.get("country")):
+            if (trace_ip and trace_ip == record.get("exit_ip")
+                    and (record.get("exit_lookup") in ("ipquery", "ipinfo") or not record.get("country"))):
                 record["country"] = location
                 record.pop("country_source", None)
         elif enabled:
@@ -1114,10 +1121,13 @@ class MihomoChecker(_ProbeChannel):
         else:
             if mode == "exit_only":
                 record["attr_status"] = "disabled"
-        primary = record.get("ipquery")
-        if (primary and primary["ip"] == record.get("exit_ip") and not record.get("asn")
-                and not record.get("as_organization") and (primary["asn"] or primary["organization"])):
-            record.update(asn=primary["asn"], as_organization=primary["organization"], network_source="ipquery")
+        if not record.get("asn") and not record.get("as_organization"):
+            for provider in ("ipquery", "ipinfo"):
+                data = record.get(provider)
+                if (data and data.get("ip") == record.get("exit_ip")
+                        and (data.get("asn") or data.get("organization"))):
+                    record.update(asn=data.get("asn"), as_organization=data.get("organization"), network_source=provider)
+                    break
         observed = record.pop('purity_observed_ip', None)
         if record.get('purity_mismatch_ip'):
             observed = record['purity_mismatch_ip']
@@ -1154,9 +1164,12 @@ class MihomoChecker(_ProbeChannel):
         if isinstance(round_obs, list) and round_obs:
             record['exit_round_observations'] = list(round_obs)
         record["exit_samples"] = samples
-        ipquery = getattr(channel, "ipquery_result", None)
-        if isinstance(ipquery, dict):
-            record["ipquery"] = ipquery
+        for provider in ("ipquery", "ipinfo"):
+            data = getattr(channel, provider + "_result", None)
+            if isinstance(data, dict):
+                record[provider] = data
+            else:
+                record.pop(provider, None)
         if record.get("exit_only"):
             record["exit_elapsed_ms"] = round(elapsed * 1000, 3)
             record["exit_successes"] = sum(bool(address) for row in samples for address in row)
@@ -1814,6 +1827,14 @@ class MihomoChecker(_ProbeChannel):
         self.summary.update({
             "exit_lookup_total": sum(lookups.values()),
             "exit_ipquery_success": lookups["ipquery"],
+            "exit_ipinfo_requests": sum(
+                sum(rec.get("exit_site_stats", {}).get(site, {}).values())
+                for rec in results.values() for site in (IPINFO, IPINFO_LOOKUP)
+            ),
+            "exit_ipinfo_success": sum(
+                rec.get("exit_lookup") == "ipinfo" and not rec.get("exit_rejection")
+                for rec in results.values()
+            ),
             "exit_trace_success": lookups["trace"],
             "exit_ipsb_success": lookups["ipsb"],
             "exit_mmdb_success": lookups["mmdb"],

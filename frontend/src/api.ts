@@ -32,6 +32,7 @@ export interface Config {
   front_keywords: string[]
   available_protocols: string[]
   exit_sites?: Record<string, string[]>
+  ipinfo_configured?: boolean
   excluded_protocols: string[]
   purity_enabled: boolean
   purity_threshold: number
@@ -103,6 +104,8 @@ export interface Report {
   exit_error_nodes?: number
   exit_lookup_total?: number
   exit_ipquery_success?: number
+  exit_ipinfo_requests?: number
+  exit_ipinfo_success?: number
   exit_site_stats?: Record<string, Record<string, number>>
   cn_exit_attempted?: number
   cn_exit_recovered?: number

@@ -166,7 +166,7 @@ class CacheTests(Fixture, unittest.TestCase):
             client.return_value.__enter__.return_value.get.assert_called_once_with("https://www.cloudflare.com/cdn-cgi/trace")
             select.assert_called_once_with("JP01")
             self.assertEqual(client.call_args.kwargs["proxy"], f"socks5://127.0.0.1:{checker.mixed_port}")
-            self.assertEqual(client.call_args.kwargs["curl_options"], {CurlOpt.IPRESOLVE: 1})
+            self.assertEqual(client.call_args.kwargs["curl_options"], {CurlOpt.IPRESOLVE: 1, CurlOpt.NOPROXY: b""})
             self.assertFalse(client.call_args.kwargs["trust_env"])
             response.text = "ip=invalid\nloc=US\n"
             self.assertEqual(checker._exit_trace(node()), (None, None))

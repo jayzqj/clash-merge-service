@@ -2,6 +2,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -23,8 +24,10 @@ CN_SITES = ('https://ip.3322.net', 'https://ipv4.ddnspod.com')
 BACKUP_SITES = ('https://v4.ident.me', 'https://ipv4.ip.sb/ip')
 IPV6_SITES = ('https://api6.ipify.org', 'https://ipv6.icanhazip.com', 'https://ipv6.ip.sb/ip')
 IPQUERY = 'https://api.ipquery.io/?format=json'
+IPINFO = 'https://api.ipinfo.io/lite/me'
+IPINFO_LOOKUP = 'https://api.ipinfo.io/lite/{ip}'
 TRACE_SITES = {'trace': 'https://www.cloudflare.com/cdn-cgi/trace', 'ipsb': 'https://api.ip.sb/geoip'}
-KNOWN_SITES = frozenset((IPQUERY, *SITES, *CN_SITES, *BACKUP_SITES, *IPV6_SITES, *TRACE_SITES.values(),
+KNOWN_SITES = frozenset((IPQUERY, IPINFO, *SITES, *CN_SITES, *BACKUP_SITES, *IPV6_SITES, *TRACE_SITES.values(),
                          DEFAULTS['purity_info_url']))
 DYNAMIC = '本轮出口变化'
 CHANGED = '历史出口变化'
@@ -166,6 +169,32 @@ def _ipquery_result(data):
     return result
 
 
+def ipinfo_token():
+    token = os.environ.get('IPINFO_TOKEN', '').strip()
+    return token if token.isascii() and token.isprintable() and ' ' not in token else ''
+
+
+def _ipinfo_result(data):
+    if not isinstance(data, dict) or not (address := public_ip(data.get('ip'))):
+        return None
+    return {
+        'ip': address,
+        'country': valid_country_code(data.get('country_code')),
+        'asn': parse_asn(data.get('asn')),
+        'organization': parse_org(data.get('as_name')),
+    }
+
+
+def sampled_country(record, address):
+    if not address:
+        return None, None
+    for provider in ('ipquery', 'ipinfo'):
+        result = record.get(provider) or {}
+        if public_ip(result.get('ip')) == address and (country := valid_country_code(result.get('country'))):
+            return provider, country
+    return None, None
+
+
 def repeated_sources(samples, exclude=None):
     return len(samples) == 2 and sum(bool(first and second and exclude not in (first, second))
                                      for first, second in zip(*samples)) >= 2
@@ -259,28 +288,44 @@ def sample_exit(checker, proxy):
     local = local_ipv4()
     local_v6 = local_ipv6()
     checker.ipquery_result = None
+    checker.ipinfo_result = None
+    token = ipinfo_token()
 
     def query(url):
         try:
-            ipv6 = url in IPV6_SITES
-            with checker._score_session(5, CHROME_HEADERS, not ipv6) as client:
-                response = client.get(url)
+            use_ipinfo = url in (IPINFO, IPINFO_LOOKUP)
+            headers = CHROME_HEADERS
+            target = url
+            if use_ipinfo:
+                headers = {**CHROME_HEADERS, 'Authorization': f'Bearer {token}'}
+                if url == IPINFO_LOOKUP:
+                    target = url.format(ip=checker.ipquery_result['ip'])
+            force_ipv4 = url not in IPV6_SITES and not use_ipinfo
+            with checker._score_session(5, headers, force_ipv4) as client:
+                response = client.get(target)
                 if response.status_code != 200:
                     return None, f'HTTP {response.status_code}'
-                if url == IPQUERY:
-                    try:
-                        result = _ipquery_result(response.json())
-                    except ValueError:
-                        return None, '无效地址'
-                    address = result['ip'] if result else None
-                    if address and address not in (local, local_v6):
-                        checker.ipquery_result = result
-                else:
+                if url != IPQUERY and not use_ipinfo:
                     address = public_ip(response.text)
-                if not address or (url != IPQUERY and (':' in address) != ipv6):
+                    if not address or (':' in address) != (url in IPV6_SITES):
+                        return None, '无效地址'
+                    return address, '本机地址' if address in (local, local_v6) else '有效'
+                result = _ipinfo_result(response.json()) if use_ipinfo else _ipquery_result(response.json())
+                if not result:
                     return None, '无效地址'
-                return address, '本机地址' if address in (local, local_v6) else '有效'
-        except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError, ValueError) as error:
+                address = result['ip']
+                if address in (local, local_v6):
+                    return address, '本机地址'
+                if url == IPINFO_LOOKUP and address != checker.ipquery_result['ip']:
+                    return None, '出口地址不一致'
+                if use_ipinfo:
+                    checker.ipinfo_result = result
+                else:
+                    checker.ipquery_result = result
+                return address, '有效'
+        except ValueError:
+            return None, '无效地址'
+        except (curl_requests.exceptions.RequestException, httpx.HTTPError, OSError) as error:
             if isinstance(error, (TimeoutError, httpx.TimeoutException)):
                 return None, '超时'
             return None, {6: '解析失败', 28: '超时', 35: 'TLS 握手失败', 60: '证书错误'}.get(
@@ -291,6 +336,9 @@ def sample_exit(checker, proxy):
         for url, (address, status) in zip(sites, pool.map(query, sites)):
             counts = stats.setdefault(url, {})
             counts[status] = counts.get(status, 0) + 1
+            # A lookup of a supplied address provides metadata, never an independent exit observation.
+            if url == IPINFO_LOOKUP:
+                continue
             round_no = round_counts.get(url, 0) + 1
             round_counts[url] = round_no
             obs_status, obs_err = _obs_status(status)
@@ -313,14 +361,19 @@ def sample_exit(checker, proxy):
         policy = getattr(checker, 'exit_policy', 'subnet')
         if getattr(checker, 'exit_verification', 'strict') in ('relaxed', 'optional') and not is_racknerd(proxy):
             primary = collect([IPQUERY])
-            if policy == 'any':
+            if token and not (checker.ipquery_result and checker.ipquery_result['country']):
                 if checker.ipquery_result:
+                    collect([IPINFO_LOOKUP])
+                else:
+                    primary.extend(collect([IPINFO]))
+            if policy == 'any':
+                if checker.ipquery_result or checker.ipinfo_result:
                     return [primary]
                 fallback = collect(SITES[:2])
                 if any(ip and ip != local for ip in fallback):
                     return [primary + fallback]
                 retry = collect((*SITES[:2], IPV6_SITES[0]))
-                return [primary + fallback, [None, *retry]]
+                return [primary + fallback, [None] * len(primary) + retry]
         first = collect(SITES)
         addresses = set(first) - {None, local}
         if len(addresses) > 1 and not allows_rotation(policy, addresses):
@@ -470,7 +523,7 @@ class ExitHistory:
             provider = record.get('exit_lookup') if record.get('trace_ip') == address else None
             if provider in TRACE_SITES:
                 sites.add(TRACE_SITES[provider])
-            if provider == 'ipquery' or TRACE_SITES['trace'] not in sites:
+            if provider in ('ipquery', 'ipinfo') or TRACE_SITES['trace'] not in sites:
                 return None
         if not sites <= _CF_FRONTED_SITES:
             return None
@@ -574,13 +627,13 @@ class ExitHistory:
         lookup = record.get('exit_lookup')
         country = valid_country_code(record.get('country'))
         source = record.get('country_source') or lookup
-        primary = record.get('ipquery') or {}
+        provider, sampled = sampled_country(record, address)
         trace_ip = public_ip(record.get('trace_ip'))
         if not address or address in (self.local_ip, self.local_v6):
             country = None
-        elif public_ip(primary.get('ip')) == address and valid_country_code(primary.get('country')):
-            country = valid_country_code(primary['country'])
-            record.update(exit_lookup='ipquery', exit_ip_only=False)
+        elif sampled:
+            country = sampled
+            record.update(exit_lookup=provider, exit_ip_only=False)
             record.pop('country_source', None)
             record.pop('exit_error', None)
         elif source == 'mmdb':
@@ -589,7 +642,7 @@ class ExitHistory:
         elif source in TRACE_SITES and not record.get('measured'):
             if trace_ip != address:
                 country = None
-        elif probed_ip != address or mismatch or source == 'ipquery':
+        elif probed_ip != address or mismatch or source in ('ipquery', 'ipinfo'):
             country = None
 
         if country:
@@ -598,7 +651,7 @@ class ExitHistory:
             record.pop('country', None)
             record.pop('country_source', None)
             record.pop('country_rejected', None)
-            if lookup in (*TRACE_SITES, 'ipquery', 'mmdb'):
+            if lookup in (*TRACE_SITES, 'ipquery', 'ipinfo', 'mmdb'):
                 record.pop('exit_lookup', None)
 
     def verify(self, proxies, records):

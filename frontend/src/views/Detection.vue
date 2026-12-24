@@ -55,7 +55,7 @@ const modes = [
           <option value="optional">不强制验证 · 允许已测通的节点缺少出口 IP</option>
         </select>
         <small v-if="draft.exit_verification === 'strict'">至少两个相同站点须连续两轮返回有效公网 IP，IPv4 与 IPv6 分开计数。</small>
-        <small v-else>优先使用 IPQuery 查询出口和地区，失败时通过其他站点复核。仅返回服务器本机地址的普通节点复核后仍会淘汰。</small>
+        <small v-else>普通节点先查 IPQuery。<template v-if="config.ipinfo_configured">缺少出口 IP 或地区时，通过待测节点向 IPinfo Lite 补查。</template>仅返回服务器本机地址的普通节点复核后仍会淘汰。</small>
         <small v-if="draft.exit_verification === 'optional'" :class="{ 'error-text': !draft.connectivity_enabled }">
           必须开启独立连通性检测。未查到出口的实测可用节点标为未验证，继续后续筛选。豁免测速的节点仍需获取出口 IP。
         </small>
@@ -74,6 +74,8 @@ const modes = [
       </OptionRow>
       <div v-if="config.exit_sites" class="info my-4">
         <strong>出口 IP 查询站点</strong>
+        <p class="mt-2">备用数据源 <a href="https://ipinfo.io/" target="_blank" rel="noopener noreferrer"
+          class="underline underline-offset-2">IPinfo Lite</a> · {{ config.ipinfo_configured ? '已配置' : '未配置' }}</p>
         <div class="grid gap-3 mt-2 sm:grid-cols-2 xl:grid-cols-4">
           <div v-for="(sites, label) in config.exit_sites" :key="label" class="min-w-0">
             <div class="font-medium mb-1">{{ label }}</div>

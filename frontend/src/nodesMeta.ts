@@ -128,10 +128,17 @@ export function observationStatusBadge(status?: string | null): BadgeInfo {
   }
 }
 
+export function networkSourceLabel(source?: string | null): string {
+  if (source === 'ipquery') return 'IPQuery'
+  if (source === 'ipinfo') return 'IPinfo'
+  return ''
+}
+
 export function sourceGroupLabel(group?: string | null): string {
   switch (group) {
     case 'primary_v4': return '主站 IPv4'
     case 'ipquery': return 'IPQuery 主查询'
+    case 'ipinfo': return 'IPinfo 备用查询'
     case 'cn_v4': return '大陆站 IPv4'
     case 'backup_v4': return '备用站 IPv4'
     case 'v6': return 'IPv6 站'

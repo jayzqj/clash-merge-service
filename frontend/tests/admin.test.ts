@@ -860,7 +860,8 @@ describe('配置视图', () => {
       ok: true, started_at: '08:00', purity_delay_screen: true, purity_workers: 4,
       connectivity_batch_size: 35, connectivity_batches: 11, connectivity_batch_max: 33, connectivity_batch_errors: 2,
       connectivity_retested: 12, connectivity_recovered: 3,
-      exit_lookup_total: 18, exit_trace_success: 12, exit_ipsb_success: 4, exit_lookup_failed: 2,
+      exit_lookup_total: 21, exit_trace_success: 12, exit_ipsb_success: 4, exit_lookup_failed: 2,
+      exit_ipinfo_requests: 5, exit_ipinfo_success: 3,
       exit_missing_ip: 1, exit_missing_country: 1,
       exit_error_groups: [{ reason: 'Trace Timeout / ip.sb HTTP 403', count: 2 }], exit_error_nodes: 2,
       connectivity_direct_sampled: 129, connectivity_direct_successes: [0, 3, 100]
@@ -871,6 +872,8 @@ describe('配置视图', () => {
     expect(wrapper.text()).toContain('批量请求异常2 次')
     expect(wrapper.text()).toContain('淘汰前自动复测共 12 个 · 恢复连通 3 个')
     expect(wrapper.text()).toContain('ip.sb 补回4')
+    expect(wrapper.text()).toContain('IPinfo 请求5')
+    expect(wrapper.text()).toContain('IPinfo 补回地区3')
     expect(wrapper.text()).toContain('取得 IP 但缺少地区1')
     expect(wrapper.text()).toContain('Trace Timeout / ip.sb HTTP 403')
     expect(wrapper.text()).toContain('直连各次成功数0 / 3 / 100（每次 129 个')

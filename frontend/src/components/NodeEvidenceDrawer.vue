@@ -8,6 +8,7 @@ import {
   countryDisplay,
   exitStatusBadge,
   formatTime,
+  networkSourceLabel,
   observationStatusBadge,
   puritySourceLabel,
   rejectStageLabel,
@@ -32,6 +33,8 @@ const emit = defineEmits<{
   selectPeer: [configId: string]
   retry: []
 }>()
+
+const networkSource = computed(() => networkSourceLabel(props.detail?.attributes.network_source))
 
 const isDisabledAttr = computed(() => {
   const mode = props.detail?.mode
@@ -326,11 +329,11 @@ function shortSite(url: string) {
                 </dd>
               </div>
               <div>
-                <dt>ASN{{ detail.attributes.network_source === 'ipquery' ? '（IPQuery）' : '' }}</dt>
+                <dt>ASN<template v-if="networkSource">（{{ networkSource }}）</template></dt>
                 <dd class="mono tabular">{{ detail.attributes.asn != null ? `AS${detail.attributes.asn}` : '未知' }}</dd>
               </div>
               <div>
-                <dt>运营商{{ detail.attributes.network_source === 'ipquery' ? '（IPQuery）' : '' }}</dt>
+                <dt>运营商<template v-if="networkSource">（{{ networkSource }}）</template></dt>
                 <dd class="break-words">{{ detail.attributes.as_organization || '未知' }}</dd>
               </div>
               <div>
