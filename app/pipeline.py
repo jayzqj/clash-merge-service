@@ -1089,7 +1089,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step = "low-purity-group"
             step_timer.start(step)
             # Nodes with a measured score <= 15 (http nodes excluded)
-            # go into 🎯 纯净优选 (url-test), which is also added to
+            # go into 🎯 纯净优选 (select), which is also added to
             # 🚀 手动选择 and 🤖 国外AI. Scores are looked up by final
             # display name (dedup keys exclude names, so the lookup
             # survives renaming).

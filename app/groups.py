@@ -1,6 +1,6 @@
 """The low-purity group: measured nodes with fraudScore <= 15
 (excluding http-type nodes — the static chain nodes must not be
-directly selectable), as a url-test group.
+directly selectable), as a manual selection group.
 
 The group is NOT defined in the ini — its membership depends on the
 measured scores, which the ini cannot see. It is built after
@@ -86,10 +86,8 @@ def add_low_purity_group(doc: dict, proxies: list[dict],
     appended at the end if neither exists), and add its name to each
     parent group's member list. Returns stats for the run report."""
     members = low_purity_members(proxies, scores_by_name)
-    group: dict = {"name": GROUP_NAME, "type": "url-test",
-                   "proxies": members if members else ["REJECT"],
-                   "url": TEST_URL, "interval": TEST_INTERVAL,
-                   "tolerance": TEST_TOLERANCE}
+    group: dict = {"name": GROUP_NAME, "type": "select",
+                   "proxies": members or ["REJECT"]}
     groups = doc.setdefault("proxy-groups", [])
     names = [str(g.get("name", "")) for g in groups]
     if GROUP_NAME in names:
