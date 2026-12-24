@@ -1039,9 +1039,7 @@ class MihomoChecker(_ProbeChannel):
         _, advertised = initial_country_decision(proxy["name"], self.included_countries)
         if not advertised and self.included_countries:
             record["requires_exit_country"] = True
-        needs_location = resolved_country(proxy["name"], record) is None
-        # Strict IPv4 probing can confirm an exit even when both geo services fail.
-        if needs_location and not record.get("exit_ip") and len(set(sampled)) == 1:
+        if not record.get("exit_ip") and len(set(sampled)) == 1:
             record["exit_ip"] = sampled[0]
 
         def lookup_exit():
@@ -1058,7 +1056,14 @@ class MihomoChecker(_ProbeChannel):
                     return general, None
             return address, location
 
-        if (needs_location or is_relaxed) and not enabled:
+        # A name is useful for screening but cannot locate the sampled address.
+        # For already labelled strict nodes try local evidence before adding a probe.
+        primary = record.get("ipquery") or {}
+        has_primary = primary.get("ip") == record.get("exit_ip") and valid_country_code(primary.get("country"))
+        if not enabled and not is_relaxed and advertised and not has_primary:
+            self._apply_mmdb_fallback(record)
+        needs_lookup = is_relaxed or bool(sampled) or not advertised
+        if not enabled and needs_lookup and not valid_country_code(record.get("country")):
             self.progress(add_total=1, phase="查询出口地区")
             address, location = lookup_exit()
             if address and (not is_relaxed or not record.get("exit_ip") or address == record["exit_ip"]):
@@ -1094,8 +1099,11 @@ class MihomoChecker(_ProbeChannel):
                 record.update(query_score())
             if address and not record.get("exit_ip"):
                 record["exit_ip"] = address
+            if record.get("country") and not record.get("purity_ip_mismatch"):
+                record["country_source"] = "ippure"
             if trace_ip and trace_ip == record.get("exit_ip") and (record.get("exit_lookup") == "ipquery" or not record.get("country")):
                 record["country"] = location
+                record.pop("country_source", None)
         elif enabled:
             if target_v6:
                 record.update(checker.check_one(proxy, exit_ip=target_v6, verified_ipv6=True))
@@ -1139,7 +1147,8 @@ class MihomoChecker(_ProbeChannel):
                 candidates = {ip for ip, sites in sources.items() if public_ipv4(ip) and len(sites) >= 2}
                 if len(candidates) == 1:
                     address, country, _ = channel._query_exit('trace', True)
-                    if address in candidates:
+                    local = self.exit_history.local_ip if self.exit_history is not None else local_ipv4()
+                    if address in candidates and address != local:
                         record.update(display_ipv4=address, display_country=country)
         round_obs = getattr(channel, 'exit_round_observations', None)
         if isinstance(round_obs, list) and round_obs:
@@ -1620,6 +1629,46 @@ class MihomoChecker(_ProbeChannel):
                        for word in self.cfg.data.get("front_keywords", []))
         return scope == "all"
 
+    def _verify_exits(self, proxies, results):
+        self.exit_history.verify(proxies, results)
+        local = (self.exit_history.local_ip, self.exit_history.local_v6)
+        for proxy in proxies:
+            record = results.get(dedup_key(proxy), {})
+            if (record.get("exit_rejection") or record.get("exit_unverified")
+                    or not (record.get("fixed_exit") or record.get("dynamic_exit_passed"))):
+                continue
+            address = public_ip(record.get("exit_ip"))
+            if not address or address in local or address not in record.get("observed_ips", ()):
+                continue
+            display = public_ipv4(record.get("display_ipv4"))
+            if display in local:
+                record.pop("display_country", None)
+                display = None
+            country = valid_country_code(record.get("country"))
+            if not country and display == address:
+                country = valid_country_code(record.get("display_country"))
+            if not country:
+                # verify() consumed the samples and may have replaced the geo probe IP.
+                with _MMDB_LOCK:
+                    country = valid_country_code(lookup_mmdb_country(address, self.mmdb_dirs))
+                if country:
+                    record.update(exit_lookup="mmdb", country_source="mmdb")
+            if country:
+                record.update(country=country, exit_ip_only=False)
+                record.pop("exit_error", None)
+                if country_allowed(country, self.included_countries):
+                    record.pop("country_rejected", None)
+                else:
+                    record["country_rejected"] = True
+            else:
+                record.update(exit_lookup="failed", exit_ip_only=True)
+                record.setdefault("exit_error", "已验证出口缺少有效地区")
+            if display == address:
+                record["display_country"] = country
+            elif display and not valid_country_code(record.get("display_country")):
+                with _MMDB_LOCK:
+                    record["display_country"] = valid_country_code(lookup_mmdb_country(display, self.mmdb_dirs))
+
     def _check_all(self, proxies):
         score_units = self._score_units()
         rounds = 0 if self.exit_only else int(self.cfg.data.get("connectivity_rounds", 3))
@@ -1645,7 +1694,7 @@ class MihomoChecker(_ProbeChannel):
         if self.cancel_requested.is_set():
             return {}
         if self.exit_history is not None and (direct or excluded):
-            self.exit_history.verify(direct + excluded, results)
+            self._verify_exits(direct + excluded, results)
         direct_samples = [record["connectivity_samples_ms"] for record in results.values()
                           if record.get("connectivity_samples_ms")]
         # RackNerd is preferred even when exempt from independent sampling:
@@ -1739,7 +1788,7 @@ class MihomoChecker(_ProbeChannel):
         if self.cancel_requested.is_set():
             return {}
         if self.exit_history is not None:
-            self.exit_history.verify(backends, results)
+            self._verify_exits(backends, results)
         if self.finish_requested.is_set():
             for proxy in pending:
                 results.pop(dedup_key(proxy), None)

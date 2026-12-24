@@ -83,6 +83,36 @@ class CountryNames(unittest.TestCase):
         self.assertFalse(has_country_flag(normalize_name("未知", "ZZ")))
         self.assertFalse(has_country_flag("🇯🇵🇸🇬"))
 
+    def test_exit_display_removes_transit_locations_and_keeps_group_terms(self):
+        for name, rest in (
+            ("🇯🇵 日本 → 香港", ""),
+            ("HK -> JP", ""),
+            ("港美专线", "专线"),
+            ("香港 → 美", ""),
+            ("🇯🇵 日本 香港 Tokyo03 家宽 2x", "03 家宽 2x"),
+            ("🇺🇸🇭🇰 [HK01] ⇒ Hong Kong / 日本 Osaka02", "[01] / 02"),
+            ("🇯🇵 日本 美国 洛杉矶 RackNerd · VIP-01", "RackNerd · VIP-01"),
+            ("沪日 IEPL CN2 GIA 0.5倍", "IEPL CN2 GIA 0.5倍"),
+            ("中国移动 香港 01", "中国移动 01"),
+            ("中国大陆 => SG07 IPLC 家宽", "07 IPLC 家宽"),
+            ("5% US-静态42🇺🇸「梅萨」 RackNerd 家宽 8.8.4.4", "静态42 RackNerd 家宽 8.8.4.4"),
+            ("Built-in No.1 ID:42 5th", "Built-in No.1 ID:42 5th"),
+        ):
+            with self.subTest(name=name):
+                renamed = normalize_name(name, "JP")
+                self.assertEqual(renamed, f"🇯🇵 日本 {rest}".rstrip())
+                self.assertEqual(normalize_name(renamed, "JP"), renamed)
+
+    def test_exit_display_can_be_relabelled_and_keeps_unmeasured_names(self):
+        route = "🇯🇵 日本 → 香港"
+        self.assertEqual(normalize_name(route), route)
+        self.assertEqual(normalize_name(route, "ZZ"), route)
+        for code in ("CN", "MO", "JP"):
+            with self.subTest(code=code):
+                renamed = normalize_name("HK -> JP 家宽 03", code)
+                self.assertEqual(normalize_name(renamed, code), renamed)
+                self.assertEqual(normalize_name(renamed, "US"), "🇺🇸 美国 家宽 03")
+
     def test_mainland_fallback_and_tight_code_boundaries(self):
         for name, expected in (
             ("大陆优化 SG01", "SG"),
@@ -185,10 +215,15 @@ class CountryOutput(unittest.IsolatedAsyncioTestCase):
             output.parent.mkdir()
             output.write_text("previous", encoding="utf-8")
             config = Config(data={**DEFAULTS, "output_path": str(output)}, path=Path(folder) / "config.json")
-            for name in ("未识别", "🇿🇿", "🇯🇵 🇺🇸 冲突"):
+            for name in ("未识别", "🇿🇿", "🇯🇵 🇺🇸 冲突", "🌐", "出口未知", "🌐 出口未知假",
+                         "冒用 🌐 出口未知", "🌐 出口未知 🇿🇿", "🇯🇵 🌐 出口未知", "🌐 出口未知 🇯🇵 🇺🇸"):
                 with self.assertRaisesRegex(FetchError, "旗帜"):
                     await pipeline._write_output(config, {"proxies": [node(name, 1)]})
             self.assertEqual(output.read_text(encoding="utf-8"), "previous")
+            neutral = "5% 【本轮前置-1】 🌐 出口未知 🔄 线路01 8.8.4.4"
+            with patch.object(pipeline, "run_process", return_value=Mock(returncode=0)):
+                await pipeline._write_output(config, {"proxies": [node(neutral, 1)]})
+            self.assertEqual(yaml.safe_load(output.read_text("utf8"))["proxies"][0]["name"], neutral)
 
 
 class CountryPipeline(unittest.IsolatedAsyncioTestCase):
@@ -364,7 +399,35 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(groups["🎯 链式代理后置分组"], [published[4]["name"]])
         self.assertTrue(all(has_country_flag(proxy["name"]) for proxy in doc["proxies"]))
 
-    async def test_disabled_purity_uses_recognizable_names_only_even_without_allowlist(self):
+    async def test_optional_exit_keeps_nodes_without_advertising_stale_country_or_address(self):
+        self.cfg.data.update(exit_verification="optional", purity_filter_enabled=False, exit_dedup_enabled=False)
+        first = node("🇯🇵 日本 家宽 2x 8.8.8.8", 1)
+        second = node("新加坡 家宽 2x 2606:4700::1", 2)
+        dynamic = node("日本 CN2 GIA 03 1.1.1.1", 3)
+        self.fetch.side_effect = [[first, second], [dynamic]]
+        records = {
+            dedup_key(first): {"connected": True, "exit_unverified": True, "country": "JP"},
+            dedup_key(second): {"connected": True, "exit_unverified": True},
+            dedup_key(dynamic): {"connected": True, "dynamic_exit_passed": True, "exit_rotation": "subnet",
+                                 "exit_ip": "8.8.4.4", "measured": True, "score": 5},
+        }
+        with patch.object(MihomoChecker, "check_all", return_value=records):
+            report = await pipeline.run_pipeline(self.cfg, self.state)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["exit_unverified_count"], 2)
+        doc = self.write.await_args.args[1]
+        names = {p["name"] for p in doc["proxies"]}
+        self.assertEqual(names, {"🌐 出口未知 家宽 2x", "🌐 出口未知 家宽 2x (2)",
+                                 "5% 🌐 出口未知 🔄 CN2 GIA 03 8.8.4.4"})
+        Path(self.cfg.output_path).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf8")
+        with patch.object(pipeline, "published_scores", return_value={
+                dedup_key(first): {}, dedup_key(second): {},
+                dedup_key(dynamic): {"country": "JP", "score": 5}}):
+            reapplied = await pipeline.reapply_rules(self.cfg, self.state)
+        self.assertTrue(reapplied["ok"], reapplied)
+        self.assertEqual({p["name"] for p in self.write.await_args.args[1]["proxies"]}, names)
+
+    async def test_disabled_purity_keeps_screened_nodes_without_claiming_a_country(self):
         self.cfg.data.update(included_countries=[], purity_enabled=False, purity_filter_enabled=False,
                              check_front_enabled=True, check_front=node("Seoul", 443))
         self.fetch.side_effect = [[node("未知", 1), node("Tokyo", 2)], [node("HK01", 3)]]
@@ -380,8 +443,9 @@ class CountryPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["country_unresolved"], 1)
         nodes = self.write.await_args.args[1]["proxies"]
-        self.assertEqual([country_from_name(proxy["name"]) for proxy in nodes], ["JP", "HK", "KR"])
-        self.assertTrue(all(has_country_flag(proxy["name"]) for proxy in nodes))
+        self.assertEqual([p["port"] for p in nodes], [2, 3, 443])
+        self.assertEqual([p["name"] for p in nodes], [
+            "🌐 出口未知 8.8.4.2", "🌐 出口未知 01 8.8.4.3", "🌐 出口未知 自定义检测前置 8.8.4.193"])
 
     async def test_valid_exit_without_a_score_can_recover_country(self):
         self.cfg.data["purity_filter_enabled"] = False

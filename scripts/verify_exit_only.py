@@ -22,7 +22,7 @@ from app.purity import MihomoChecker
 
 PRIMARY = Counter({f"/site{i}": 1 for i in range(3)})
 EMPTY = PRIMARY + Counter(["/backup0", "/backup1", "/v60", "/v61", "/v62"])
-SUCCESS = PRIMARY + PRIMARY
+SUCCESS = PRIMARY + PRIMARY + Counter({"/trace": 1})
 
 
 class LocalProxy(BaseHTTPRequestHandler):
@@ -48,6 +48,8 @@ class LocalProxy(BaseHTTPRequestHandler):
             unavailable = sum(self.server.counts.values()) <= self.server.misses
         time.sleep(0.025)
         body = b"" if unavailable else self.server.answer
+        if body and urlsplit(self.path).path == "/trace":
+            body = b"ip=" + body + b"\nloc=US\n"
         if self.server.conflict and self.path.endswith("site2"):
             body = b"9.9.9.9"
         self.send_response(200 if body else 503)
@@ -84,6 +86,8 @@ def local_probes(base):
         stack.enter_context(patch.object(fixed_exit, "KNOWN_SITES",
                                          urls.union(trace.values(), [fixed_exit.IPQUERY, base + "/info"])))
         stack.enter_context(patch.object(purity, "FALLBACK_URL", base + "/fallback"))
+        # Exercise online attribution even when the developer has installed a local country database.
+        stack.enter_context(patch.object(purity, "lookup_mmdb_country", return_value=None))
         for module in (fixed_exit, purity):
             stack.enter_context(patch.object(module, "local_ipv4", return_value=None))
             stack.enter_context(patch.object(module, "local_ipv6", return_value=None))
@@ -150,6 +154,7 @@ def verify(binary):
                         expected.update(EMPTY)
                     else:
                         assert record.get("fixed_exit") and record["exit_ip"] == servers[index].answer.decode(), (index, counts)
+                        assert record["country"] == "US" and record["exit_lookup"] == "trace"
                         expected.update(SUCCESS)
                     assert counts == expected, (index, counts, expected)
                 groups = set(selections.values())
@@ -184,6 +189,7 @@ def verify_fallback(checker, proxies, servers):
         retries = server.misses // sum(EMPTY.values())
         assert record["front_key"] == dedup_key(fronts[retries])
         assert record.get("fixed_exit") and record["exit_ip"] == server.answer.decode()
+        assert record["country"] == "US" and record["exit_lookup"] == "trace"
         assert server.counts == sum([EMPTY] * retries, SUCCESS), server.counts
     print("PASS", "two workers, verified fallback chains", len(records), "attempts", attempts, flush=True)
 

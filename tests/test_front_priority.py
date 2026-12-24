@@ -368,6 +368,24 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc['proxies'][0]['server'], proxy['server'])
         self.assertEqual([dedup_key(item) for item in doc['proxies']], [dedup_key(proxy), dedup_key(offline)])
 
+    def test_standalone_country_belongs_to_displayed_address_and_survives_reapply(self):
+        proxy = node("🇯🇵 日本 RackNerd 家宽 1.1.1.1", 443)
+        primary = {"fixed_exit": True, "exit_ip": "2606:4700::1", "country": "JP"}
+        for record, expected in (
+            (dict(primary, display_ipv4="8.8.8.8"), "🌐 出口未知 RackNerd 家宽 8.8.8.8"),
+            (dict(primary, display_ipv4="8.8.8.8", display_country="US"), "🇺🇸 美国 RackNerd 家宽 8.8.8.8"),
+            (dict(primary, display_country="US"), "🇯🇵 日本 RackNerd 家宽 2606:4700::1"),
+            (dict(primary, exit_ip="8.8.8.8", display_ipv4="8.8.8.8"), "🇯🇵 日本 RackNerd 家宽 8.8.8.8"),
+            ({"country": "US", "exit_unverified": True}, "🌐 出口未知 RackNerd 家宽"),
+        ):
+            with self.subTest(record=record):
+                doc = {"proxies": [], "proxy-groups": []}
+                pipeline.include_racknerd(doc, [proxy], {}, {dedup_key(proxy): record})
+                self.assertEqual(doc["proxies"][0]["name"], expected)
+                reapplied = {"proxies": [], "proxy-groups": []}
+                pipeline.include_racknerd(reapplied, doc["proxies"], {})
+                self.assertEqual(reapplied, doc)
+
     async def test_racknerd_bypasses_all_filters_and_reapply(self):
         self.cfg.data.update(included_countries=['JP'], excluded_protocols=['vmess', 'http'],
                              purity_filter_enabled=True, purity_threshold=0)
@@ -490,7 +508,7 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
     async def test_round_marks_actual_front_and_reapply_preserves_chain(self):
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=15)
         tuic = dict(node("tu5-racknerd", 100, "tuic"), server="2001:4860::1")
-        anytls = dict(node("anytls-racknerd", 200, "anytls"), server="2001:4860::1")
+        anytls = dict(node("日本 anytls-racknerd 1.1.1.1", 200, "anytls"), server="2001:4860::1")
         ordinary, back = node("ordinary", 300), node("HTTP backend", 400, "http")
         ps = [tuic, anytls, ordinary, back]
         ini = ("[custom]\ncustom_proxy_group=自建`select`racknerd\n"
@@ -501,7 +519,8 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
 
         def stage(checker, nodes, front=None):
             return {dedup_key(p): {"connected": front is None or dedup_key(front) == dedup_key(working),
-                'exit_samples': [[f"8.8.{p['port'] // 256}.{p['port'] % 256}"] * 3] * 2,
+                "exit_ip": f"8.8.{p['port'] // 256}.{p['port'] % 256}",
+                "exit_samples": [[f"8.8.{p['port'] // 256}.{p['port'] % 256}"] * 3] * 2,
                 "connectivity_skipped": front is None and checker.cfg.skips_connectivity(p),
                 "measured": True, "country": "US", "score": 90 if checker.cfg.skips_connectivity(p) else 5,
                 "delay_ms": 50, "front_key": dedup_key(front) if front else None} for p in nodes}
@@ -527,7 +546,7 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
             doc = read_doc()
             by_port = {p["port"]: p for p in doc["proxies"]}
             marked = by_port[anytls["port"]]["name"]
-            self.assertTrue(marked.startswith("90% 【本轮前置-1】 "))
+            self.assertEqual(marked, "90% 【本轮前置-1】 🇺🇸 美国 anytls-RackNerd 8.8.0.200")
             self.assertNotIn(FRONT_MARKER, by_port[tuic["port"]]["name"])
             self.assertEqual(by_port[back["port"]]["dialer-proxy"], marked)
             self.assertEqual((report["ordinary_nodes_out"], report["backend_total"], report["static_nodes_out"]),

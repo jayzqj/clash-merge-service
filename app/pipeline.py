@@ -71,10 +71,11 @@ from app.merge import (config_id, dedup_key, filter_by_country, internal_server,
                        sort_by_purity, unique_name)
 from app.mihomo_yaml import dump_mihomo
 from app.names import (CC_TO_CN, FRONT_MARKER_RX, country_from_name, flag_for_cc,
-                       has_country_flag, is_racknerd, normalize_name, racknerd_name, strip_score_prefix)
+                       has_exit_label, is_racknerd, normalize_name, published_exit_name,
+                       racknerd_name, strip_score_prefix, valid_country_code)
 from app.notify import failure_text, send_wechat, success_text
 from app.purity import MihomoChecker
-from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ip
+from app.fixed_exit import CN_SITES, CHANGED, DUPLICATE, DYNAMIC, UNKNOWN, ExitHistory, best_per_exit, public_ip, public_ipv4
 from app.review import Review
 from app.purity_diagnostics import PurityCooldown, score_issues
 from app.purity_history import apply_history, filter_by_purity, published_scores
@@ -317,19 +318,35 @@ def _guard_output(cfg: Config, doc: dict, report: dict) -> None:
             pass
 
 
+def _verified_exit(record):
+    if record.get("exit_unverified") or not (record.get("fixed_exit") or record.get("dynamic_exit_passed")):
+        return None
+    return public_ip(record.get("exit_ip"))
+
+
+def _racknerd_display(name, record):
+    primary = _verified_exit(record)
+    address = public_ipv4(record.get("display_ipv4"))
+    if address:
+        country = valid_country_code(record.get("display_country"))
+        if not country and address == primary:
+            country = record.get("country")
+    else:
+        address = primary
+        country = record.get("country") if primary else None
+    label = published_exit_name(racknerd_name(name), country, offline_racknerd=not address)
+    return f"{label} {address}" if address else label
+
+
 def include_racknerd(doc, nodes, report, records=None):
     groups = doc['proxy-groups']
     used = {item['name'] for item in doc['proxies'] + groups}
     for node in nodes:
         proxy = dict(node)
         proxy.pop('dialer-proxy', None)
-        record = records.get(dedup_key(node), {}) if records else {}
-        address = public_ip(record.get('display_ipv4'))
-        if not address and (record.get('fixed_exit') or record.get('dynamic_exit_passed')):
-            address = public_ip(record.get('exit_ip'))
-        name = racknerd_name(proxy['name'], record.get('display_country') or record.get('country'))
-        if address and not name.endswith(' ' + address):
-            name += ' ' + address
+        name = proxy["name"]
+        if records is not None:
+            name = _racknerd_display(name, records.get(dedup_key(node), {}))
         proxy['name'] = unique_name(name, used)
         used.add(proxy['name'])
         doc['proxies'].append(proxy)
@@ -414,9 +431,9 @@ async def _write_output(cfg: Config, doc: dict) -> None:
     OpenResty serves the output directory statically, and a
     half-written or rejected candidate must never be downloadable.
     It is always removed on failure."""
-    if any(not is_racknerd(proxy) and not has_country_flag(str(proxy.get("name", "")))
+    if any(not is_racknerd(proxy) and not has_exit_label(str(proxy.get("name", "")))
            for proxy in doc.get("proxies", [])):
-        raise FetchError("validate", "存在缺少有效地区旗帜或含多个旗帜的节点，请先执行完整检测")
+        raise FetchError("validate", "存在缺少有效地区旗帜或出口未知标识、或含多个旗帜的节点，请先执行完整检测")
     errors = cfg.output_path_errors()
     if errors:
         raise FetchError("write", "; ".join(errors))
@@ -993,7 +1010,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             step_timer.start(step)
             for proxy in kept:
                 record = purity[dedup_key(proxy)]
-                proxy["name"] = normalize_name(proxy["name"], record.get("country"))
+                country = record.get("country") if _verified_exit(record) else None
+                proxy["name"] = published_exit_name(proxy["name"], country)
             step = "renamed-filter"
             step_timer.start(step)
             before = kept
@@ -1006,7 +1024,8 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             active = [proxy for proxy in front_probes if dedup_key(proxy) in active_keys]
             for proxy in active:
                 record = purity[dedup_key(proxy)]
-                proxy['name'] = normalize_name(racknerd_name(proxy['name'], record.get('country')), record.get('country'))
+                country = record.get("country") if _verified_exit(record) else None
+                proxy["name"] = published_exit_name(racknerd_name(proxy["name"]), country)
                 racknerd.remove(next(node for node in racknerd if dedup_key(node) == dedup_key(proxy)))
             candidates_with_active = kept + active
             report['chain_precheck_input'] = len(candidates_with_active)

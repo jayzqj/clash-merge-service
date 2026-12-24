@@ -150,6 +150,58 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('exit_ip', record)
         self.assertTrue(self.verify([[None, None]])['exit_unverified'])
 
+    def test_country_follows_final_address_with_or_without_initial_exit(self):
+        address, other = '8.8.8.8', '2606:4700::1'
+        for mode in ('strict', 'relaxed', 'optional'):
+            self.cfg.data = dict(exit_verification=mode, exit_policy='fixed')
+            for initial in (None, other, address):
+                with self.subTest(mode=mode, initial=initial):
+                    record = dict(connected=True, exit_samples=[[address] * 3] * 2,
+                                  trace_ip=other, exit_lookup='ipsb', country='US')
+                    if initial:
+                        record['exit_ip'] = initial
+                    ExitHistory(self.cfg).verify([self.node], {dedup_key(self.node): record})
+                    self.assertTrue(record['fixed_exit'])
+                    self.assertEqual(record['exit_ip'], address)
+                    self.assertIsNone(record.get('country'))
+                    self.assertIsNone(record.get('exit_lookup'))
+
+    def test_verified_country_and_racknerd_display_are_independent(self):
+        checker = MihomoChecker(Config(dict(DEFAULTS, included_countries=['JP']), self.cfg.path))
+        checker.exit_history = ExitHistory(checker.cfg)
+        address, display = '2606:4700::1', '8.8.8.8'
+        proxy = dict(self.node, name='RackNerd US')
+        record = dict(connected=True, exit_samples=[[address] * 3] * 2, display_ipv4=display,
+                      country_rejected=True, exit_lookup='failed', exit_error='timeout')
+        with patch('app.purity.lookup_mmdb_country', side_effect=lambda ip, dirs: {
+                address: 'JP', display: 'CA'}[ip]) as lookup:
+            checker._verify_exits([proxy], {dedup_key(proxy): record})
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual((record['exit_ip'], record['country']), (address, 'JP'))
+        self.assertEqual(record['display_country'], 'CA')
+        self.assertNotIn('country_rejected', record)
+        self.assertNotIn('exit_error', record)
+
+    def test_named_strict_node_uses_same_ip_evidence_before_probing(self):
+        address = '8.8.8.8'
+        proxy = dict(self.node, name='US 01')
+        for settings in (dict(purity_enabled=False), dict(purity_attr_mode='exit_only')):
+            cfg = Config(dict(DEFAULTS, **settings), self.cfg.path)
+            checker = MihomoChecker(cfg)
+            checker.exit_history = ExitHistory(cfg)
+            for source in ('ipquery', 'mmdb', 'trace'):
+                record = dict(connected=True, exit_samples=[[address] * 3] * 2)
+                if source == 'ipquery':
+                    record['ipquery'] = _ipquery_result({'ip': address, 'location': {'country_code': 'JP'}})
+                with self.subTest(settings=settings, source=source), patch.object(checker, '_select'), \
+                        patch.object(checker, '_query_exit', return_value=(address, 'JP', None)) as query, \
+                        patch('app.purity.lookup_mmdb_country', return_value='JP' if source == 'mmdb' else None) as db:
+                    checker._score_connected(checker, proxy, record)
+                    checker._verify_exits([proxy], {dedup_key(proxy): record})
+                    self.assertEqual((record['exit_lookup'], record['country']), (source, 'JP'))
+                    self.assertEqual(query.call_count, int(source == 'trace'))
+                    self.assertEqual(db.call_count, int(source != 'ipquery'))
+
     def test_optional_mismatch_restores_only_final_ipquery_country(self):
         self.cfg.data = dict(exit_verification='optional', exit_policy='any')
         history = ExitHistory(self.cfg)

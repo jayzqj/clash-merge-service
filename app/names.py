@@ -1,6 +1,6 @@
 """Node display-name normalization.
 
-Goal: every node shows a flag emoji in Clash Verge, in one uniform
+Goal: each located node shows a flag emoji in Clash Verge, in one uniform
 shape ``{score}% {flag} {country} {rest}`` — e.g.
 ``9%-台湾 A01 高带宽优化`` becomes ``9% 🇹🇼 台湾 A01 高带宽优化``,
 and a static node ``3%-US-静态31🇺🇸「梅萨」 168.158.231.49`` becomes
@@ -14,10 +14,9 @@ a regex relies on):
   Chinese name, the ``「city」`` annotation is dropped, the flag and
   the IP stay. ``静态`` itself is kept, so the backend groups and
   dialer-proxy detection still match.
-- Prefer the current exit's countryCode over the advertised country.
-  Keep grouping keywords and replace conflicting locations and flags.
-  For unknown names with no exit information, the pipeline omits the
-  node rather than inventing a flag.
+- A published country must belong to the displayed exit IP. Keep
+  grouping keywords and replace stale locations and flags. Eligible
+  nodes without a confirmed country get a neutral exit label.
 - The score prefix is NOT added here; ``merge.prefix_purity_names``
   adds ``{score}% `` (percent + space) afterwards. ``normalize_name``
   strips a leading score prefix first (``5%-`` or ``5% ``), so it is
@@ -25,6 +24,7 @@ a regex relies on):
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 
 # Country code -> Chinese name (short form, as used in node names).
@@ -65,6 +65,7 @@ SCORE_PREFIX = re.compile(
 _STATIC_RX = re.compile(r"^([A-Z]{2})-静态(\d+)\s*(.*?)\s*$")
 _IP_RX = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s*$")
 _CITY_RX = re.compile(r"「[^」]*」")
+UNKNOWN_EXIT = "🌐 出口未知"
 FRONT_MARKER = "【本轮前置】"
 FRONT_MARKER_RX = re.compile(r"【本轮前置(?:-\d+)?】")
 EXIT_MARKER_RX = re.compile(r'(?<!\S)(?:🔄|⚠️)(?:\s+|$)')
@@ -75,7 +76,9 @@ def mark_rotation(name, rotation):
     flag = _FLAG_RX.search(name)
     score = SCORE_PREFIX.match(name)
     offset = score.end() if score else 0
-    if flag:
+    if name.startswith(UNKNOWN_EXIT, offset):
+        offset += len(UNKNOWN_EXIT)
+    elif flag:
         offset = flag.end()
         label = CC_TO_CN.get(country_from_name(name))
         if label and name[offset:].lstrip().startswith(label):
@@ -364,11 +367,79 @@ def _normalize_static(base: str, code: str) -> str | None:
     return f"{out} {ip}" if ip else out
 
 
+def _exit_display_name(base: str, code: str | None) -> str:
+    # Countries without a Chinese label are displayed as a flag plus ISO code.
+    # Remove that pair together when renaming an already published node.
+    if flag := _FLAG_RX.match(base):
+        previous = _FLAG_TO_CC.get(flag[0])
+        if previous and previous not in CC_TO_CN:
+            base = re.sub(rf"^{flag[0]}\s*{previous}(?![A-Za-z])", "", base)
+    base = _FLAG_RX.sub(" ", base).strip()
+    if static := _STATIC_RX.match(base):
+        tail = re.sub(r"^「[^」]*」", "", static[3])
+        base = f"静态{static[2]} {tail}"
+
+    base = _LOCATION_CN_RX.sub(" ", base)
+    base = _LOCATION_EN_RX.sub(" ", base)
+
+    # Preserve carrier names and CN2, which are used in group filters.
+    def remove_mainland(match):
+        tail = match.string[match.end():match.end() + 3]
+        if match[0].upper() == "CN" and re.match(r"2(?!\d)", tail):
+            return match[0]
+        if match[0] in ("中国", "中國") and tail.startswith(("移动", "移動", "联通", "聯通", "电信", "電信", "广电", "廣電")):
+            return match[0]
+        return " "
+
+    base = _MAINLAND_RX.sub(remove_mainland, base)
+    base = _CODE_RX.sub(" ", base)
+    base = _TRANSIT_PAIR_RX.sub(" ", base)
+    if _ARROW_RX.search(base):
+        parts = [part.strip() for part in _ARROW_RX.split(base)]
+        base = " ".join(part for part in parts if part not in _TRANSIT_ORIGIN_CC and part not in _TRANSIT_TARGET_CC)
+    base = re.sub(r"\[\s*\]|\(\s*\)|【\s*】|「\s*」|（\s*）", " ", base)
+    base = re.sub(r"(?<=[\[【(（「])\s+|\s+(?=[\]】)）」])", "", base)
+    rest = " ".join(base.strip(" -_|/·").split())
+    label = f"{flag_for_cc(code)} {CC_TO_CN.get(code, code)}" if code else UNKNOWN_EXIT
+    return f"{label} {rest}".rstrip()
+
+
+def has_exit_label(name: str) -> bool:
+    if UNKNOWN_EXIT not in name:
+        return has_country_flag(name)
+    base = FRONT_MARKER_RX.sub("", strip_score_prefix(name), count=1).strip()
+    return (not _FLAG_RX.search(base) and base.count(UNKNOWN_EXIT) == 1
+            and (base == UNKNOWN_EXIT or base.startswith(UNKNOWN_EXIT + " ")))
+
+
+def published_exit_name(name: str, country: str | None, *, offline_racknerd=False) -> str:
+    """Use only this round's exit attribution. The verified address is appended later."""
+    base = strip_front_marker(strip_score_prefix(name))
+    base = EXIT_MARKER_RX.sub("", base).strip()
+    # A duplicate number may follow an address from a previous subscription.
+    suffix = re.search(r" \(\d+\)$", base)
+    number = suffix[0] if suffix else ""
+    body = base.removesuffix(number)
+    while body:
+        head, _, tail = body.rpartition(" ")
+        try:
+            ipaddress.ip_address(tail.strip("[]"))
+        except ValueError:
+            break
+        body = head.rstrip()
+    if (offline_racknerd and body + number == base and UNKNOWN_EXIT not in base
+            and not _FLAG_RX.search(base) and not countries_in_name(base)):
+        return base
+    body = body.replace(UNKNOWN_EXIT, "").strip()
+    return _exit_display_name(body + number, valid_country_code(country))
+
+
 def normalize_name(name: str, country_code: str | None = None) -> str:
     """Use one flag, retaining non-location text for grouping and front selection."""
     base = strip_front_marker(strip_score_prefix(name))
-    advertised = country_from_name(base)
-    code = valid_country_code(country_code) or advertised
+    if exit_code := valid_country_code(country_code):
+        return _exit_display_name(base, exit_code)
+    code = country_from_name(base)
     if not code:
         return base
     rebuilt = _normalize_static(base, code)
@@ -378,10 +449,10 @@ def normalize_name(name: str, country_code: str | None = None) -> str:
     if _FLAG_RX.findall(base) == [flag] and country_from_name(_FLAG_RX.sub("", base)) in (None, code):
         return base
     base = _FLAG_RX.sub("", base).strip()
-    if advertised and (advertised != code or country_from_name(base) not in (None, code)):
+    if country_from_name(base) not in (None, code):
         base = _LOCATION_CN_RX.sub("", base)
         base = _LOCATION_EN_RX.sub("", base)
-        if advertised == 'CN':
+        if code == 'CN':
             base = _MAINLAND_RX.sub('', base)
         base = _CODE_RX.sub("", base).strip(" -_|/·")
     label = CC_TO_CN.get(code, code)

@@ -418,12 +418,13 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.trace_patch.stop()
         self.samples.side_effect = [[[address] * 3] * 2 for address in
                                     ('203.0.113.1', self.ip, '8.8.4.1', '8.8.4.2', '203.0.113.4')]
-        with patch.object(MihomoChecker, "_score_session") as session:
+        with (patch.object(MihomoChecker, "_score_session") as session,
+              patch("app.purity.lookup_mmdb_country", side_effect=lambda ip, dirs: {"8.8.4.1": "JP"}.get(ip))):
             get = session.return_value.__enter__.return_value.get
             get.side_effect = [
                 reply(text="ip=203.0.113.1\nloc=JP"),
                 reply(text="ip=203.0.113.2\nloc=XX"), reply(json={"ip": self.ip, "country_code": "jp"}),
-                httpx.ReadTimeout("private"), reply(json={"ip": "2001:db8::1", "country_code": "JP"}),
+                httpx.ReadTimeout("private"), reply(json={"ip": "2606:4700::1", "country_code": "US"}),
                 reply(403), reply(text="invalid json"),
                 reply(text="ip=203.0.113.4"), reply(json={"ip": "bad", "country_code": "JP"}),
             ]
@@ -432,7 +433,9 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["country_unresolved"], 2)
         self.assertEqual([report[key] for key in ("exit_lookup_total", "exit_trace_success", "exit_ipsb_success",
                                                 "exit_lookup_failed", "exit_missing_ip", "exit_missing_country")],
-                         [5, 1, 2, 2, 1, 1])
+                         [5, 1, 1, 2, 0, 2])
+        self.assertEqual(report["exit_mmdb_success"], 1)
+        self.assertTrue(any(p["name"].endswith(" 8.8.4.1") for p in proxies))
         self.assertEqual(sum(call.args[0] == "https://api.ip.sb/geoip" for call in get.call_args_list), 4)
         self.assertNotIn("private", str(report["exit_errors"]))
         with patch.object(web, "_state") as state:
@@ -485,7 +488,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
                              included_countries=["JP"], purity_filter_enabled=False)
         report, proxies = await self.full_round([node("ordinary"), node("racknerd", 444),
                                                  node("静态 relay", 445), node("JP01", 446)])
-        self.assertCountEqual([call.args[0]["port"] for call in self.trace.call_args_list], [443, 444, 445])
+        self.assertCountEqual([call.args[0]["port"] for call in self.trace.call_args_list], [443, 444, 445, 446])
         self.assertEqual(len(proxies), 4)
         self.assertTrue(any("【本轮前置-1】" in proxy["name"] and "RackNerd" in proxy["name"] for proxy in proxies))
         self.assertEqual(report["country_recovered"], 2)
@@ -496,10 +499,14 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_regions_require_valid_allowed_exit(self):
         self.cfg.data.update(purity_enabled=False, cloudflare_enabled=False, included_countries=["JP"])
-        self.trace.side_effect = [(None, None), (self.ip, "US")]
+        self.trace.side_effect = lambda proxy, record: {
+            443: (None, None), 444: ("8.8.4.194", "US"), 445: ("8.8.4.195", "JP"),
+        }[proxy["port"]]
         _, proxies = await self.full_round([node("unknown"), node("ordinary", 444), node("JP01", 445)])
         self.assertEqual(len(proxies), 1)
-        self.assertIn("JP01", proxies[0]["name"])
+        self.assertEqual(proxies[0]["port"], 445)
+        self.assertIn("🇯🇵", proxies[0]["name"])
+        self.assertTrue(proxies[0]["name"].endswith(" 8.8.4.195"))
 
     async def test_missing_region_reuses_scoring_trace(self):
         await self.full_round([node("ordinary")])
@@ -698,6 +705,9 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_same_ip_reuses_all_scores_after_restart_then_retries_and_refreshes(self):
         self.cfg.data.update(purity_filter_enabled=True, purity_threshold=5, included_countries=["JP"])
+        self.ip = "8.8.4.5"
+        self.trace.return_value = (self.ip, "JP")
+        self.info.return_value = reply(json={"fraudScore": 0, "countryCode": "JP", "ip": self.ip})
         first, second = node("专线01"), node("专线02", 444)
         report, proxies = await self.full_round([first, second])
         self.assertEqual(report["cache_hit_nodes"], 1)

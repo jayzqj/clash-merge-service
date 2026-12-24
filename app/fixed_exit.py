@@ -569,6 +569,38 @@ class ExitHistory:
             return CHANGED, sorted(history | addresses)
         return None, observed
 
+    def _bind_country(self, record, probed_ip, mismatch):
+        address = record.get('exit_ip')
+        lookup = record.get('exit_lookup')
+        country = valid_country_code(record.get('country'))
+        source = record.get('country_source') or lookup
+        primary = record.get('ipquery') or {}
+        trace_ip = public_ip(record.get('trace_ip'))
+        if not address or address in (self.local_ip, self.local_v6):
+            country = None
+        elif public_ip(primary.get('ip')) == address and valid_country_code(primary.get('country')):
+            country = valid_country_code(primary['country'])
+            record.update(exit_lookup='ipquery', exit_ip_only=False)
+            record.pop('country_source', None)
+            record.pop('exit_error', None)
+        elif source == 'mmdb':
+            if probed_ip != address:
+                country = None
+        elif source in TRACE_SITES and not record.get('measured'):
+            if trace_ip != address:
+                country = None
+        elif probed_ip != address or mismatch or source == 'ipquery':
+            country = None
+
+        if country:
+            record['country'] = country
+        else:
+            record.pop('country', None)
+            record.pop('country_source', None)
+            record.pop('country_rejected', None)
+            if lookup in (*TRACE_SITES, 'ipquery', 'mmdb'):
+                record.pop('exit_lookup', None)
+
     def verify(self, proxies, records):
         stamp = now_cst().strftime('%Y-%m-%d %H:%M:%S')
         for proxy in proxies:
@@ -612,6 +644,7 @@ class ExitHistory:
                     and not current and not record.get('trace_ip')):
                 record['exit_unverified'] = True
                 record.pop('exit_ip', None)
+                self._bind_country(record, None, False)
                 continue
             if reason:
                 record['exit_rejection'] = reason
@@ -625,18 +658,8 @@ class ExitHistory:
                 rebound = probed_ip is not None and probed_ip != record['exit_ip']
                 mismatch = record.get('purity_ip_mismatch') or record.get('purity_mismatch_ip')
                 split = record.get('cf_warp_split_ip')
+                self._bind_country(record, probed_ip, mismatch)
                 if rebound or mismatch or (split and not probed_ip):
-                    same_ip_lookup = (
-                        record.get('exit_lookup') in TRACE_SITES
-                        and public_ip(record.get('trace_ip')) == record['exit_ip']
-                        and not record.get('measured') and valid_country_code(record.get('country'))
-                    )
-                    strict_geoip_only = (
-                        not split and not mismatch and self.verification == 'strict'
-                        and record.get('exit_lookup') in ('trace', 'ipsb')
-                        and not record.get('measured') and record.get('score') is None
-                        and record.get('attr_status') in (None, 'disabled')
-                    )
                     for stale_key in (
                         'score', 'measured', 'score_source', 'match', 'ippure_url', '_dual_result',
                         'is_residential', 'is_broadcast', 'asn', 'as_organization', 'network_source',
@@ -644,18 +667,6 @@ class ExitHistory:
                         'ip_family', 'rate_limited', 'score_cooldown', 'score_failures',
                     ):
                         record.pop(stale_key, None)
-                    same_ip_mmdb = probed_ip == record['exit_ip'] and (
-                        record.get('exit_lookup') == 'mmdb' or record.get('country_source') == 'mmdb'
-                    )
-                    if not (strict_geoip_only or same_ip_mmdb or same_ip_lookup):
-                        for field in ('country', 'country_source', 'country_rejected', 'exit_lookup'):
-                            record.pop(field, None)
-                        primary = record.get('ipquery')
-                        if (isinstance(primary, dict) and public_ip(primary.get('ip')) == record['exit_ip']
-                                and (country := valid_country_code(primary.get('country')))):
-                            record.update(country=country, exit_lookup='ipquery')
-                elif probed_ip is None and self.verification in ('relaxed', 'optional') and record.get('trace_ip') and record.get('trace_ip') != record['exit_ip']:
-                    record.pop('country', None)
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)
                 if previous == 'changed' or len(combined) > len({':' in ip for ip in combined}):
                     record['dynamic_exit_passed'] = True
