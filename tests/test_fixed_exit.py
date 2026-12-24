@@ -427,6 +427,31 @@ class FixedExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['observed_ips'], ['1.1.1.1', remote])
 
     @patch('app.fixed_exit.local_ipv4', return_value='23.238.2.198')
+    def test_local_racknerd_preserves_verified_country_without_fallback_noise(self, route):
+        local = route.return_value
+        proxy = dict(self.node, name='tu5-racknerd')
+        channel = MagicMock(exit_verification='optional')
+        query = channel._score_session.return_value.__enter__.return_value.get
+        query.side_effect = lambda url: SimpleNamespace(
+            status_code=200, text=local if url in SITES else '1.1.1.1')
+        samples = sample_exit(channel, proxy)
+        self.assertEqual(query.call_count, 2 * len(SITES))
+        cfg = Config(dict(DEFAULTS, exit_verification='optional', included_countries=['US']), self.cfg.path)
+        checker = MihomoChecker(cfg)
+        checker.exit_history = ExitHistory(cfg)
+        for front, expected in [(None, 'US'), ('another-front', None)]:
+            record = dict(connected=True, exit_samples=samples, exit_ip_sites=channel.exit_ip_sites,
+                          exit_ip=local, trace_ip=local, exit_lookup='trace', country='US', front_key=front)
+            checker._verify_exits([proxy], {dedup_key(proxy): record})
+            if front:
+                self.assertEqual(record.get('exit_rejection'), UNKNOWN)
+                self.assertFalse(record.get('confirmed_local_front'))
+            else:
+                self.assertTrue(record['fixed_exit'])
+                self.assertEqual(record['country'], expected)
+                self.assertEqual(record['exit_ip'], local)
+
+    @patch('app.fixed_exit.local_ipv4', return_value='23.238.2.198')
     def test_dual_stack_racknerd_keeps_repeated_ipv4_for_front_only(self, route):
         checker = MagicMock()
         query = checker._score_session.return_value.__enter__.return_value.get

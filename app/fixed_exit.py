@@ -280,6 +280,12 @@ def _build_exit_observations(samples, current_sites, existing_obs, local_ip, loc
     return obs
 
 
+def _confirmed_local_front(proxy, samples, local):
+    # Two independent sites must agree in both rounds before skipping fallbacks.
+    return (bool(local) and is_racknerd(proxy) and repeated_sources(samples)
+            and all(ip == local for row in samples for ip in row if ip))
+
+
 def sample_exit(checker, proxy):
     stats = checker.exit_site_stats = {}
     sources = checker.exit_ip_sites = {}
@@ -381,6 +387,8 @@ def sample_exit(checker, proxy):
         second = collect(SITES) if any(first) else [None] * len(SITES)
         samples = [first, second]
         addresses.update(set(second) - {None, local})
+        if _confirmed_local_front(proxy, samples, local):
+            return samples
         if repeated_sources(samples, local) or (len(addresses) > 1 and not allows_rotation(policy, addresses)):
             return samples
         if country_from_name(proxy['name']) in ('CN', None):
@@ -622,14 +630,14 @@ class ExitHistory:
             return CHANGED, sorted(history | addresses)
         return None, observed
 
-    def _bind_country(self, record, probed_ip, mismatch):
+    def _bind_country(self, record, probed_ip, mismatch, *, local_front=False):
         address = record.get('exit_ip')
         lookup = record.get('exit_lookup')
         country = valid_country_code(record.get('country'))
         source = record.get('country_source') or lookup
         provider, sampled = sampled_country(record, address)
         trace_ip = public_ip(record.get('trace_ip'))
-        if not address or address in (self.local_ip, self.local_v6):
+        if not address or (address in (self.local_ip, self.local_v6) and not local_front):
             country = None
         elif sampled:
             country = sampled
@@ -711,7 +719,11 @@ class ExitHistory:
                 rebound = probed_ip is not None and probed_ip != record['exit_ip']
                 mismatch = record.get('purity_ip_mismatch') or record.get('purity_mismatch_ip')
                 split = record.get('cf_warp_split_ip')
-                self._bind_country(record, probed_ip, mismatch)
+                local_front = (not record.get('front_key') and observed == [self.local_ip]
+                               and _confirmed_local_front(proxy, samples, self.local_ip))
+                if local_front:
+                    record['confirmed_local_front'] = True
+                self._bind_country(record, probed_ip, mismatch, local_front=local_front)
                 if rebound or mismatch or (split and not probed_ip):
                     for stale_key in (
                         'score', 'measured', 'score_source', 'match', 'ippure_url', '_dual_result',

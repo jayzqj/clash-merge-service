@@ -1651,7 +1651,9 @@ class MihomoChecker(_ProbeChannel):
                     or not (record.get("fixed_exit") or record.get("dynamic_exit_passed"))):
                 continue
             address = public_ip(record.get("exit_ip"))
-            if not address or address in local or address not in record.get("observed_ips", ()):
+            if not address or address not in record.get("observed_ips", ()):
+                continue
+            if address in local and not record.get("confirmed_local_front"):
                 continue
             display = public_ipv4(record.get("display_ipv4"))
             if display in local:
