@@ -76,9 +76,12 @@ describe('评分录入 API 文档', () => {
       expect(command).toContain('/api/ippure-scores')
       expect(command).toContain('X-IPPure-Ingest-Token: ' + config.score_ingest_api_auth.token)
       expect(command).toContain('X-Requested-With: XMLHttpRequest')
+      expect(command).toContain('updated_at')
       expect(command).not.toContain('clash_merge_source_auth')
     }
     expect(examples[1]).toContain('"score":0')
+    expect(dialog.textContent).toContain('出口 IP')
+    expect(dialog.textContent).toContain('服务端保存时间')
     expect(dialog.textContent).toContain('expires_at')
     expect(dialog.textContent).toContain('重新应用规则')
     const download = Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.trim() === '下载 Markdown')

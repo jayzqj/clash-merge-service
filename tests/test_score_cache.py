@@ -238,9 +238,10 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         self.assertEqual(self.client.post(endpoint, json={
             "scores": [{"ip": "2001:db8::1", "score": 0}]
         }).status_code, 401)
+        updated_at = self.clock.return_value.isoformat()
         response = self.client.post(endpoint, headers=headers, json={
-            "scores": [{"ip": "2001:0db8::1", "score": 0},
-                       {"ip": "192.0.2.10", "score": 62}]
+            "scores": [{"ip": "2001:0db8::1", "score": 0, "updated_at": updated_at},
+                       {"ip": "192.0.2.10", "score": 62, "updated_at": updated_at}]
         })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["accepted"], 2)
@@ -248,19 +249,19 @@ class ClearCacheTests(Fixture, unittest.TestCase):
             self.assertEqual(cache.fresh_score("2001:db8::1")[0], 0)
             self.assertEqual(cache.fresh_score("192.0.2.10")[0], 62)
         updated = self.client.post(endpoint, headers=headers, json={
-            "scores": [{"ip": "192.0.2.10", "score": 19}]
+            "scores": [{"ip": "192.0.2.10", "score": 19, "updated_at": updated_at}]
         })
         self.assertEqual(updated.status_code, 200)
         duplicate = self.client.post(endpoint, headers=headers, json={
-            "scores": [{"ip": "192.0.2.10", "score": 1},
-                       {"ip": "192.0.2.10", "score": 2}]
+            "scores": [{"ip": "192.0.2.10", "score": 1, "updated_at": updated_at},
+                       {"ip": "192.0.2.10", "score": 2, "updated_at": updated_at}]
         })
         self.assertEqual(duplicate.status_code, 400)
         with closing(ScoreCache(self.root)) as cache:
             self.assertEqual(cache.fresh_score("192.0.2.10")[0], 19)
         self.state.running = True
         self.assertEqual(self.client.post(endpoint, headers=headers, json={
-            "scores": [{"ip": "192.0.2.11", "score": 10}]
+            "scores": [{"ip": "192.0.2.11", "score": 10, "updated_at": updated_at}]
         }).status_code, 409)
 
     def test_external_score_overrides_node_history_and_preserves_reapply_exit(self):
@@ -272,24 +273,26 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         before = load_history(self.cfg)
         response = self.client.post("/api/ippure-scores",
                                     headers={web.SCORE_INGEST_API_HEADER: web._score_ingest_api_token()},
-                                    json={"scores": [{"ip": self.ip, "score": 62}]})
+                                    json={"scores": [{"ip": self.ip, "score": 62,
+                                                       "updated_at": self.clock.return_value.isoformat()}]})
         self.assertEqual(response.status_code, 200, response.text)
         saved = response.json()
         self.assertTrue(saved["saved_only"])
         self.assertEqual(datetime.fromisoformat(saved["expires_at"])
-                         - datetime.fromisoformat(saved["updated_at"]), timedelta(hours=24))
+                         - datetime.fromisoformat(saved["saved_at"]), timedelta(hours=24))
+        self.assertEqual(saved["items"][0]["updated_at"], self.clock.return_value.isoformat())
         self.assertEqual(load_history(self.cfg), before)
         for record in ({"connected": False, "measured": False},
                        {"connected": True, "exit_ip": self.ip, "measured": False}):
             result = apply_history(self.cfg, [proxy], {key: record})[key]
             self.assertEqual(result["score"], 62)
-            self.assertEqual(result["purity_measured_at"], saved["updated_at"])
+            self.assertEqual(result["purity_measured_at"], saved["items"][0]["updated_at"])
             self.assertFalse(result["measured"])
         renamed = dict(proxy, name=f"24% JP {self.ip}")
         published = published_scores(self.cfg, [renamed])[key]
         self.assertEqual(published["score"], 62)
         self.assertEqual(published["exit_ip"], self.ip)
-        self.assertEqual(published["purity_measured_at"], saved["updated_at"])
+        self.assertEqual(published["purity_measured_at"], saved["items"][0]["updated_at"])
         self.assertEqual(published["country"], "JP")
 
     def test_invalid_external_batch_never_writes_partial_scores(self):
@@ -305,14 +308,57 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         for invalid in invalid_items:
             with self.subTest(invalid=invalid):
                 response = self.client.post("/api/ippure-scores", headers=headers, json={
-                    "scores": [{"ip": "192.0.2.10", "score": 0}, invalid]})
+                    "scores": [{"ip": "192.0.2.10", "score": 0,
+                                "updated_at": self.clock.return_value.isoformat()},
+                               {**invalid, "updated_at": self.clock.return_value.isoformat()}]})
                 self.assertEqual(response.status_code, 400)
                 with closing(ScoreCache(self.root)) as cache:
                     self.assertIsNone(cache.fresh_score("192.0.2.10"))
         duplicate = self.client.post("/api/ippure-scores", headers=headers, json={
-            "scores": [{"ip": "2001:db8::1", "score": 1},
-                       {"ip": "2001:0db8::1", "score": 2}]})
+            "scores": [{"ip": "2001:db8::1", "score": 1,
+                        "updated_at": self.clock.return_value.isoformat()},
+                       {"ip": "2001:0db8::1", "score": 2,
+                        "updated_at": self.clock.return_value.isoformat()}]})
         self.assertEqual(duplicate.status_code, 400)
+
+    def test_external_updated_at_controls_each_score_expiry(self):
+        self.stack.enter_context(patch.object(web, "now_cst", self.clock))
+        token = web._score_ingest_api_token()
+        headers = {web.SCORE_INGEST_API_HEADER: token}
+        recent = (self.clock.return_value - timedelta(hours=1)).isoformat()
+        old = (self.clock.return_value - timedelta(hours=23)).isoformat()
+        response = self.client.post("/api/ippure-scores", headers=headers, json={
+            "scores": [
+                {"ip": "192.0.2.20", "score": 4, "updated_at": recent},
+                {"ip": "192.0.2.21", "score": 8, "updated_at": old},
+            ]
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["saved_at"], self.clock.return_value.isoformat())
+        self.assertEqual(body["expires_at"], (self.clock.return_value + timedelta(hours=1)).isoformat())
+        by_ip = {item["ip"]: item for item in body["items"]}
+        self.assertEqual(by_ip["192.0.2.20"]["updated_at"], recent)
+        self.assertEqual(by_ip["192.0.2.21"]["updated_at"], old)
+        with closing(ScoreCache(self.root)) as cache:
+            self.assertEqual(cache._read("192.0.2.20", "score")[2], recent)
+            self.assertEqual(cache._read("192.0.2.21", "score")[2], old)
+
+    def test_external_updated_at_must_be_recent_and_timezone_aware(self):
+        self.stack.enter_context(patch.object(web, "now_cst", self.clock))
+        token = web._score_ingest_api_token()
+        headers = {web.SCORE_INGEST_API_HEADER: token}
+        base = {"ip": "192.0.2.22", "score": 3}
+        for stamp in (
+            self.clock.return_value.replace(tzinfo=None).isoformat(),
+            (self.clock.return_value - timedelta(hours=24)).isoformat(),
+            (self.clock.return_value + timedelta(seconds=1)).isoformat(),
+        ):
+            with self.subTest(stamp=stamp):
+                response = self.client.post("/api/ippure-scores", headers=headers, json={
+                    "scores": [{**base, "updated_at": stamp}]
+                })
+                self.assertEqual(response.status_code, 400)
 
     def test_legacy_scores_use_published_names(self):
         proxies = self.seed()

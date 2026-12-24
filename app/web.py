@@ -28,7 +28,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager, closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -52,7 +52,7 @@ from app.pipeline import ServiceState, load_state, persist_state, reschedule, ru
 from app.fetcher import FetchError, fetch_subscription, make_client
 from app.purity_diagnostics import issue_reasons, issue_summary
 from app.purity_history import change_score_cache, score_page
-from app.schedule import in_execution_window, now_cst
+from app.schedule import CST, in_execution_window, now_cst
 from app.score_cache import CacheConflict, METRICS, ScoreCache, normalized_ip, valid_score
 from app import mcii, review, runtime
 from app.mcii_manager import Manager, ReviewError
@@ -1209,6 +1209,25 @@ class ScoreIngestItem(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     ip: str = Field(min_length=1, max_length=64)
     score: int = Field(ge=0, le=100, strict=True)
+    updated_at: str = Field(min_length=1, max_length=64)
+
+    @field_validator("updated_at")
+    @classmethod
+    def normalize_updated_at(cls, value):
+        stamp = value.strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            raise ValueError("updated_at 必须是带时区的 ISO 8601 时间") from None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("updated_at 必须包含时区")
+        normalized = parsed.astimezone(CST)
+        age = now_cst() - normalized
+        if age < timedelta(0):
+            raise ValueError("updated_at 不能晚于当前时间")
+        if age >= timedelta(hours=24):
+            raise ValueError("updated_at 不能早于 24 小时")
+        return normalized.isoformat()
 
 
 class ScoreIngestBatch(BaseModel):
@@ -1290,12 +1309,15 @@ def api_ingest_ippure_scores(payload: ScoreIngestBatch,
     if state.running or not state.lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="检测结束后才能录入 IPPure 评分")
     try:
-        normalized = [(normalized_ip(item.ip), item.score) for item in payload.scores]
+        normalized = [(normalized_ip(item.ip), item.score, item.updated_at) for item in payload.scores]
         with closing(ScoreCache(_cfg().path.parent)) as cache:
             if cache.failed or cache._db is None:
                 raise HTTPException(status_code=503, detail="IPPure 评分缓存不可用")
-            checked_at = now_cst()
-            stamp = checked_at.isoformat()
+            saved_at = now_cst().isoformat()
+            expires_at = min(
+                datetime.fromisoformat(updated_at) + timedelta(hours=24)
+                for _, _, updated_at in normalized
+            ).isoformat()
             try:
                 with cache._db:
                     cache._db.executemany(
@@ -1305,16 +1327,19 @@ def api_ingest_ippure_scores(payload: ScoreIngestBatch,
                         method=excluded.method, score=excluded.score,
                         country=COALESCE(excluded.country, scores.country),
                         checked_at=excluded.checked_at""",
-                        [(ip, score, stamp) for ip, score in normalized],
+                        [(ip, score, updated_at) for ip, score, updated_at in normalized],
                     )
             except sqlite3.Error as error:
                 log.warning("external IPPure score ingest failed: %s", type(error).__name__)
                 raise HTTPException(status_code=503, detail="IPPure 评分写入失败，请稍后重试") from None
-        return {"ok": True, "accepted": len(normalized), "updated_at": stamp,
-                "expires_at": (checked_at + timedelta(hours=24)).isoformat(),
+        return {"ok": True, "accepted": len(normalized),
+                "saved_at": saved_at, "expires_at": expires_at,
                 "saved_only": True, "run_started": False,
                 "note": "评分已保存，下轮检测或重新应用规则时更新订阅",
-                "items": [{"ip": ip, "score": score} for ip, score in normalized]}
+                "items": [{"ip": ip, "score": score, "updated_at": updated_at,
+                           "expires_at": (datetime.fromisoformat(updated_at)
+                                           + timedelta(hours=24)).isoformat()}
+                          for ip, score, updated_at in normalized]}
     finally:
         state.lock.release()
 

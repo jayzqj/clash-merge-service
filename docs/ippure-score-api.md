@@ -17,23 +17,23 @@ curl --request POST 'https://YOUR_SERVER/api/ippure-scores' \
   --header 'X-IPPure-Ingest-Token: YOUR_TOKEN' \
   --header 'X-Requested-With: XMLHttpRequest' \
   --header 'Content-Type: application/json' \
-  --data '{"scores":[{"ip":"15.164.235.124","score":62}]}'
+  --data '{"scores":[{"ip":"15.164.235.124","score":62,"updated_at":"2026-12-24T20:30:00+08:00"}]}'
 ```
 
 ## 多 IP 批量写入
 
-`scores` 数组支持 1–500 项。每个出口 IP 在单批内必须唯一。IP 支持 IPv4 和 IPv6。评分必须是 0–100 的整数，0 是有效分数。
+`scores` 数组支持 1–500 项。每个出口 IP 在单批内必须唯一。IP 表示节点实际访问外部站点时确认的出口 IP，订阅服务器地址不填在这里。IP 支持 IPv4 和 IPv6。评分必须是 0–100 的整数，0 是有效分数。`updated_at` 是该 IP 评分的真实采集时间，必须是带时区的 ISO 8601 时间，并且距离服务端当前时间小于 24 小时。示例时间需替换为评分实际采集时间。每条记录可以使用不同的 `updated_at`。
 
 ```bash
 curl --request POST 'https://YOUR_SERVER/api/ippure-scores' \
   --header 'X-IPPure-Ingest-Token: YOUR_TOKEN' \
   --header 'X-Requested-With: XMLHttpRequest' \
   --header 'Content-Type: application/json' \
-  --data '{"scores":[{"ip":"15.164.235.124","score":62},{"ip":"112.118.155.113","score":0}]}'
+  --data '{"scores":[{"ip":"15.164.235.124","score":62,"updated_at":"2026-12-24T20:30:00+08:00"},{"ip":"112.118.155.113","score":0,"updated_at":"2026-12-24T20:35:00+08:00"}]}'
 ```
 
-成功时返回 `200`，并给出接受数量 `accepted`、录入时间 `updated_at` 和到期时间 `expires_at`。所有项目在同一数据库事务中写入 IPPure 精确出口评分缓存，有效期从录入时间起算 24 小时。再次提交同一出口会更新其评分和有效期。
+成功时返回 `200`，并给出接受数量 `accepted`、服务端保存时间 `saved_at`、批次最早到期时间 `expires_at` 和每条记录的 `updated_at`、`expires_at`。所有项目在同一数据库事务中写入 IPPure 精确出口评分缓存，有效期从各自 `updated_at` 起算 24 小时。再次提交同一出口会更新其评分和有效期。
 
-响应中的 `saved_only=true` 表示评分已持久化。下轮检测会优先使用该评分。需要更新当前订阅时，可在运行概览点击「重新应用规则」，或以管理员认证调用 `POST /api/reapply`。这次更新完成后，同一出口 IP 的节点名称和纯净优选分组会采用新分数。
+响应中的 `saved_only=true` 表示评分已持久化。下轮检测会优先使用该评分。需要更新当前订阅时，可在运行概览点击「重新应用规则」，或以管理员认证调用 `POST /api/reapply`。这次更新完成后，同一出口 IP 的节点名称和纯净优选分组会采用新分数。`ip` 必须是节点从外部站点观测到的实际出口 IP，与该评分的检测出口一致。
 
 检测运行期间返回 `409`。参数错误、重复 IP 或超出批量上限返回 `400`。Token 无效返回 `401`。缺少 `X-Requested-With` 请求头返回 `403`。评分缓存不可用时返回 `503`。

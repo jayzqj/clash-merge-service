@@ -12,18 +12,21 @@ const downloadReady = computed(() => scoreReady.value && (props.scoresOnly || re
 const origin = location.origin
 const scoreToken = computed(() => scoreReady.value ? props.config.score_ingest_api_auth.token : 'IPPURE_INGEST_TOKEN')
 const scoreHeader = computed(() => props.config.score_ingest_api_auth?.header_name || 'X-IPPure-Ingest-Token')
+const exampleUpdatedAt = new Date().toISOString()
 const scoreApiNotes = [
   '服务地址 ' + location.origin + '/api/ippure-scores，使用 X-IPPure-Ingest-Token 独立凭据。管理员页面通过 GET /api/config 提供该 Token。',
-  'scores 是 1–500 项的数组。每项包含 ip 和 score。IP 必须是有效 IPv4 或 IPv6。score 必须是 0–100 的整数，0 是有效评分。单批不能包含重复 IP。',
-  '成功结果写入 IPPure 精确出口评分缓存，有效期从写入时起 24 小时。再次录入相同 IP 会更新评分和有效期。检测执行中返回 409。',
-  '成功响应包含 accepted、updated_at 和 expires_at。录入后下轮检测使用新评分，也可在运行概览点击「重新应用规则」更新当前订阅。',
+  'scores 是 1–500 项的数组。每项包含 ip、score 和 updated_at。ip 是节点实际访问外部站点时确认的出口 IP，不是订阅服务器地址。IP 必须是有效 IPv4 或 IPv6。',
+  'score 必须是 0–100 的整数，0 是有效评分。updated_at 必须是带时区的 ISO 8601 时间，并且距离当前时间小于 24 小时。单批不能包含重复 IP。',
+  '成功结果写入 IPPure 精确出口评分缓存，有效期从每条记录的 updated_at 起算 24 小时。再次录入相同 IP 会更新评分和有效期。检测执行中返回 409。',
+  '成功响应用 saved_at 表示服务端保存时间，用 expires_at 表示批次最早到期时间。每条记录分别返回 updated_at 和 expires_at。录入后下轮检测使用新评分，也可在运行概览点击「重新应用规则」更新当前订阅。',
   '所有请求都必须包含 X-Requested-With: XMLHttpRequest 和 Content-Type: application/json。'
 ]
 const scoreApiErrors = '400 请求结构、IP、分数、重复 IP 或批量数量无效。401 缺少或无效的独立 Token。403 缺少 X-Requested-With 请求头。409 检测执行中。503 服务端评分缓存不可用。'
 const scoreExamples = computed(() => [
-  { name: '单 IP 录入', data: { scores: [{ ip: '15.164.235.124', score: 62 }] } },
+  { name: '单 IP 录入', data: { scores: [{ ip: '15.164.235.124', score: 62, updated_at: exampleUpdatedAt }] } },
   { name: '多 IP 批量录入', data: { scores: [
-    { ip: '15.164.235.124', score: 62 }, { ip: '112.118.155.113', score: 0 }
+    { ip: '15.164.235.124', score: 62, updated_at: exampleUpdatedAt },
+    { ip: '112.118.155.113', score: 0, updated_at: exampleUpdatedAt }
   ] } }
 ].map(example => ({ ...example, command: [
   `curl --request POST '${origin}/api/ippure-scores'`,
