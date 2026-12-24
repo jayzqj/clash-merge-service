@@ -77,6 +77,16 @@ class OutputPathTests(LinuxFixture, unittest.TestCase):
 
 
 class TokenTests(unittest.TestCase):
+    def test_score_ingest_token_is_persistent_and_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = runtime.ensure_score_ingest_api_token(directory)
+            self.assertTrue(runtime.valid_token(first))
+            self.assertEqual(runtime.ensure_score_ingest_api_token(directory), first)
+            self.assertNotEqual(first, runtime.ensure_subscription_api_token(directory))
+            if os.name != "nt":
+                mode = (Path(directory) / runtime.SCORE_INGEST_API_TOKEN_FILE).stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+
     def test_token_created_once_with_private_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             first = runtime.ensure_subscription_token(directory)

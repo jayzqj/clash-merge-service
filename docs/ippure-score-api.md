@@ -1,0 +1,35 @@
+# IPPure 评分录入 API
+
+## 鉴权
+
+服务首次启动时生成独立的 256 位 API Token，保存在配置目录的 `ippure-ingest-api.token`，文件权限为 `0600`。Linux 生产路径为 `/var/lib/clash-merge/ippure-ingest-api.token`。管理员认证后可从 `GET /api/config` 的 `score_ingest_api_auth.token` 读取 Token。删除凭据文件并重启服务会生成新 Token，原 Token 随即失效。
+
+每个写入请求同时携带 `X-IPPure-Ingest-Token` 和 `X-Requested-With: XMLHttpRequest` 请求头。
+
+## 单 IP 写入
+
+`POST /api/ippure-scores`
+
+```bash
+curl --request POST 'https://YOUR_SERVER/api/ippure-scores' \
+  --header 'X-IPPure-Ingest-Token: YOUR_TOKEN' \
+  --header 'X-Requested-With: XMLHttpRequest' \
+  --header 'Content-Type: application/json' \
+  --data '{"scores":[{"ip":"15.164.235.124","score":62}]}'
+```
+
+## 多 IP 批量写入
+
+`scores` 数组支持 1–500 项。每个出口 IP 在单批内必须唯一。IP 支持 IPv4 和 IPv6。评分必须是 0–100 的整数，0 是有效分数。
+
+```bash
+curl --request POST 'https://YOUR_SERVER/api/ippure-scores' \
+  --header 'X-IPPure-Ingest-Token: YOUR_TOKEN' \
+  --header 'X-Requested-With: XMLHttpRequest' \
+  --header 'Content-Type: application/json' \
+  --data '{"scores":[{"ip":"15.164.235.124","score":62},{"ip":"112.118.155.113","score":0}]}'
+```
+
+成功时返回 `200`，并给出接受数量和录入时间。所有项目在同一数据库事务中写入 IPPure 精确出口评分缓存，有效期从录入时间起算 24 小时。再次提交同一出口会更新其评分和有效期。
+
+检测运行期间返回 `409`。参数错误、重复 IP 或超出批量上限返回 `400`。Token 无效返回 `401`。评分缓存不可用时返回 `503`。

@@ -7,10 +7,32 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 const props = defineProps<{ config: Config }>()
 defineEmits<{ close: [] }>()
 const ready = computed(() => /^[A-Za-z0-9_-]{32,128}$/.test(props.config.subscription_api_auth?.cookie_value || ''))
+const scoreReady = computed(() => /^[A-Za-z0-9_-]{32,128}$/.test(props.config.score_ingest_api_auth?.token || ''))
 const origin = location.origin
+const scoreToken = computed(() => scoreReady.value ? props.config.score_ingest_api_auth.token : 'IPPURE_INGEST_TOKEN')
+const scoreHeader = computed(() => props.config.score_ingest_api_auth?.header_name || 'X-IPPure-Ingest-Token')
+const scoreApiNotes = [
+  '服务地址 ' + location.origin + '/api/ippure-scores，使用 X-IPPure-Ingest-Token 独立凭据。管理员页面通过 GET /api/config 提供该 Token。',
+  'scores 是 1–500 项的数组。每项包含 ip 和 score。IP 必须是有效 IPv4 或 IPv6。score 必须是 0–100 的整数，0 是有效评分。单批不能包含重复 IP。',
+  '成功结果写入 IPPure 精确出口评分缓存，有效期从写入时起 24 小时。再次录入相同 IP 会更新评分和有效期。检测执行中返回 409。',
+  '所有请求都必须包含 X-Requested-With: XMLHttpRequest 和 Content-Type: application/json。'
+]
+const scoreApiErrors = '400 请求结构、IP、分数、重复 IP 或批量数量无效。401 缺少或无效的独立 Token。409 检测执行中。503 服务端评分缓存不可用。'
+const scoreExamples = computed(() => [
+  { name: '单 IP 录入', data: { scores: [{ ip: '15.164.235.124', score: 62 }] } },
+  { name: '多 IP 批量录入', data: { scores: [
+    { ip: '15.164.235.124', score: 62 }, { ip: '112.118.155.113', score: 0 }
+  ] } }
+].map(example => ({ ...example, command: [
+  'curl --request POST ' + String.fromCharCode(39) + origin + '/api/ippure-scores' + String.fromCharCode(39),
+  '  --header ' + String.fromCharCode(39) + scoreHeader.value + ': ' + scoreToken.value + String.fromCharCode(39),
+  "  --header 'X-Requested-With: XMLHttpRequest'",
+  "  --header 'Content-Type: application/json'",
+  '  --data ' + String.fromCharCode(39) + JSON.stringify(example.data) + String.fromCharCode(39)
+].join(' ' + String.fromCharCode(92) + String.fromCharCode(10)) })))
 const intro = computed(() => [
   `服务地址 ${origin}。`,
-  '两个接口均使用固定 Cookie 鉴权，无需 HTTP Basic。示例和下载文档包含当前凭据，请妥善保管。重启服务后凭据仍然有效。',
+  '订阅源新增和删除使用固定 Cookie。下方 IPPure 评分录入接口使用独立 Token。示例和下载文档包含当前凭据，请妥善保管。重启服务后凭据仍然有效。',
   '请求必须包含 Content-Type: application/json 和 X-Requested-With: XMLHttpRequest。错误信息由 detail 或 errors 返回。',
   '来源内容决定唯一性。忽略首尾空白和本地配置的 JSON 字段顺序，保留订阅路径、查询参数及令牌。名称和启用状态不影响判重。'
 ])
@@ -49,7 +71,11 @@ function download() {
   const text = ['# 订阅源接口文档', ...intro.value, ...examples.value.flatMap(example => [
     `## ${example.name} · ${example.method} /api/subscriptions`, ...example.notes,
     '```bash\n' + example.command + '\n```', '```json\n' + example.reply + '\n```'
-  ]), '## 错误响应', errors].join('\n\n')
+  ]), '# IPPure 评分录入 API', ...scoreApiNotes,
+  ...scoreExamples.value.flatMap(example => [
+    '## ' + example.name + ' · POST /api/ippure-scores',
+    '```bash\n' + example.command + '\n```'
+  ]), '## 评分录入错误响应', scoreApiErrors, '## 错误响应', errors].join('\n\n')
   const link = document.createElement('a')
   link.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }))
   link.download = 'subscription-api.md'
@@ -70,11 +96,21 @@ function download() {
         <pre class="code">{{ example.command }}</pre>
         <details><summary>成功响应示例</summary><pre class="code">{{ example.reply }}</pre></details>
       </template>
+      <h3>IPPure 评分录入 API</h3>
+      <p v-for="note in scoreApiNotes" :key="note">{{ note }}</p>
+      <template v-for="example in scoreExamples" :key="example.name">
+        <div class="split">
+          <h3>{{ example.name }} · POST /api/ippure-scores</h3>
+          <button class="text-link" :disabled="!scoreReady" @click="copyText(example.command)">复制{{ example.name }}示例</button>
+        </div>
+        <pre class="code">{{ example.command }}</pre>
+      </template>
+      <p>{{ scoreApiErrors }}</p>
       <h3>错误响应</h3><p>{{ errors }}</p>
     </div>
     <template #footer>
       <button class="btn btn-secondary" @click="$emit('close')">关闭</button>
-      <button class="btn btn-primary" :disabled="!ready" @click="download">下载 Markdown</button>
+      <button class="btn btn-primary" :disabled="!ready || !scoreReady" @click="download">下载 Markdown</button>
     </template>
   </BaseDialog>
 </template>

@@ -27,7 +27,7 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -52,7 +52,7 @@ from app.fetcher import FetchError, fetch_subscription, make_client
 from app.purity_diagnostics import issue_reasons, issue_summary
 from app.purity_history import change_score_cache, score_page
 from app.schedule import in_execution_window, now_cst
-from app.score_cache import CacheConflict, METRICS, normalized_ip, valid_score
+from app.score_cache import CacheConflict, METRICS, ScoreCache, normalized_ip, valid_score
 from app import mcii, review, runtime
 from app.mcii_manager import Manager, ReviewError
 from app.node_links import import_source, import_sources, is_node_source, normalize_links, source_identity, MAX_SOURCE_LENGTH, PROTOCOLS
@@ -61,6 +61,7 @@ log = logging.getLogger(__name__)
 security = HTTPBasic(auto_error=False)
 ADMIN_USER = os.environ.get("ADMIN_USER", "jayzqj")
 SUBSCRIPTION_API_COOKIE = "clash_merge_source_auth"
+SCORE_INGEST_API_HEADER = "X-IPPure-Ingest-Token"
 SSO_COOKIE = "__Host-clash-admin"
 CHECKIN = "https://autocheckin.9527653.xyz"
 
@@ -363,6 +364,21 @@ def _check_subscription_api_auth(request: Request) -> str:
     return "subscription-api"
 
 
+def _score_ingest_api_token() -> str:
+    try:
+        return runtime.ensure_score_ingest_api_token(_cfg().path.parent)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=503, detail="评分录入 API 凭据不可用") from None
+
+
+def _check_score_ingest_api_auth(request: Request) -> str:
+    supplied = request.headers.get(SCORE_INGEST_API_HEADER, "")
+    expected = _score_ingest_api_token()
+    if not runtime.valid_token(supplied) or not secrets.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="缺少或无效的评分录入 Token")
+    return "ippure-ingest-api"
+
+
 def _set_subscription_api_cookie(response, request: Request, token: str) -> None:
     response.headers["Cache-Control"] = "no-store"
     if _shared_login() and SSO_COOKIE in request.cookies:
@@ -523,6 +539,10 @@ async def api_get_config(request: Request, summary: bool = False, _user: str = D
     view["v2rayn_subscription_url"] = runtime.subscription_url("v2rayn")
     token = _subscription_api_token()
     view["subscription_api_auth"] = {"cookie_name": SUBSCRIPTION_API_COOKIE, "cookie_value": token}
+    view["score_ingest_api_auth"] = {
+        "header_name": SCORE_INGEST_API_HEADER,
+        "token": _score_ingest_api_token(),
+    }
     response = JSONResponse(view)
     _set_subscription_api_cookie(response, request, token)
     return response
@@ -1183,6 +1203,30 @@ class ScoreEntry(BaseModel):
     ig_score: int | None = None
 
 
+class ScoreIngestItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ip: str = Field(min_length=1, max_length=64)
+    score: int = Field(ge=0, le=100, strict=True)
+
+
+class ScoreIngestBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scores: list[ScoreIngestItem] = Field(min_length=1, max_length=500)
+
+    @field_validator("scores")
+    @classmethod
+    def unique_ips(cls, value):
+        seen = set()
+        for item in value:
+            ip = normalized_ip(item.ip)
+            if not ip:
+                raise ValueError("每个 ip 都必须是有效的 IPv4 或 IPv6 地址")
+            if ip in seen:
+                raise ValueError(f"评分列表包含重复出口 IP {ip}")
+            seen.add(ip)
+        return value
+
+
 class DynamicClear(BaseModel):
     scope: Literal['node', 'all']
     id: str | None = Field(None, pattern='^[a-f0-9]{64}$')
@@ -1235,6 +1279,38 @@ def api_save_score(payload: ScoreEntry, request: Request, _user: str = Depends(_
     if any(value is not None and not valid_score(key, value) for key, value in scores.items()):
         raise HTTPException(400, "纯净度和 CF 需为 0–100 的整数，IG 需为 1–99 的整数")
     return _change_scores(ip, scores, request.method == "POST")
+
+
+@app.post("/api/ippure-scores")
+def api_ingest_ippure_scores(payload: ScoreIngestBatch,
+                             _user: str = Depends(_check_score_ingest_api_auth)):
+    state = _state()
+    if state.running or not state.lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="检测结束后才能录入 IPPure 评分")
+    try:
+        normalized = [(normalized_ip(item.ip), item.score) for item in payload.scores]
+        with closing(ScoreCache(_cfg().path.parent)) as cache:
+            if cache.failed or cache._db is None:
+                raise HTTPException(status_code=503, detail="IPPure 评分缓存不可用")
+            stamp = now_cst().isoformat()
+            try:
+                with cache._db:
+                    cache._db.executemany(
+                        """INSERT INTO scores (ip, metric, method, score, country, checked_at)
+                        VALUES (?, 'score', 'fraud-v1', ?, NULL, ?)
+                        ON CONFLICT(ip, metric) DO UPDATE SET
+                        method=excluded.method, score=excluded.score,
+                        country=COALESCE(excluded.country, scores.country),
+                        checked_at=excluded.checked_at""",
+                        [(ip, score, stamp) for ip, score in normalized],
+                    )
+            except sqlite3.Error as error:
+                log.warning("external IPPure score ingest failed: %s", type(error).__name__)
+                raise HTTPException(status_code=503, detail="IPPure 评分写入失败，请稍后重试") from None
+        return {"ok": True, "accepted": len(normalized), "updated_at": stamp,
+                "items": [{"ip": ip, "score": score} for ip, score in normalized]}
+    finally:
+        state.lock.release()
 
 
 @app.post("/api/score-cache/clear")

@@ -12,6 +12,7 @@ export function fixture(): Config {
     subscription_url: 'https://example.org/subscription/very-private/jay_filtered.yaml',
     v2rayn_subscription_url: '',
     subscription_api_auth: { cookie_name: 'clash_merge_source_auth', cookie_value: 'a'.repeat(43) },
+    score_ingest_api_auth: { header_name: 'X-IPPure-Ingest-Token', token: 'b'.repeat(43) },
     check_front: { configured: false },
     check_front_enabled: false,
     front_scope: 'all',

@@ -225,6 +225,44 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         apply_history(self.cfg, proxies, records)
         return proxies
 
+    def test_external_ippure_score_ingest_accepts_single_and_batch_and_checks_auth(self):
+        self.stack.enter_context(patch.object(web, "now_cst", self.clock))
+        token = web._score_ingest_api_token()
+        config = self.client.get("/api/config")
+        self.assertEqual(config.status_code, 200)
+        self.assertEqual(config.json()["score_ingest_api_auth"], {
+            "header_name": web.SCORE_INGEST_API_HEADER, "token": token
+        })
+        endpoint = "/api/ippure-scores"
+        headers = {web.SCORE_INGEST_API_HEADER: token}
+        self.assertEqual(self.client.post(endpoint, json={
+            "scores": [{"ip": "2001:db8::1", "score": 0}]
+        }).status_code, 401)
+        response = self.client.post(endpoint, headers=headers, json={
+            "scores": [{"ip": "2001:0db8::1", "score": 0},
+                       {"ip": "192.0.2.10", "score": 62}]
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["accepted"], 2)
+        with closing(ScoreCache(self.root)) as cache:
+            self.assertEqual(cache.fresh_score("2001:db8::1")[0], 0)
+            self.assertEqual(cache.fresh_score("192.0.2.10")[0], 62)
+        updated = self.client.post(endpoint, headers=headers, json={
+            "scores": [{"ip": "192.0.2.10", "score": 19}]
+        })
+        self.assertEqual(updated.status_code, 200)
+        duplicate = self.client.post(endpoint, headers=headers, json={
+            "scores": [{"ip": "192.0.2.10", "score": 1},
+                       {"ip": "192.0.2.10", "score": 2}]
+        })
+        self.assertEqual(duplicate.status_code, 400)
+        with closing(ScoreCache(self.root)) as cache:
+            self.assertEqual(cache.fresh_score("192.0.2.10")[0], 19)
+        self.state.running = True
+        self.assertEqual(self.client.post(endpoint, headers=headers, json={
+            "scores": [{"ip": "192.0.2.11", "score": 10}]
+        }).status_code, 409)
+
     def test_legacy_scores_use_published_names(self):
         proxies = self.seed()
         history = load_history(self.cfg)

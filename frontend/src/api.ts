@@ -14,6 +14,7 @@ export interface Config {
   subscription_url: string
   v2rayn_subscription_url: string
   subscription_api_auth: { cookie_name: string; cookie_value: string }
+  score_ingest_api_auth: { header_name: string; token: string }
   check_front: { configured: boolean; name?: string; type?: string; server?: string; port?: number }
   check_front_enabled: boolean
   connectivity_enabled: boolean

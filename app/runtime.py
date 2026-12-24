@@ -10,6 +10,7 @@ from pathlib import Path
 
 TOKEN_FILE = "subscription.token"
 SUBSCRIPTION_API_TOKEN_FILE = "subscription-api.token"
+SCORE_INGEST_API_TOKEN_FILE = "ippure-ingest-api.token"
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,128}")
 
 
@@ -40,6 +41,11 @@ def ensure_subscription_token(directory) -> str:
 def ensure_subscription_api_token(directory) -> str:
     """A separate, persistent 256-bit credential for source add/delete cookies."""
     return _ensure_token(directory, SUBSCRIPTION_API_TOKEN_FILE)
+
+
+def ensure_score_ingest_api_token(directory) -> str:
+    """A separate persistent 256-bit credential for external score ingestion."""
+    return _ensure_token(directory, SCORE_INGEST_API_TOKEN_FILE)
 
 
 def _ensure_token(directory, filename) -> str:
