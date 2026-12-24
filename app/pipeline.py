@@ -84,7 +84,7 @@ from app.score_cache import cache_counts
 from app.processes import run_process, STOPPING
 from app.runtime import subscription_url
 from app.progress import RunCancelled, RunProgress
-from app.output_names import append_ipv4_names
+from app.output_names import append_ipv4_names, show_risk_score, subscription_document, subscription_names
 
 log = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
@@ -450,7 +450,9 @@ async def _write_output(cfg: Config, doc: dict) -> None:
             timeout=120, env={**os.environ, "GOMEMLIMIT": "128MiB", "GOGC": "50"})
 
     try:
-        tmp.write_text(dump_mihomo(doc, width=100000), encoding="utf-8")
+        # Validate exactly the names and references seen by subscription clients.
+        client_doc = subscription_document(doc, show_risk_score(cfg))
+        tmp.write_text(dump_mihomo(client_doc, width=100000), encoding="utf-8")
         try:
             res = await asyncio.to_thread(_validate)
         except FileNotFoundError:
@@ -469,6 +471,8 @@ async def _write_output(cfg: Config, doc: dict) -> None:
             log.info("pipeline: mihomo -t passed for new output")
         if STOPPING.is_set():
             raise FetchError("write", "application is shutting down; output preserved")
+        # Reapply needs the original matching keywords and chain labels.
+        tmp.write_text(dump_mihomo(doc, width=100000), encoding="utf-8")
         try:
             os.replace(tmp, out_path)
         except OSError:
@@ -613,11 +617,12 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         report["finished_at"] = _now_cst()
         publish_ver = _publish_version(out_path)
         groups_by_name = _assigned_groups_by_name(doc)
+        client_names = subscription_names(doc, show_risk_score(cfg))
         for p in doc.get("proxies", []):
             key = dedup_key(p)
             front_key = pinned.get(key)
             recorder.record_winner(
-                p, records.get(key, {}),
+                dict(p, name=client_names[p["name"]]), records.get(key, {}),
                 assigned_groups=groups_by_name.get(str(p.get("name", "")), []),
                 front_config_id=hashlib.sha256(front_key.encode()).hexdigest() if front_key else None,
             )
@@ -1142,6 +1147,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
             report["output_path"] = str(Path(cfg.output_path))
             publish_ver = _publish_version(Path(cfg.output_path))
             groups_by_name = _assigned_groups_by_name(doc)
+            client_names = subscription_names(doc, show_risk_score(cfg))
             for p in doc.get("proxies", []):
                 pk = dedup_key(p)
                 pcid = config_id(p)
@@ -1149,7 +1155,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 fk = rec.get("front_key")
                 front_cid = hashlib.sha256(fk.encode("utf-8")).hexdigest() if isinstance(fk, str) and fk else None
                 recorder.record_winner(
-                    p, rec,
+                    dict(p, name=client_names[p["name"]]), rec,
                     assigned_groups=groups_by_name.get(str(p.get("name", "")), []),
                     tie_meta=exit_decisions.get(pcid),
                     front_config_id=front_cid,

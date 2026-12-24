@@ -28,6 +28,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -44,6 +45,8 @@ from app.config import Config, MAX_SKIP_KEYWORDS
 from app.api_nodes import create_nodes_router
 from app.fixed_exit import BACKUP_SITES, CN_SITES, IPV6_SITES, SITES, ExitHistory, ipinfo_token
 from app.names import CC_TO_CN
+from app.mihomo_yaml import dump_mihomo
+from app.output_names import show_risk_score, subscription_document
 from app.pipeline import ServiceState, load_state, persist_state, reschedule, run_pipeline, scheduler_loop
 from app.fetcher import FetchError, fetch_subscription, make_client
 from app.purity_diagnostics import issue_reasons, issue_summary
@@ -585,23 +588,37 @@ def download_review(token: str):
     return Response(content, media_type='application/yaml', headers={'Cache-Control': 'no-store'})
 
 
-@app.get("/subscription/{token}/jay_filtered.yaml")
-async def subscription(token: str):
+@lru_cache(maxsize=1)
+def _subscription_yaml(raw: bytes, show_score: bool) -> bytes:
+    doc = yaml.load(raw, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    if not isinstance(doc, dict) or not isinstance(doc.get("proxies"), list):
+        raise ValueError("invalid published document")
+    if not doc["proxies"]:
+        return raw
+    return dump_mihomo(subscription_document(doc, show_score), width=100000).encode("utf-8")
+
+
+def _client_subscription(token: str) -> bytes:
     output = _subscription_output(token)
-    return FileResponse(output, media_type="application/yaml",
-                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-                                 "X-Content-Type-Options": "nosniff"})
+    try:
+        return _subscription_yaml(output.read_bytes(), show_risk_score(_cfg()))
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        raise HTTPException(status_code=503, detail="无法读取已发布订阅", headers={"Cache-Control": "no-store"}) from None
+
+
+@app.get("/subscription/{token}/jay_filtered.yaml")
+def subscription(token: str):
+    return Response(_client_subscription(token), media_type="application/yaml",
+                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                             "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/subscription/{token}/jay_filtered.txt")
 def v2rayn_subscription(token: str):
     from app.v2rayn import export_subscription
 
-    output = _subscription_output(token)
     try:
-        doc = yaml.safe_load(output.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict) or not isinstance(doc.get("proxies"), list):
-            raise ValueError("invalid published document")
+        doc = yaml.load(_client_subscription(token), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         content, count, skipped = export_subscription(doc)
     except (OSError, ValueError, yaml.YAMLError):
         raise HTTPException(status_code=503, detail="无法读取已发布订阅", headers={"Cache-Control": "no-store"}) from None

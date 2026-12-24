@@ -4,17 +4,80 @@ import ipaddress
 import logging
 import re
 import socket
+from collections import Counter
 from app.fetcher import FetchError
 from app.fixed_exit import public_ip
 from app.merge import dedup_key, expected_ip
 from app.dialer import DEFAULT_BACKEND_KEYWORDS
 from app.groups import front_usage
-from app.names import EXIT_MARKER_RX, SCORE_PREFIX, mark_rotation, strip_front_marker
+from app.names import (CC_TO_CN, EXIT_MARKER_RX, FRONT_MARKER_RX, SCORE_PREFIX,
+                       UNKNOWN_EXIT, country_from_name, flag_for_cc, has_country_flag,
+                       mark_rotation, parse_score, strip_front_marker)
 
 log = logging.getLogger(__name__)
 
 # mihomo built-in outbounds; a proxy must not take one of these names.
 BUILTIN_OUTBOUNDS = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
+
+
+def show_risk_score(cfg):
+    return cfg.data.get("purity_enabled", True) and cfg.purity_attr_mode != "exit_only"
+
+
+def subscription_names(doc, show_score):
+    """Number all nodes before protocol filtering so both clients share the same IDs."""
+    used = BUILTIN_OUTBOUNDS | {g["name"] for g in doc.get("proxy-groups", [])}
+    counts = Counter()
+    mapping = {}
+    for proxy in doc["proxies"]:
+        old = proxy["name"]
+        code = country_from_name(old) if has_country_flag(old) else None
+        region = f"{flag_for_cc(code)} {CC_TO_CN.get(code, code)}" if code else UNKNOWN_EXIT
+        score = parse_score(old)
+        prefix = ""
+        if show_score:
+            prefix = f"{score}% " if score is not None else "?% "
+        tail = old.rsplit(" ", 1)[-1]
+        try:
+            ipaddress.ip_address(tail)
+        except ValueError:
+            tail = ""
+        rotation = EXIT_MARKER_RX.search(old)
+        icons = []
+        if FRONT_MARKER_RX.search(old):
+            icons.append("🚪")
+        if rotation:
+            icons.append(rotation.group().strip())
+        if not tail:
+            icons.append("❓")
+        suffix = " ".join([*icons, tail]).strip()
+        while True:
+            counts[region] += 1
+            name = f"{prefix}{region}{counts[region]:02d} {suffix}".rstrip()
+            if name not in used:
+                break
+        mapping[old] = name
+        used.add(name)
+    return mapping
+
+
+def subscription_document(doc, show_score):
+    """Keep source keywords in the private document used to reapply ini filters."""
+    mapping = subscription_names(doc, show_score)
+    result = dict(doc, proxies=[dict(p, name=mapping[p["name"]]) for p in doc["proxies"]])
+    if "proxy-groups" in doc:
+        result["proxy-groups"] = [dict(group) for group in doc["proxy-groups"]]
+    _rename_references(result, mapping)
+    return result
+
+
+def _rename_references(doc, mapping):
+    for proxy in doc["proxies"]:
+        if proxy.get("dialer-proxy") in mapping:
+            proxy["dialer-proxy"] = mapping[proxy["dialer-proxy"]]
+    for group in doc.get("proxy-groups", []):
+        if "proxies" in group:
+            group["proxies"] = [mapping.get(name, name) for name in group["proxies"]]
 
 
 def ipv4(value):
@@ -99,12 +162,7 @@ async def append_ipv4_names(doc, records, *, backend_keywords=DEFAULT_BACKEND_KE
         else:
             mapping[old] = name
         p["name"] = name
-    for p in nodes:
-        if p.get("dialer-proxy") in mapping:
-            p["dialer-proxy"] = mapping[p["dialer-proxy"]]
-    for group in doc.get("proxy-groups", []):
-        if "proxies" in group:
-            group["proxies"] = [mapping.get(name, name) for name in group["proxies"]]
+    _rename_references(doc, mapping)
     return {"ipv4_named": sum(bool(ip and ':' not in ip) for ip in addresses),
             "ipv6_named": sum(bool(ip and ':' in ip) for ip in addresses),
             "ipv4_unavailable": sum(ip is None for ip in addresses),

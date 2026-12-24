@@ -219,16 +219,37 @@ class SubscriptionTests(unittest.TestCase):
         return path
 
     def test_download_uses_current_publication(self):
-        self.publish([node(), node(**{"dialer-proxy": "front"})])
+        self.publish([node(), node(name="fronted", **{"dialer-proxy": "front"})])
         response = self.client.get(self.path)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["cache-control"], "no-store")
         self.assertTrue(response.headers["content-type"].startswith("text/plain"))
         self.assertEqual(response.headers["x-subscription-nodes"], "1")
         self.assertEqual(response.headers["x-subscription-skipped"], "1")
-        self.assertEqual(base64.b64decode(response.content).decode(), share_link(node()))
-        self.publish([node(name="updated")])
-        self.assertIn("#updated", base64.b64decode(self.client.get(self.path).content).decode())
+        self.assertEqual(base64.b64decode(response.content).decode(), share_link(node(name="?% 🇯🇵 日本01 ❓")))
+        self.publish([node(name="3% 🇹🇼 台湾 ⚠️ 频道 192.0.2.1")])
+        self.assertEqual(base64.b64decode(self.client.get(self.path).content).decode(),
+                         share_link(node(name="3% 🇹🇼 台湾01 ⚠️ 192.0.2.1")))
+
+    def test_client_names_preserve_chain_and_group_references(self):
+        front = "0% 【本轮前置-1】 🇺🇸 美国 线路 192.0.2.1"
+        back = "2% 🇺🇸 美国 静态31 192.0.2.2"
+        other = "3% 🇯🇵 日本 🔄 @channel 2001:db8::1"
+        nodes = [node(name=front), node(name=back, **{"dialer-proxy": front}), node(name=other)]
+        group = {"name": "🎯 纯净优选", "type": "select", "proxies": [other, back, "DIRECT"]}
+        path = self.publish(nodes)
+        original = yaml.safe_dump({"proxies": nodes, "proxy-groups": [group]}, allow_unicode=True)
+        path.write_text(original, encoding="utf-8")
+        doc = yaml.safe_load(self.client.get(self.path.replace(".txt", ".yaml")).content)
+        names = [p["name"] for p in doc["proxies"]]
+        self.assertEqual(names, ["0% 🇺🇸 美国01 🚪 192.0.2.1", "2% 🇺🇸 美国02 192.0.2.2",
+                                 "3% 🇯🇵 日本01 🔄 2001:db8::1"])
+        self.assertEqual(doc["proxies"][1]["dialer-proxy"], names[0])
+        self.assertEqual(doc["proxy-groups"][0]["proxies"], [names[2], names[1], "DIRECT"])
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.cfg.data["purity_enabled"] = False
+        hidden = yaml.safe_load(self.client.get(self.path.replace(".txt", ".yaml")).content)
+        self.assertEqual(hidden["proxies"][1]["name"], "🇺🇸 美国02 192.0.2.2")
 
     def test_token_missing_file_and_path_confinement(self):
         self.assertEqual(self.client.get(self.path).status_code, 404)
