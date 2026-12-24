@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -277,7 +278,9 @@ class ClearCacheTests(Fixture, unittest.TestCase):
                                                        "updated_at": self.clock.return_value.isoformat()}]})
         self.assertEqual(response.status_code, 200, response.text)
         saved = response.json()
+        self.assertFalse(saved["subscription_updated"])
         self.assertTrue(saved["saved_only"])
+        self.assertTrue(saved["refresh_on_subscription_pull"])
         self.assertEqual(datetime.fromisoformat(saved["expires_at"])
                          - datetime.fromisoformat(saved["saved_at"]), timedelta(hours=24))
         self.assertEqual(saved["items"][0]["updated_at"], self.clock.return_value.isoformat())
@@ -294,6 +297,37 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         self.assertEqual(published["exit_ip"], self.ip)
         self.assertEqual(published["purity_measured_at"], saved["items"][0]["updated_at"])
         self.assertEqual(published["country"], "JP")
+
+    def test_published_subscription_pull_refreshes_scores_once_after_ingest(self):
+        self.stack.enter_context(patch.object(web, "now_cst", self.clock))
+        token = "A" * 43
+        self.stack.enter_context(patch.dict(os.environ, {"CLASH_MERGE_SUB_TOKEN": token}))
+        proxy = node(name=f"24% 🇯🇵 日本01 {self.ip}")
+        output = Path(self.cfg.output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(yaml.safe_dump({"proxies": [proxy], "proxy-groups": []}), encoding="utf-8")
+        response = self.client.post("/api/ippure-scores",
+                                    headers={web.SCORE_INGEST_API_HEADER: web._score_ingest_api_token()},
+                                    json={"scores": [{"ip": self.ip, "score": 62,
+                                                       "updated_at": self.clock.return_value.isoformat()}]})
+        self.assertTrue(response.json()["saved_only"])
+        self.assertFalse(self.state.running)
+        self.state.running = True
+        blocked = self.client.get(f"/subscription/{token}/jay_filtered.yaml")
+        self.assertEqual(blocked.status_code, 503)
+        self.state.running = False
+        minimal_ini = "[custom]\nruleset=🎯 全球直连,[]FINAL\n"
+        fetch_ini = AsyncMock(return_value=(minimal_ini, False))
+        with patch("app.pipeline.fetch_text_cached", new=fetch_ini), patch(
+                "app.pipeline.run_process",
+                return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+            first = self.client.get(f"/subscription/{token}/jay_filtered.yaml")
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertIn("62%", first.text)
+            second = self.client.get(f"/subscription/{token}/jay_filtered.yaml")
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertIn("62%", second.text)
+        fetch_ini.assert_awaited_once()
 
     def test_invalid_external_batch_never_writes_partial_scores(self):
         token = web._score_ingest_api_token()

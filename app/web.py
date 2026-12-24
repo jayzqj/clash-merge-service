@@ -45,13 +45,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.config import Config, MAX_SKIP_KEYWORDS
 from app.api_nodes import create_nodes_router
 from app.fixed_exit import BACKUP_SITES, CN_SITES, IPV6_SITES, SITES, ExitHistory, ipinfo_token
-from app.names import CC_TO_CN
+from app.names import CC_TO_CN, SCORE_PREFIX, parse_score
+from app.merge import dedup_key
 from app.mihomo_yaml import dump_mihomo
 from app.output_names import show_risk_score, subscription_document
 from app.pipeline import ServiceState, load_state, persist_state, reschedule, run_pipeline, scheduler_loop
 from app.fetcher import FetchError, fetch_subscription, make_client
 from app.purity_diagnostics import issue_reasons, issue_summary
-from app.purity_history import change_score_cache, score_page
+from app.purity_history import change_score_cache, published_scores, score_page
 from app.schedule import CST, in_execution_window, now_cst
 from app.score_cache import CacheConflict, METRICS, ScoreCache, normalized_ip, valid_score
 from app import mcii, review, runtime
@@ -620,27 +621,74 @@ def _subscription_yaml(raw: bytes, show_score: bool) -> bytes:
     return dump_mihomo(subscription_document(doc, show_score), width=100000).encode("utf-8")
 
 
-def _client_subscription(token: str) -> bytes:
+def _published_scores_need_refresh(raw: bytes, cfg: Config) -> bool:
+    if not show_risk_score(cfg):
+        return False
+    try:
+        document = yaml.load(raw, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    except yaml.YAMLError:
+        return False
+    if not isinstance(document, dict) or not isinstance(document.get("proxies"), list):
+        return False
+    proxies = document["proxies"]
+    records = published_scores(cfg, proxies)
+    for proxy in proxies:
+        if not isinstance(proxy, dict):
+            continue
+        name = str(proxy.get("name", ""))
+        prefix = SCORE_PREFIX.match(name)
+        record = records.get(dedup_key(proxy), {})
+        score = record.get("score")
+        is_ipquery = record.get("score_source") == "ipquery_fallback"
+        if type(score) is int:
+            if parse_score(name) != score or bool(prefix and prefix.group("ipquery")) != is_ipquery:
+                return True
+        elif prefix and not prefix.group("ipquery"):
+            return True
+    return False
+
+
+async def _latest_client_subscription(token: str) -> bytes:
     output = _subscription_output(token)
     try:
+        raw = output.read_bytes()
+        if _published_scores_need_refresh(raw, _cfg()):
+            state = _state()
+            if state.running:
+                raise HTTPException(
+                    status_code=503,
+                    detail="完整检测正在生成最新评分订阅，请等待检测结束后重试",
+                    headers={"Cache-Control": "no-store"},
+                )
+            from app.pipeline import reapply_rules
+            report = await reapply_rules(_cfg(), state)
+            if not report.get("ok"):
+                raise HTTPException(
+                    status_code=503,
+                    detail="评分缓存已更新但订阅重新生成失败，请稍后重试",
+                    headers={"Cache-Control": "no-store"},
+                )
         return _subscription_yaml(output.read_bytes(), show_risk_score(_cfg()))
-    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-        raise HTTPException(status_code=503, detail="无法读取已发布订阅", headers={"Cache-Control": "no-store"}) from None
+    except HTTPException:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, yaml.YAMLError):
+        raise HTTPException(status_code=503, detail="无法读取或更新评分订阅",
+                            headers={"Cache-Control": "no-store"}) from None
 
 
 @app.get("/subscription/{token}/jay_filtered.yaml")
-def subscription(token: str):
-    return Response(_client_subscription(token), media_type="application/yaml",
+async def subscription(token: str):
+    return Response(await _latest_client_subscription(token), media_type="application/yaml",
                     headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                              "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/subscription/{token}/jay_filtered.txt")
-def v2rayn_subscription(token: str):
+async def v2rayn_subscription(token: str):
     from app.v2rayn import export_subscription
 
     try:
-        doc = yaml.load(_client_subscription(token), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        doc = yaml.load(await _latest_client_subscription(token), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         content, count, skipped = export_subscription(doc)
     except (OSError, ValueError, yaml.YAMLError):
         raise HTTPException(status_code=503, detail="无法读取已发布订阅", headers={"Cache-Control": "no-store"}) from None
@@ -1334,8 +1382,9 @@ def api_ingest_ippure_scores(payload: ScoreIngestBatch,
                 raise HTTPException(status_code=503, detail="IPPure 评分写入失败，请稍后重试") from None
         return {"ok": True, "accepted": len(normalized),
                 "saved_at": saved_at, "expires_at": expires_at,
-                "saved_only": True, "run_started": False,
-                "note": "评分已保存，下轮检测或重新应用规则时更新订阅",
+                "saved_only": True, "subscription_updated": False,
+                "refresh_on_subscription_pull": True, "run_started": False,
+                "note": "评分已保存，Clash Verge 下次拉取订阅时自动更新分数",
                 "items": [{"ip": ip, "score": score, "updated_at": updated_at,
                            "expires_at": (datetime.fromisoformat(updated_at)
                                            + timedelta(hours=24)).isoformat()}

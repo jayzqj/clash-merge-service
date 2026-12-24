@@ -81,9 +81,9 @@ describe('评分录入 API 文档', () => {
     }
     expect(examples[1]).toContain('"score":0')
     expect(dialog.textContent).toContain('出口 IP')
-    expect(dialog.textContent).toContain('服务端保存时间')
+    expect(dialog.textContent).toContain('refresh_on_subscription_pull')
     expect(dialog.textContent).toContain('expires_at')
-    expect(dialog.textContent).toContain('重新应用规则')
+    expect(dialog.textContent).toContain('下次拉取时检查分数')
     const download = Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.trim() === '下载 Markdown')
     expect(download?.disabled).toBe(false)
   })
