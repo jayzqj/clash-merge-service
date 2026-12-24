@@ -11,8 +11,8 @@ from app.merge import dedup_key, expected_ip
 from app.dialer import DEFAULT_BACKEND_KEYWORDS
 from app.groups import front_usage
 from app.names import (CC_TO_CN, EXIT_MARKER_RX, FRONT_MARKER_RX, SCORE_PREFIX,
-                       RACKNERD_LABELS, UNKNOWN_EXIT, country_from_name, flag_for_cc,
-                       has_country_flag, is_racknerd, mark_rotation, parse_score, strip_front_marker)
+                       UNKNOWN_EXIT, country_from_name, flag_for_cc, has_country_flag,
+                       mark_rotation, parse_score, strip_front_marker)
 
 log = logging.getLogger(__name__)
 
@@ -44,10 +44,6 @@ def subscription_names(doc, show_score):
             tail = ""
         rotation = EXIT_MARKER_RX.search(old)
         icons = []
-        if is_racknerd(proxy):
-            protocol = next((label for label in RACKNERD_LABELS.values() if label in old),
-                            str(proxy.get("type", "")).upper())
-            icons.append(protocol)
         if FRONT_MARKER_RX.search(old):
             icons.append("🚪")
         if rotation:

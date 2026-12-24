@@ -232,7 +232,7 @@ class SubscriptionTests(unittest.TestCase):
                          share_link(node(name="3% 🇹🇼 台湾01 ⚠️ 192.0.2.1")))
 
     def test_client_names_preserve_chain_and_group_references(self):
-        front = "0% 【本轮前置-1】 🇺🇸 美国 线路 192.0.2.1"
+        front = "0% 【本轮前置-1】 🇺🇸 美国 RackNerd · VLESS Reality 192.0.2.1"
         back = "2% 🇺🇸 美国 静态31 192.0.2.2"
         other = "3% 🇯🇵 日本 🔄 @channel 2001:db8::1"
         nodes = [node(name=front), node(name=back, **{"dialer-proxy": front}), node(name=other)]
