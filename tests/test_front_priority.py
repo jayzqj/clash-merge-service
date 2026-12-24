@@ -372,6 +372,8 @@ class PipelineFrontTests(ConfigFixture, unittest.IsolatedAsyncioTestCase):
         proxy = node("🇯🇵 日本 RackNerd 家宽 1.1.1.1", 443)
         primary = {"fixed_exit": True, "exit_ip": "2606:4700::1", "country": "JP"}
         for record, expected in (
+            (dict(primary, score=45), "45% 🇯🇵 日本 RackNerd 家宽 2606:4700::1"),
+            (dict(primary, score=45, display_ipv4="8.8.8.8"), "🌐 出口未知 RackNerd 家宽 8.8.8.8"),
             (dict(primary, display_ipv4="8.8.8.8"), "🌐 出口未知 RackNerd 家宽 8.8.8.8"),
             (dict(primary, display_ipv4="8.8.8.8", display_country="US"), "🇺🇸 美国 RackNerd 家宽 8.8.8.8"),
             (dict(primary, display_country="US"), "🇯🇵 日本 RackNerd 家宽 2606:4700::1"),

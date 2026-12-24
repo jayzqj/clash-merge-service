@@ -335,6 +335,9 @@ def _racknerd_display(name, record):
         address = primary
         country = record.get("country") if primary else None
     label = published_exit_name(racknerd_name(name), country, offline_racknerd=not address)
+    score = record.get("score")
+    if address and address == primary and type(score) is int and 0 <= score <= 100:
+        label = f"{score}% {label}"
     return f"{label} {address}" if address else label
 
 
