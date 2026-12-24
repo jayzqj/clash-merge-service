@@ -50,7 +50,7 @@ const groups = computed(() => {
   const hasCache = result.cache_fallback_nodes != null
   const exitOnly = result.connectivity_enabled === false
   const cacheDetail = (metric: string, enabled: unknown) => !hasCache || !enabled ? null :
-    `当日命中 ${field(metric + '_cache_hit')} · 失败回退 ${field(metric + '_cache_fallback')}`
+    `24 小时缓存命中 ${field(metric + '_cache_hit')} · 失败回退 ${field(metric + '_cache_fallback')}`
   const sections = [
     { title: '执行概况', icon: 'clock', rows: [
       ['开始时间', result.started_at], ['结束时间', result.finished_at],
@@ -112,7 +112,7 @@ const groups = computed(() => {
     ] },
     { title: '出口 IP 评分缓存', icon: 'clock', cache: true, rows: [
       ['缓存状态', result.score_cache_failed ? '数据库不可用，已转为实时检测' : null],
-      ['当日命中节点', hasCache ? `${field('cache_hit_nodes')} 个（北京时间）` : null],
+      ['24 小时缓存命中节点', hasCache ? `${field('cache_hit_nodes')} 个` : null],
       ['失败回退节点', hasCache ? `${field('cache_fallback_nodes')} 个（按节点去重）` : null],
       ['IPPure 纯净度', cacheDetail('purity', result.purity_enabled)],
       ['统计范围', hasCache ? '仅统计已连通或获豁免的节点。失败回退包含检测暂停后沿用旧分数的节点。' : null]

@@ -541,7 +541,7 @@ describe('运行概览与报告', () => {
     expect(submit).toHaveBeenCalledWith('/api/exit-attributes/clear', 'POST', { scope: 'all' })
     expect(document.querySelector('[role=dialog]')).toBeNull()
     expect(toasts.value[0].message).toContain('6 条纯净度、5 条出口属性和 3 条节点历史')
-    expect(wrapper.text()).toContain('当日命中节点7 个')
+    expect(wrapper.text()).toContain('24 小时缓存命中节点7 个')
   })
 
   it('按 IP 清理时防抖预览完成前禁用提交，失败保留输入，成功仅发送所选出口', async () => {
@@ -618,9 +618,9 @@ describe('运行概览与报告', () => {
     await visit('report')
     const text = wrapper.get('.report-grid').text()
     expect(text).toContain('出口 IP 评分缓存')
-    expect(text).toContain('当日命中节点7 个（北京时间）')
+    expect(text).toContain('24 小时缓存命中节点7 个')
     expect(text).toContain('失败回退节点2 个（按节点去重）')
-    expect(text).toContain('IPPure 纯净度当日命中 6 · 失败回退 0')
+    expect(text).toContain('IPPure 纯净度24 小时缓存命中 6 · 失败回退 0')
     expect(text).not.toContain('CF 风险')
     expect(text).not.toContain('IG 风险')
     status.value = { ...idle(), last_run: { ok: true, started_at: '08:00' } }

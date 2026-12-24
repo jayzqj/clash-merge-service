@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import yaml
 from fastapi.testclient import TestClient
 
-from app import pipeline, web
+from app import pipeline, score_cache, web
 from app.availability import load_availability, update_availability
 from app.config import Config, DEFAULTS
 from app.fetcher import FetchError
@@ -51,7 +51,8 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         history_path = self.root / "purity_history.json"
         from app.purity_history import _key
         history_path.write_text(json.dumps({
-            _key(p): {"score": 35, "cf_score": 84, "cf_method": CF_SCORE_METHOD, "ig_score": 92},
+            _key(p): {"score": 35, "purity_measured_at": score_cache.now_cst().isoformat(),
+                       "cf_score": 84, "cf_method": CF_SCORE_METHOD, "ig_score": 92},
         }), encoding="utf-8")
         rec = apply_history(self.cfg, [p], {key: {"measured": False}})[key]
         self.assertEqual(rec["score"], 35)
@@ -91,12 +92,12 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         rec = apply_history(self.cfg, [changed], result(changed))[dedup_key(changed)]
         self.assertIsNone(rec["score"])
 
-    def test_bootstrap_from_published_scores_and_preserve_zero(self):
+    def test_undated_published_scores_cannot_seed_history(self):
         p = node()
         Path(self.cfg.output_path).write_text(yaml.safe_dump({
             "proxies": [dict(p, name="84-0% 日本 old", **{"dialer-proxy": "front"})]}))
         rec = apply_history(self.cfg, [p], result(p, attempts=0))[dedup_key(p)]
-        self.assertEqual(rec["score"], 0)
+        self.assertIsNone(rec["score"])
         self.assertNotIn("cf_score", rec)
         self.assertFalse(rec["measured"])
         self.assertEqual(rec["attempts"], 0)
@@ -106,7 +107,8 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         history_path = self.root / "purity_history.json"
         from app.purity_history import _key
         history_path.write_text(json.dumps({
-            _key(p): {"score": 35, "cf_score": 99, "measured_at": "old"},
+            _key(p): {"score": 35, "purity_measured_at": score_cache.now_cst().isoformat(),
+                       "cf_score": 99, "measured_at": "old"},
         }), encoding="utf-8")
 
         rec = apply_history(self.cfg, [p], result(p))[dedup_key(p)]
@@ -237,8 +239,10 @@ class HistoryTests(ConfigFixture, unittest.TestCase):
         self.assertEqual(kept, ps[:2])
         self.assertEqual(stats["purity_rate_limit_kept"], 1)
         self.assertEqual(scored[dedup_key(ps[0])]["score_source"], "ipquery_fallback")
-        self.assertEqual(low_purity_members(kept, {p["name"]: scored[dedup_key(p)]["score"] for p in kept}),
-                         [ps[0]["name"]])
+        named, _ = prefix_purity_names(kept, scored)
+        self.assertTrue(named[0]["name"].startswith("Q0% "))
+        self.assertEqual(low_purity_members(named, {named[0]["name"]: 0}), [])
+        self.assertEqual(published_scores(self.cfg, named)[dedup_key(ps[0])]["score_source"], "ipquery_fallback")
         self.assertEqual(json.loads((self.root / "purity_history.json").read_text()), {})
         self.cfg.data["purity_enabled"] = False
         off = apply_history(self.cfg, ps, scored)

@@ -284,8 +284,8 @@ def sort_by_purity(proxies: list[dict], purity: dict) -> list[dict]:
         idx, p = item
         rec = purity.get(dedup_key(p))
         if rec and rec.get("score") is not None:
-            return (0, rec["score"], idx)
-        return (1, 0, idx)
+            return (int(rec.get("score_source") == "ipquery_fallback"), rec["score"], idx)
+        return (2, 0, idx)
     return [p for _i, p in sorted(enumerate(proxies), key=sort_key)]
 
 
@@ -306,7 +306,8 @@ def prefix_purity_names(proxies: list[dict], purity: dict, *, settings=None, res
         purity_score = rec.get("score") if rec else None
         has_purity = show_purity and type(purity_score) is int and 0 <= purity_score <= 100
         if has_purity:
-            node["name"] = f"{purity_score}% {node.get('name', '')}"
+            source = "Q" if rec.get("score_source") == "ipquery_fallback" else ""
+            node["name"] = f"{source}{purity_score}% {node.get('name', '')}"
             stats["purity_prefixed"] += 1
             if rec.get("score_source") == "history":
                 stats["purity_reused"] += 1

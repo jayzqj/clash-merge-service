@@ -3,7 +3,7 @@
 Coordinates concurrent workers by exact ``(ip, ip_family, 'ippure')`` key:
 - Never shares cache or merges probes across different IPs even in the same /24 or /64.
 - Uses a per-key Event + lease timeout to prevent deadlocks if a leader hangs.
-- Falls back to last valid score/attribute cache on 429/timeout/challenge.
+- Reuses valid scores independently of the attribute cache.
 - Emits auditable metrics aligned with the Wave 1/2 frontend contract:
   ``unique_exit_ips``, ``ippure_requests_total``, ``cache_hits``,
   ``coalesced_count``, ``rate_limited_count``.
@@ -22,7 +22,6 @@ from app.ippure_parser import (
     normalize_exact_ip,
 )
 from app.purity_diagnostics import PurityCooldown
-from app.schedule import now_cst
 from app.score_cache import ScoreCache
 
 log = logging.getLogger(__name__)
@@ -71,7 +70,7 @@ class ExitProbeCoordinator:
     def _read_cached_score(self, ip: str) -> tuple[int | None, str | None, str | None]:
         if self.score_cache is None:
             return None, None, None
-        row = self.score_cache._read(ip, "score")
+        row = self.score_cache.fresh_score(ip)
         if not row:
             return None, None, None
         return row[0], row[1], row[2]
@@ -79,7 +78,8 @@ class ExitProbeCoordinator:
     def _read_cached_attr(self, ip: str, family: str) -> dict | None:
         if self.attr_store is None:
             return None
-        return self.attr_store.get(ip, family, SOURCE_IPPURE)
+        entry = self.attr_store.get(ip, family, SOURCE_IPPURE)
+        return entry if self.attr_store.is_fresh(entry) else None
 
     def _build_from_cache(self, ip: str, family: str, cached_score, cached_attr, *,
                           score_source: str | None, attr_override_status: str | None = None,
@@ -91,6 +91,7 @@ class ExitProbeCoordinator:
         }
         if cached_score and cached_score[0] is not None:
             out["score"] = int(cached_score[0])
+            out["purity_measured_at"] = cached_score[2]
             out["score_source"] = score_source or "history"
             if cached_score[1]:
                 out["country"] = cached_score[1]
@@ -154,12 +155,9 @@ class ExitProbeCoordinator:
         with self._lock:
             self._unique_ips.add((norm_ip, norm_fam))
 
-        today = now_cst().date().isoformat()
         cached_score = self._read_cached_score(norm_ip)
         cached_attr = self._read_cached_attr(norm_ip, norm_fam)
-        score_fresh = bool(cached_score[0] is not None and isinstance(cached_score[2], str) and cached_score[2][:10] == today)
-        attr_fresh = bool(self.attr_store and self.attr_store.is_fresh(cached_attr))
-        if score_fresh and attr_fresh:
+        if cached_score[0] is not None:
             with self._lock:
                 self._cache_hits += 1
             return self._build_from_cache(norm_ip, norm_fam, cached_score, cached_attr, score_source="daily")
@@ -203,9 +201,7 @@ class ExitProbeCoordinator:
             # Re-check cache after winning election (another leader may just have finished)
             cached_score = self._read_cached_score(norm_ip)
             cached_attr = self._read_cached_attr(norm_ip, norm_fam)
-            score_fresh = bool(cached_score[0] is not None and isinstance(cached_score[2], str) and cached_score[2][:10] == today)
-            attr_fresh = bool(self.attr_store and self.attr_store.is_fresh(cached_attr))
-            if score_fresh and attr_fresh:
+            if cached_score[0] is not None:
                 with self._lock:
                     self._cache_hits += 1
                 res = self._build_from_cache(norm_ip, norm_fam, cached_score, cached_attr, score_source="daily")
@@ -369,7 +365,8 @@ class ExitProbeCoordinator:
         }
         if purity.score_valid and purity.score is not None:
             if self.score_cache is not None:
-                self.score_cache._write(obs_ip, "score", {"score": purity.score, "country": country})
+                out["purity_measured_at"] = self.score_cache._write(
+                    obs_ip, "score", {"score": purity.score, "country": country})
             out["measured"] = True
             out["score"] = purity.score
             out["score_source"] = "current"

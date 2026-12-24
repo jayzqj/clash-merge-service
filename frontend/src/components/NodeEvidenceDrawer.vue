@@ -278,7 +278,7 @@ function shortSite(url: string) {
           <article class="track-card" data-testid="track-a-purity">
             <header class="track-card-head">
               <span class="track-tag">轨道 A</span>
-              <strong>IPPure 纯净度</strong>
+              <strong>{{ detail.purity.source === 'ipquery_fallback' ? 'IPQuery 备用分' : 'IPPure 纯净度' }}</strong>
             </header>
             <div class="track-score-row">
               <span class="track-score mono tabular">

@@ -161,7 +161,7 @@ const modes = [
   <section v-show="tab === 'purity'" class="panel block-panel">
     <h2><Icon name="shield" />IPPure 纯净度（轨道 A）</h2>
     <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="启用纯净度检测">
-      使用 IPPure 风险分（0–100，越低越纯净），默认阈值 15 挂载「🎯 纯净优选」。同一精确出口 IP 当天复用评分，北京时间零点后重新检测。
+      同一出口 IP 优先复用 24 小时内的 IPPure 风险分（0–100，越低越纯净）。「🎯 纯净优选」仅采用 IPPure 分数，默认阈值 15。Q 表示 IPQuery 备用分，?% 表示暂无评分。
     </OptionRow>
     <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="纯净度过滤">
       对通过出口验证的节点按本轮或历史评分筛选。无评分的节点会被排除，豁免节点除外。

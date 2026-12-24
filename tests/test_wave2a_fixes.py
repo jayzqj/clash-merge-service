@@ -222,6 +222,9 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
             path=self.cfg.path,
         )
         p = {"name": "5% 🇺🇸 美国 住宅 1.1.1.30", "type": "vless", "server": "a.example.com", "port": 443}
+        cache = ScoreCache(self.root)
+        cache._write("1.1.1.30", "score", {"score": 5})
+        cache.close()
         Path(cfg.output_path).write_text(yaml.safe_dump({"proxies": [p], "proxy-groups": []}), encoding="utf-8")
         store = ExitAttributeStore(self.root)
         store.upsert(parse_ippure_dual({"ip": "1.1.1.30", "isResidential": True, "isBroadcast": False, "countryCode": "US"}).attributes)
@@ -408,6 +411,9 @@ class Wave2AFixesTests(unittest.IsolatedAsyncioTestCase):
             path=self.cfg.path,
         )
         p_v6 = {"name": "5% 🇺🇸 美国 节点 2606:4700::9", "type": "vless", "server": "1.1.1.99", "port": 443}
+        from app.purity_history import apply_history
+        from app.merge import dedup_key
+        apply_history(cfg, [p_v6], {dedup_key(p_v6): {"exit_ip": "2606:4700::9", "score": 5, "measured": True}})
         Path(cfg.output_path).write_text(yaml.safe_dump({"proxies": [p_v6], "proxy-groups": []}), encoding="utf-8")
         store = ExitAttributeStore(self.root)
         # Entry server IP 1.1.1.99 has FALSE residential; real exit 2606:4700::9 has TRUE residential

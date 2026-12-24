@@ -1,4 +1,4 @@
-"""Last successful scores per verified exit, with independent Beijing calendar days."""
+"""Persist successful scores by exact exit IP. IPPure scores live for 24 hours."""
 from __future__ import annotations
 
 import ipaddress
@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import threading
 from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from app.ippure import CF_SCORE_METHOD
@@ -34,6 +35,16 @@ def normalized_ip(value: object) -> str | None:
     return str(address)
 
 
+def score_fresh(stamp: str | None) -> bool:
+    if not isinstance(stamp, str):
+        return False
+    try:
+        age = now_cst() - datetime.fromisoformat(stamp)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return timedelta(0) <= age < timedelta(hours=24)
+
+
 def valid_score(field: str, value: object) -> bool:
     return type(value) is int and (1 <= value <= 99 if field == "ig_score" else 0 <= value <= 100)
 
@@ -50,6 +61,8 @@ def list_ip_scores(directory: Path) -> list[dict]:
     with closing(sqlite3.connect(path, timeout=5)) as database:
         database.execute("PRAGMA journal_mode=WAL;")
         database.execute("PRAGMA busy_timeout=5000;")
+        if not database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scores'").fetchone():
+            return []
         for ip, field, method, score, country, stamp in database.execute(
                 "SELECT ip, metric, method, score, country, checked_at FROM scores "
                 "WHERE metric='score' AND method='fraud-v1' ORDER BY checked_at DESC, ip"):
@@ -155,18 +168,24 @@ class ScoreCache:
                 self._disable(error)
         return None
 
+    def fresh_score(self, ip):
+        row = self._read(ip, "score")
+        return row if row and score_fresh(row[2]) else None
+
     def _write(self, ip, field, record):
         country = valid_country_code(record.get("country")) if field == "score" else None
         with self._lock:
             if self._db is None:
                 return
+            stamp = now_cst().isoformat()
             try:
                 with self._db:
                     self._db.execute("""INSERT INTO scores (ip, metric, method, score, country, checked_at)
                         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(ip, metric) DO UPDATE SET
                         method=excluded.method, score=excluded.score, country=excluded.country,
                         checked_at=excluded.checked_at""",
-                        (ip, field, METRICS[field][3], record[field], country, now_cst().isoformat()))
+                        (ip, field, METRICS[field][3], record[field], country, stamp))
+                return stamp
             except sqlite3.Error as error:
                 self._disable(error)
 
@@ -176,30 +195,34 @@ class ScoreCache:
         with self._lock:
             guard = self._pending.setdefault((ip, field), threading.Lock()) if ip else nullcontext()
         with guard:
-            cached = self._read(ip, field)
+            cached = self.fresh_score(ip) if field == "score" else self._read(ip, field)
             today = now_cst().date().isoformat()
             result = {}
             _, measured, ip_field, method = METRICS[field]
-            if enabled and probe is not None and (not cached or cached[2][:10] != today):
+            if enabled and probe is not None and (not cached or (field != "score" and cached[2][:10] != today)):
                 result = probe()
                 observed = normalized_ip(result.get(ip_field))
-                if field != "score" and ip and observed and ip != observed:
+                if ip and observed and ip != observed:
                     result = {METRICS[field][0] + "_ip_mismatch": True}
                     observed = None
                 if observed and ip != observed:
                     ip = observed
-                    cached = self._read(ip, field)
+                    cached = self.fresh_score(ip) if field == "score" else self._read(ip, field)
                 matching_method = field != "cf_score" or result.get("cf_method") == method
                 if result.get(measured) and matching_method and valid_score(field, result.get(field)):
                     if observed:
-                        self._write(observed, field, result)
+                        stamp = self._write(observed, field, result)
+                        if field == "score":
+                            result["purity_measured_at"] = stamp
                     result[field + "_source"] = "current"
                     return result
                 result.update({measured: False, field: None})
             if cached:
-                fresh = cached[2][:10] == today
+                fresh = field == "score" or cached[2][:10] == today
                 result.update({field: cached[0], measured: False, ip_field: ip,
                                field + "_source": "daily" if enabled and fresh else "history"})
+                if field == "score":
+                    result["purity_measured_at"] = cached[2]
                 if field == "score" and enabled and fresh and not result.get("country"):
                     result["country"] = valid_country_code(cached[1])
                 if field == "cf_score":

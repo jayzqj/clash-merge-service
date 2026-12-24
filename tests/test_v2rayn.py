@@ -26,6 +26,17 @@ def node(protocol="vless", **options):
 
 
 class ExportTests(unittest.TestCase):
+    def test_ipquery_zero_preserved_in_subscription_and_group(self):
+        from app.output_names import subscription_document
+        name = "Q0% 🇰🇷 韩国 特殊 15.164.235.124"
+        doc = {"proxies": [node("trojan", name=name)],
+               "proxy-groups": [{"name": "选择", "proxies": [name]}]}
+        published = subscription_document(doc, True)
+        expected = "Q0% 🇰🇷 韩国01 15.164.235.124"
+        self.assertEqual(published["proxies"][0]["name"], expected)
+        self.assertEqual(published["proxy-groups"][0]["proxies"], [expected])
+        self.assertEqual(unquote(urlsplit(share_link(published["proxies"][0])).fragment), expected)
+
     def test_published_subscription_round_trip(self):
         from app.fetcher import parse_subscription_body
         from app.merge import merge_proxies

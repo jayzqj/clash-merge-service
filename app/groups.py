@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from app.names import parse_score
+from app.names import SCORE_PREFIX, parse_score
 from app.dialer import CURRENT_FRONT_KEYWORD, DEFAULT_BACKEND_KEYWORDS, is_backend, is_udp
 
 GROUP_NAME = "🎯 纯净优选"
@@ -66,6 +66,9 @@ def low_purity_members(proxies: list[dict],
     out = []
     for p in proxies:
         if str(p.get("type", "")).lower() == "http":
+            continue
+        prefix = SCORE_PREFIX.match(p.get("name", ""))
+        if prefix and prefix.group("ipquery"):
             continue
         score = scores_by_name.get(str(p.get("name", "")))
         if score is not None and score <= threshold:

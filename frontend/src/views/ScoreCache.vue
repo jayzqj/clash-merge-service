@@ -334,7 +334,7 @@ async function save() {
         <small v-if="row.asn || row.as_organization" class="mt-1">
           {{ row.asn ? `AS${row.asn}` : '' }}{{ row.asn && row.as_organization ? ' · ' : '' }}{{ row.as_organization || '' }}
         </small>
-        <small v-if="row.expires_at" class="mono tabular">过期：{{ formatTime(row.expires_at) }}</small>
+        <small v-if="row.expires_at" class="mono tabular">属性过期：{{ formatTime(row.expires_at) }}</small>
       </template>
       <template #cell-updated="{ row }">
         <span class="mono tabular text-xs text-[var(--muted)]">{{ formatTime(row.updated || row.checked_at) }}</span>
@@ -372,7 +372,7 @@ async function save() {
         <label class="field">IPPure 纯净度评分（0–100 整数，越低越优）
           <input v-model.number="draft.score" type="number" name="score" required min="0" max="100" step="1" placeholder="填写 0–100 整数" :disabled="busy" />
         </label>
-        <p class="hint">修改仅覆盖 IPPure 纯净度主轨（不影响已采集的出口属性），共用此精确出口的节点当天优先复用。如需移除该出口缓存，请关闭弹窗后点击该行的「删除」。</p>
+        <p class="hint">修改后的 IPPure 评分供同一出口 IP 的节点优先复用 24 小时。如需移除该出口缓存，请关闭弹窗后点击该行的「删除」。</p>
       </template>
       <p v-if="running || message" class="alert" role="alert">{{ running ? '请等待检测结束' : message }}</p>
     </form>

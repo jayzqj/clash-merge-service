@@ -49,7 +49,6 @@ class Fixture:
         self.cfg = Config(data=data, path=self.root / "config.json")
         self.clock = stack.enter_context(patch("app.score_cache.now_cst"))
         self.clock.return_value = datetime(2026, 12, 12, 23, 59, 59, tzinfo=CST)
-        stack.enter_context(patch("app.exit_probe.now_cst", self.clock))
         stack.enter_context(patch("app.attribute_store.now_cst", self.clock))
         self.ip = "203.0.113.5"
         self.database = self.root / "ip_scores.sqlite3"
@@ -60,6 +59,21 @@ class Fixture:
 
 
 class CacheTests(Fixture, unittest.TestCase):
+    def test_score_survives_midnight_without_attributes_and_expires_at_24_hours(self):
+        with closing(ScoreCache(self.root)) as cache:
+            cache._write(self.ip, "score", {"score": 0})
+        self.next_day()
+        with closing(ScoreCache(self.root)) as cache:
+            coord = ExitProbeCoordinator(cache, None)
+            fetch = Mock(return_value={"measured": False, "score": None})
+            self.assertEqual(coord.probe_dual(self.ip, fetch)["score"], 0)
+            self.clock.return_value += timedelta(hours=24, seconds=-2)
+            self.assertEqual(coord.probe_dual(self.ip, fetch)["score"], 0)
+            fetch.assert_not_called()
+            self.next_day()
+            self.assertIsNone(coord.probe_dual(self.ip, fetch)["score"])
+            fetch.assert_called_once()
+
     def test_ippure_mismatch_never_borrows_a_cached_score_or_attributes(self):
         self.cfg.data.update(exit_verification="optional", exit_policy="any", purity_enabled=True)
         checker = MihomoChecker(self.cfg)
@@ -72,6 +86,7 @@ class CacheTests(Fixture, unittest.TestCase):
         old = {"exit_ip": ip, "measured": True, "score": 23}
         checker.score_cache._write(ip, "score", old)
         apply_history(self.cfg, [proxy], {key: old})
+        self.clock.return_value += timedelta(hours=24)
         checker.exit_history.local_ip = "8.8.8.8"
         record = {"connected": True, "exit_samples": [[ip]],
                   "ipquery": {"ip": ip, "country": "JP", "asn": 13335, "organization": "Test ISP"}}
@@ -94,7 +109,8 @@ class CacheTests(Fixture, unittest.TestCase):
             result = apply_history(self.cfg, [proxy], {key: item})[key]
             self.assertIsNone(result["score"])
             self.assertEqual(result["score_source"], "none")
-        self.assertEqual(checker.score_cache.check(ip, "score")["score"], 23)
+        self.assertEqual(checker.score_cache._read(ip, "score")[0], 23)
+        self.assertIsNone(checker.score_cache.fresh_score(ip))
 
     def test_shared_exit_is_probed_once_across_concurrent_workers_and_restart(self):
         with closing(ScoreCache(self.root)) as cache:
@@ -285,7 +301,7 @@ class ClearCacheTests(Fixture, unittest.TestCase):
         output = Path(self.cfg.output_path)
         output.parent.mkdir()
         output.write_text(yaml.safe_dump({"proxies": [node("24% JP")]}), encoding="utf-8")
-        self.assertTrue(load_history(self.cfg))
+        self.assertEqual(load_history(self.cfg), {})
         self.assertEqual(self.client.post(self.endpoint, json={"scope": "all"}).status_code, 200)
         self.assertEqual(load_history(self.cfg), {})
 
@@ -566,10 +582,10 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ig.call_count, 4)
         self.assertEqual(self.info.call_count, 4)
 
-    async def test_rate_limit_skips_only_same_exit_and_preserves_cached_scores(self):
+    async def test_rate_limit_skips_only_same_exit_and_rejects_expired_scores(self):
         self.cfg.data["cloudflare_enabled"] = False
         await self.full_round([node()])
-        self.next_day()
+        self.clock.return_value += timedelta(hours=24)
         self.info.reset_mock()
         other = "203.0.113.7"
         self.trace.side_effect = [(self.ip, "JP"), (self.ip, "JP"), (other, "JP")]
@@ -585,7 +601,7 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected["retries"], 0)
         self.assertEqual(delayed["failures"], [])
         self.assertEqual(delayed["reason"], "出口等待重试")
-        self.assertEqual(delayed["outcome"], "采用缓存")
+        self.assertEqual(delayed["outcome"], "无分数")
 
     def test_retry_after_date_expires_and_invalid_header_has_default(self):
         checker = MihomoChecker(self.cfg)
@@ -729,15 +745,20 @@ class ScoringRoundTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.info.assert_called_once()
         self.next_day()
         self.trace.return_value = (self.ip, "JP")
+        report, proxies = await self.full_round([first, second])
+        self.assertEqual(report["purity_cache_hit"], 2)
+        self.info.assert_called_once()
+        self.clock.return_value += timedelta(hours=24, seconds=-1)
+        self.cfg.data["purity_filter_enabled"] = False
         self.info.side_effect = httpx.ConnectError("offline")
         report, proxies = await self.full_round([first, second])
         self.assertEqual(report["cache_hit_nodes"], 0)
-        self.assertEqual(report["cache_fallback_nodes"], 2)
-        self.assertEqual(report["purity_cache_fallback"], 2)
+        self.assertEqual(report["cache_fallback_nodes"], 0)
+        self.assertEqual(report["purity_cache_fallback"], 0)
         self.assertEqual(len(proxies), 1)
-        self.assertTrue(all(proxy["name"].startswith("0% 🇯🇵") for proxy in proxies))
+        self.assertFalse(proxies[0]["name"].startswith("0% "))
         persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))["last_run"]
-        self.assertEqual(persisted["cache_fallback_nodes"], 2)
+        self.assertEqual(persisted["cache_fallback_nodes"], 0)
         self.info.side_effect = None
         self.info.return_value = reply(json={"fraudScore": 5, "countryCode": "JP", "ip": self.ip})
         report, proxies = await self.full_round([first])

@@ -58,7 +58,7 @@ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW
 
 _FLAG_RX = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
 SCORE_PREFIX = re.compile(
-    r"^(?:(?P<purity>\d+)%(?:-(?P<cf>\d+))?(?:-IG\d+%)? "
+    r"^(?:(?P<ipquery>Q)?(?P<purity>\d+)%(?:-(?P<cf>\d+))?(?:-IG\d+%)? "
     r"|(?:(?P<ig_only_cf>\d+)-)?IG\d+% "
     r"|(?:(?P<legacy_cf>\d+)-)?(?:IG\d+-)?(?:(?P<legacy_purity>\d+)%[- ]|(?<=-) ))"
 )

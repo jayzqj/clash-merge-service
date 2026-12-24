@@ -277,6 +277,7 @@ def preview_policy_diff(db_path: Path, cfg, draft_overrides: dict[str, Any]) -> 
     cur_lp_count = sum("🎯 纯净优选" in _parse_groups(r.get("assigned_groups")) for r in current_winners)
     proj_lp_count = sum(
         (r.get("protocol") or "").lower() != "http"
+        and r.get("purity_source") != "ipquery_fallback"
         and r.get("purity_score") is not None and r["purity_score"] <= THRESHOLD
         for r in projected_winners
     ) if mode != "exit_only" else 0

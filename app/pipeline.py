@@ -337,7 +337,8 @@ def _racknerd_display(name, record):
     label = published_exit_name(racknerd_name(name), country, offline_racknerd=not address)
     score = record.get("score")
     if address and address == primary and type(score) is int and 0 <= score <= 100:
-        label = f"{score}% {label}"
+        source = "Q" if record.get("score_source") == "ipquery_fallback" else ""
+        label = f"{source}{score}% {label}"
     return f"{label} {address}" if address else label
 
 
@@ -1108,7 +1109,7 @@ async def run_pipeline(cfg: Config, state: ServiceState, *, manual: bool = False
                 name = str(p.get("name", ""))
                 if rec:
                     records_by_name[name] = rec
-                    if rec.get("score") is not None:
+                    if rec.get("score") is not None and rec.get("score_source") != "ipquery_fallback":
                         scores_by_name[name] = int(rec["score"])
             report.update(add_low_purity_group(doc, doc["proxies"],
                                                scores_by_name))

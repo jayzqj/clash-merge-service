@@ -177,6 +177,8 @@ def score_issues(proxies, records, metric="purity"):
             continue
         if record.get(prefix + "measured"):
             outcome = "重试成功"
+        elif record.get("score_source") == "ipquery_fallback":
+            outcome = "采用 IPQuery 备用分"
         elif record.get(field) is not None:
             outcome = "采用缓存"
         else:

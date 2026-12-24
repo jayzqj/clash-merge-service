@@ -1,4 +1,4 @@
-"""Node-level fallback when today's exit-based cache cannot supply scores.
+"""Node history for verified scores within the 24-hour cache window.
 
 Keys hash the full connection identity, so renames keep history but
 changed credentials do not. No proxy credentials are stored here.
@@ -10,15 +10,15 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
 import yaml
 
+from app import score_cache
 from app.merge import dedup_key
 from app.ippure import CF_SCORE_METHOD
-from app.names import parse_score, valid_country_code
+from app.names import SCORE_PREFIX, parse_score, valid_country_code
 from app.score_cache import IG_SCORE_METHOD, METRICS, changing_ip_scores, list_ip_scores, normalized_ip, valid_score
 
 log = logging.getLogger(__name__)
@@ -194,17 +194,8 @@ def load_history(cfg) -> dict:
                 history[key] = entry
         return history
     except FileNotFoundError:
-        # First upgrade: recover scores already present in the published file.
-        try:
-            doc = yaml.safe_load(Path(cfg.output_path).read_text(encoding="utf-8")) or {}
-            history = {}
-            for p in doc.get("proxies", []):
-                purity_score = parse_score(str(p.get("name", "")))
-                if _valid_score(purity_score):
-                    history[_key(p)] = {"score": purity_score}
-            return history
-        except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
-            return {}
+        # Published names alone cannot establish when a score was measured.
+        return {}
     except (OSError, ValueError):
         log.warning("purity history unavailable; using current measurements only")
         return {}
@@ -213,7 +204,25 @@ def load_history(cfg) -> dict:
 def published_scores(cfg, proxies):
     """Read validated node history without changing scores or measurement dates."""
     history = load_history(cfg)
-    return {dedup_key(proxy): history.get(_key(proxy), {}) for proxy in proxies}
+    fresh = {row["ip"]: row for row in list_ip_scores(cfg.path.parent)
+             if "score" in row and score_cache.score_fresh(row["updated"])}
+    results = {}
+    for proxy in proxies:
+        name = proxy.get("name", "")
+        ip = normalized_ip(name.rpartition(" ")[2])
+        entry = history.get(_key(proxy), {})
+        prefix = SCORE_PREFIX.match(name)
+        if ip in fresh:
+            record = {"score": fresh[ip]["score"], "score_source": "daily"}
+        elif prefix and prefix.group("ipquery"):
+            record = {"score": parse_score(name), "score_source": "ipquery_fallback"}
+        elif (score_cache.score_fresh(entry.get("purity_measured_at"))
+              and (not ip or entry.get("exit_hash") == _exit_hash(ip))):
+            record = entry
+        else:
+            record = {}
+        results[dedup_key(proxy)] = record
+    return results
 
 
 def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> dict:
@@ -229,7 +238,7 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
         return results
     purity_enabled = bool(cfg.data.get("purity_enabled", True))
     history = load_history(cfg)
-    now = datetime.now(timezone.utc).isoformat()
+    now = score_cache.now_cst().isoformat()
     results = {k: dict(v) for k, v in purity.items()}
     for proxy in proxies:
         key = dedup_key(proxy)
@@ -260,9 +269,12 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
             if rec.get("measured"):
                 rec[source] = "current"
             cached["score"] = rec["score"]
-            if rec.get("measured"):
+            if rec.get("purity_measured_at"):
+                cached["purity_measured_at"] = rec["purity_measured_at"]
+            elif rec.get("measured"):
                 cached["purity_measured_at"] = now
-        elif valid_score("score", cached.get("score")):
+        elif (valid_score("score", cached.get("score"))
+              and score_cache.score_fresh(cached.get("purity_measured_at"))):
             rec["score"] = cached["score"]
             rec[source] = "history"
         else:

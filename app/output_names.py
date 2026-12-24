@@ -38,6 +38,8 @@ def subscription_names(doc, show_score):
         prefix = ""
         if show_score:
             prefix = f"{score}% " if score is not None else "?% "
+            if score is not None and old.startswith("Q"):
+                prefix = "Q" + prefix
         tail = old.rsplit(" ", 1)[-1]
         try:
             ipaddress.ip_address(tail)

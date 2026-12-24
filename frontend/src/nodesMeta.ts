@@ -78,9 +78,10 @@ export function broadcastBadge(value: boolean | null | undefined, disabled = fal
 export function puritySourceLabel(source?: string | null, mode?: string | null): string {
   if (mode === 'exit_only') return '未启用'
   switch (source) {
-    case 'current': return '本轮实测'
-    case 'daily': return '当日缓存'
-    case 'history': return '历史回退'
+    case 'current': return 'IPPure 实测'
+    case 'daily': return 'IPPure 24 小时缓存'
+    case 'history': return 'IPPure 历史记录'
+    case 'ipquery_fallback': return 'IPQuery 备用'
     case 'none': return '无评分'
     default: return source || '无评分'
   }

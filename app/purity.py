@@ -1860,6 +1860,7 @@ class MihomoChecker(_ProbeChannel):
                 continue
             cached = self.score_cache.check(record["exit_ip"], "score")
             if cached.get("score_source") == "daily":
-                record.update(score=cached["score"], score_source="daily", measured=False)
+                record.update(score=cached["score"], score_source="daily", measured=False,
+                              purity_measured_at=cached.get("purity_measured_at"))
                 count += 1
         return count

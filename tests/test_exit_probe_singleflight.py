@@ -88,7 +88,7 @@ class ExitProbeSingleFlightTests(unittest.TestCase):
         self.assertEqual(coord.metrics()["unique_exit_ips"], 2)
         self.assertEqual(coord.metrics()["ippure_requests_total"], 2)
 
-    def test_429_rate_limit_counts_and_falls_back_to_history_without_poisoning(self):
+    def test_429_keeps_valid_attributes_without_reusing_expired_score(self):
         cd = PurityCooldown()
         coord = ExitProbeCoordinator(self.score_cache, self.attr_store, ttl_hours=24, cooldown=cd)
         # Seed historical score & valid attribute
@@ -106,8 +106,9 @@ class ExitProbeSingleFlightTests(unittest.TestCase):
 
         res = coord.probe_dual("8.8.8.10", fetch_429)
         self.assertEqual(coord.metrics()["rate_limited_count"], 1)
-        self.assertEqual(res["score"], 11)
-        self.assertEqual(res["score_source"], "history")
+        self.assertIsNone(res["score"])
+        self.assertEqual(res["score_source"], "none")
+        self.assertEqual(self.score_cache._read("8.8.8.10", "score")[0], 11)
         self.assertIs(res["is_residential"], True)
         self.assertIs(res["is_broadcast"], False)
 
