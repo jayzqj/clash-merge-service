@@ -18,9 +18,9 @@ export function roleBadge(role: DecisionRole, standbyRank?: number | null): Badg
 
 export function modeLabel(mode?: string | null): string {
   switch (mode) {
-    case 'dual_track': return '双轨模式'
-    case 'shadow': return '旁路对照'
-    case 'exit_only': return '仅出口模式'
+    case 'dual_track': return '应用出口属性规则'
+    case 'shadow': return '预览出口属性规则'
+    case 'exit_only': return '仅验证出口'
     default: return mode || '未知模式'
   }
 }
@@ -75,15 +75,13 @@ export function broadcastBadge(value: boolean | null | undefined, disabled = fal
   return { label: '未知', tone: 'amber' }
 }
 
-export function puritySourceLabel(source?: string | null, mode?: string | null): string {
-  if (mode === 'exit_only') return '未启用'
+export function scoreInfo(source?: string | null) {
   switch (source) {
-    case 'current': return 'IPPure 实测'
-    case 'daily': return 'IPPure 24 小时缓存'
-    case 'history': return 'IPPure 历史记录'
-    case 'ipquery_fallback': return 'IPQuery 备用'
-    case 'none': return '无评分'
-    default: return source || '无评分'
+    case 'current': return { label: 'IPPure 评分', note: '本次实测' }
+    case 'daily': return { label: 'IPPure 评分', note: '24 小时缓存' }
+    case 'history': return { label: 'IPPure 评分', note: '历史记录' }
+    case 'ipquery_fallback': return { label: 'IPQuery 备用评分', note: 'IPPure 无评分' }
+    default: return { label: '风险评分', note: '来源未记录' }
   }
 }
 
@@ -104,7 +102,7 @@ export function rejectStageLabel(stage?: string | null): string {
     connectivity: '连通性检测',
     fixed_exit: '固定出口验证',
     country_review: '出口地区复核',
-    purity_filter: '纯净度过滤',
+    purity_filter: '风险评分筛选',
     attribute_filter: '出口属性筛选',
     renamed_filter: '改名后关键词排除',
     renamed_keyword: '改名后关键词排除',

@@ -5,7 +5,7 @@ import { errorText } from '@/state'
 import Icon from './icons/Icon.vue'
 
 const props = defineProps<{ metric: 'purity' | 'cf' | 'ig' | 'exit'; startedAt: string; total: number; groups: { reason: string; count: number }[] }>()
-const labels = { purity: '纯净度评分', cf: 'CF（IPPure）评分', ig: 'IG Systems评分', exit: '出口查询' }
+const labels = { purity: 'IPPure 评分', cf: 'CF（IPPure）评分', ig: 'IG Systems评分', exit: '出口查询' }
 const selected = ref('')
 const loading = ref(false)
 const error = ref('')

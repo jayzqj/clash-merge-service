@@ -14,7 +14,7 @@ const stepLabels: Record<string, string> = {
   'country-filter': '读取地区设置', fetch: '拉取订阅', merge: '地区初筛、内网过滤与去重',
   'fetch-ini': '拉取规则', prefilter: '关键词预过滤', 'protocol-filter': '协议过滤',
   connectivity: '节点检测合计', 'score-history': '汇总评分与缓存结果',
-  availability: '更新可用性记录', 'country-review': '地区复核', 'purity-filter': '纯净度过滤',
+  availability: '更新可用性记录', 'country-review': '地区复核', 'purity-filter': '风险评分筛选',
   'attribute-filter': '出口属性筛选',
   'normalize-names': '规范化节点名称', 'renamed-filter': '改名后再次过滤关键词',
   'chain-filter': '移除失效链路', sort: '排序与添加评分',
@@ -25,7 +25,7 @@ const stepLabels: Record<string, string> = {
 }
 const checkLabels = {
   direct: '独立检测（含静态 UDP）', chain: '前置到后置链路（含重试）',
-  connectivity: '连通性采样', exit: '查询出口 IP 和地区', purity: 'IPPure 双轨实测'
+  connectivity: '连通性采样', exit: '查询出口 IP 和地区', purity: '查询 IPPure 评分和出口属性'
 }
 function stepDuration(seconds: number) {
   if (seconds < 0.001) return '不足 1 毫秒'
@@ -106,15 +106,15 @@ const groups = computed(() => {
       ['出口预验证排除', result.exit_precheck_rejected],
       ['后置链路尝试', result.backend_attempts == null ? null : `${result.backend_attempts} 次 · 使用 ${field('backend_fronts_tried')} 个前置`],
       ['跳过连通性', result.connectivity_skipped_count],
-      ['纯净度检测', result.purity_measured == null ? null : result.purity_enabled === false ? '已关闭' : `已测 ${result.purity_measured} · 连通但未评分 ${result.purity_unscored_connected ?? field('purity_unmeasured')}`],
+      ['IPPure 评分', result.purity_measured == null ? null : result.purity_enabled === false ? '已关闭' : `已测 ${result.purity_measured} · 连通但未评分 ${result.purity_unscored_connected ?? field('purity_unmeasured')}`],
       ['沿用历史分数', hasCache ? null : result.purity_reused], ['出口 IP 不符', result.purity_mismatched_exit_ip],
-      ['纯净度过滤', result.purity_filter_enabled == null ? null : result.purity_filter_enabled ? `≤ ${field('purity_threshold')}% · 保留 ${field('purity_filter_kept')} · 排除 ${field('purity_filter_excluded')}` : '已关闭']
+      ['风险评分筛选', result.purity_filter_enabled == null ? null : result.purity_filter_enabled ? `≤ ${field('purity_threshold')}% · 保留 ${field('purity_filter_kept')} · 排除 ${field('purity_filter_excluded')}` : '已关闭']
     ] },
     { title: '出口 IP 评分缓存', icon: 'clock', cache: true, rows: [
       ['缓存状态', result.score_cache_failed ? '数据库不可用，已转为实时检测' : null],
       ['24 小时缓存命中节点', hasCache ? `${field('cache_hit_nodes')} 个` : null],
       ['失败回退节点', hasCache ? `${field('cache_fallback_nodes')} 个（按节点去重）` : null],
-      ['IPPure 纯净度', cacheDetail('purity', result.purity_enabled)],
+      ['IPPure 评分', cacheDetail('purity', result.purity_enabled)],
       ['统计范围', hasCache ? '仅统计已连通或获豁免的节点。失败回退包含检测暂停后沿用旧分数的节点。' : null]
     ] },
     { title: '分组与规则', icon: 'sliders', rows: [

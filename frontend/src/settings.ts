@@ -3,7 +3,7 @@ import type { Config } from './api'
 
 export const tabs = {
   connectivity: '连通与出口验证',
-  purity: 'IPPure 纯净度',
+  purity: 'IPPure 评分',
   attributes: '出口属性与模式',
   front: '前置节点'
 }
@@ -124,10 +124,10 @@ export function prepareSave(page: SettingsPage, runNow: boolean, config: Config)
     }
     if ('connectivity_skip_keywords' in body) body.connectivity_skip_keywords = keywords
     if (!draft.purity_enabled && draft.purity_filter_enabled) {
-      throw new FieldError('purity_enabled', '启用纯净度过滤时需要同时启用纯净度检测。')
+      throw new FieldError('purity_enabled', '按风险评分筛选时，请先开启「查询 IPPure 评分」。')
     }
     if (draft.purity_attr_mode === 'dual_track' && draft.attribute_filter_enabled && !draft.purity_enabled) {
-      throw new FieldError('attribute_filter_enabled', '启用出口属性筛选时需要同时开启 IPPure 纯净度检测。')
+      throw new FieldError('attribute_filter_enabled', '启用出口属性筛选时，请先开启「查询 IPPure 评分」。')
     }
     if (!draft.purity_filter_enabled) delete body.purity_threshold
     if (!draft.connectivity_enabled) {
@@ -198,8 +198,8 @@ export function errorField(page: SettingsPage, message: string) {
     if (/连通性每批节点数/.test(message)) return 'connectivity_batch_size'
     if (/连通性超时/.test(message)) return 'connectivity_timeout_ms'
     if (/连通性测试地址/.test(message)) return 'connectivity_url'
-    if (/纯净度预留/.test(message)) return 'purity_threshold'
-    if (/纯净度过滤/.test(message)) return 'purity_enabled'
+    if (/纯净度预留|风险评分上限/.test(message)) return 'purity_threshold'
+    if (/纯净度过滤|风险评分筛选/.test(message)) return 'purity_enabled'
     if (/出口属性|attribute_filter/.test(message)) return 'attribute_filter_enabled'
     if (/属性缓存|TTL|ttl/i.test(message)) return 'attribute_ttl_hours'
     if (/运行模式|purity_attr_mode/.test(message)) return 'purity_attr_mode'

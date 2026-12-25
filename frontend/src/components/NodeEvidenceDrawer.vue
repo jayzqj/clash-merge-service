@@ -10,10 +10,10 @@ import {
   formatTime,
   networkSourceLabel,
   observationStatusBadge,
-  puritySourceLabel,
   rejectStageLabel,
   residentialBadge,
   roleBadge,
+  scoreInfo,
   sourceGroupLabel
 } from '@/nodesMeta'
 import Icon from '@/components/icons/Icon.vue'
@@ -35,6 +35,7 @@ const emit = defineEmits<{
 }>()
 
 const networkSource = computed(() => networkSourceLabel(props.detail?.attributes.network_source))
+const score = computed(() => scoreInfo(props.detail?.purity.source))
 
 const isDisabledAttr = computed(() => {
   const mode = props.detail?.mode
@@ -267,31 +268,24 @@ function shortSite(url: string) {
         </details>
       </section>
 
-      <!-- 3. 物理分栏双轨卡片（严禁计算综合评分） -->
-      <section class="evidence-section" aria-label="双轨独立评估">
-        <div class="section-head">
-          <h3>双轨评估（独立展示）</h3>
-          <span class="text-xs text-[var(--muted)]">纯净度与属性分轨记录</span>
-        </div>
-        <div class="dual-tracks mt-2.5">
-          <!-- 轨道 A：IPPure 纯净度 -->
+      <section class="evidence-section" aria-label="风险评分和出口 IP 属性">
+        <div class="dual-tracks">
           <article class="track-card" data-testid="track-a-purity">
             <header class="track-card-head">
-              <span class="track-tag">轨道 A</span>
-              <strong>{{ detail.purity.source === 'ipquery_fallback' ? 'IPQuery 备用分' : 'IPPure 纯净度' }}</strong>
+              <h3>{{ detail.purity.fraud_score == null ? 'IPPure 评分' : score.label }}</h3>
             </header>
             <div class="track-score-row">
               <span class="track-score mono tabular">
                 {{ detail.purity.fraud_score != null ? detail.purity.fraud_score : '—' }}
               </span>
               <span class="text-xs text-[var(--muted)]">
-                {{ detail.purity.fraud_score != null ? '风险分 · 越低越优' : (detail.mode === 'exit_only' ? '仅出口模式未启用' : '暂无评分') }}
+                {{ detail.purity.fraud_score != null ? '分数越低，风险越低' : (detail.mode === 'exit_only' ? '未启用评分' : '无评分') }}
               </span>
             </div>
             <dl class="kv-list">
-              <div>
-                <dt>数据来源</dt>
-                <dd>{{ puritySourceLabel(detail.purity.source, detail.mode) }}</dd>
+              <div v-if="detail.purity.fraud_score != null">
+                <dt>{{ detail.purity.source === 'ipquery_fallback' ? '备用原因' : '评分来源' }}</dt>
+                <dd>{{ score.note }}</dd>
               </div>
               <div>
                 <dt>纯净优选组</dt>
@@ -308,11 +302,9 @@ function shortSite(url: string) {
             </dl>
           </article>
 
-          <!-- 轨道 B：出口属性（IPPure） -->
           <article class="track-card" data-testid="track-b-attributes">
             <header class="track-card-head">
-              <span class="track-tag">轨道 B</span>
-              <strong>出口属性（IPPure）</strong>
+              <h3>出口 IP 属性</h3>
               <span class="badge ml-auto" :class="attrInfo.tone">{{ attrInfo.label }}</span>
             </header>
             <dl class="kv-list mt-2">
@@ -370,7 +362,7 @@ function shortSite(url: string) {
                 <th>节点</th>
                 <th>成功率</th>
                 <th>延迟</th>
-                <th>纯净度</th>
+                <th>风险评分</th>
               </tr>
             </thead>
             <tbody>
@@ -574,14 +566,6 @@ function shortSite(url: string) {
   font-size: 13px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line-soft);
-}
-.track-tag {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 5px;
-  color: var(--good-ink);
-  background: var(--good-bg);
 }
 .track-score-row {
   display: flex;

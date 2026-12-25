@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { Config } from '@/api'
+import { modeLabel } from '@/nodesMeta'
 import { dirty, draft, tabs, type Tab } from '@/settings'
 import Icon from '@/components/icons/Icon.vue'
 import OptionRow from '@/components/OptionRow.vue'
@@ -22,18 +23,15 @@ const protocols = computed(() => [...new Set([...(props.config.available_protoco
 const modes = [
   {
     value: 'shadow' as const,
-    title: '旁路对照（shadow）',
-    desc: '正常采集 IPPure 纯净度与出口属性并写入决策记录，属性筛选仅用于差异预览，不改变当前正式发布。'
+    desc: '查询 IPPure 评分和出口 IP 属性。住宅、广播等属性只用于预览筛选结果。'
   },
   {
     value: 'dual_track' as const,
-    title: '双轨正式生效（dual_track）',
-    desc: '轨道 A（纯净度）与轨道 B（出口属性）并行生效，下方属性筛选及规则页属性优选组正式参与发布。'
+    desc: '发布订阅时，按已开启的评分和出口属性条件筛选节点，并应用「规则与转换」中的住宅非广播优选设置。'
   },
   {
     value: 'exit_only' as const,
-    title: '最小采集 · 仅出口（exit_only）',
-    desc: '完全关闭 IPPure 请求，仅执行连通性与多站两轮出口验证，节点页属性栏明确显示「未启用」。'
+    desc: '跳过 IPPure 查询，按当前设置检测连通性并验证出口 IP。'
   }
 ]
 </script>
@@ -113,7 +111,7 @@ const modes = [
           <input v-model="draft.connectivity_batch_size" name="connectivity_batch_size" type="number" min="1" max="500" step="1" required />
           <small>范围 1–500，建议从 50 开始。批量越大，越容易因资源竞争而超时。</small>
           <small v-if="draft.purity_workers > 0 && draft.connectivity_batch_size > 0 && draft.connectivity_batch_size <= 500">
-            按「IPPure 纯净度」中的 {{ draft.purity_workers }} 个并行进程计算，每次合计最多检测 {{ draft.purity_workers * draft.connectivity_batch_size }} 个节点。
+            按「IPPure 评分」中的 {{ draft.purity_workers }} 个并行进程计算，每次合计最多检测 {{ draft.purity_workers * draft.connectivity_batch_size }} 个节点。
           </small>
           <small v-if="draft.purity_workers * draft.connectivity_batch_size > 400" class="error-text">
             同时检测超过 400 个节点，低配服务器可能出现整批超时。建议减小批量或并行数。
@@ -149,25 +147,25 @@ const modes = [
             </label>
           </div>
         </fieldset>
-        <label class="field wide">{{ draft.connectivity_enabled ? '跳过连通性测试的节点关键字' : '豁免纯净度过滤的普通节点关键字' }}
+        <label class="field wide">{{ draft.connectivity_enabled ? '跳过连通性测试的节点关键字' : '跳过风险评分筛选的普通节点关键字' }}
           <input v-model="draft.connectivity_skip_keywords" name="connectivity_skip_keywords" placeholder="多个关键字用逗号分隔" />
-          <small>不区分大小写。匹配的普通节点可跳过独立测速和纯净度过滤，仍须验证出口。HTTP 和静态 TCP 节点仍须验证完整链路。</small>
+          <small>不区分大小写。匹配的普通节点可跳过独立测速和风险评分筛选，仍须验证出口。HTTP 和静态 TCP 节点仍须验证完整链路。</small>
         </label>
       </div>
     </section>
   </div>
 
-  <!-- 2. IPPure 纯净度（轨道 A） -->
+  <!-- 2. IPPure 评分 -->
   <section v-show="tab === 'purity'" class="panel block-panel">
-    <h2><Icon name="shield" />IPPure 纯净度（轨道 A）</h2>
-    <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="启用纯净度检测">
-      同一出口 IP 优先复用 24 小时内的 IPPure 风险分（0–100，越低越纯净）。「🎯 纯净优选」仅采用 IPPure 分数，默认阈值 15。Q 表示 IPQuery 备用分，?% 表示暂无评分。
+    <h2><Icon name="shield" />IPPure 评分</h2>
+    <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="查询 IPPure 评分">
+      IPPure 评分为 0–100，分数越低，风险越低。同一出口 IP 优先复用 24 小时内的评分。「🎯 纯净优选」只采用 IPPure 评分，默认上限为 15。
     </OptionRow>
-    <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="纯净度过滤">
-      对通过出口验证的节点按本轮或历史评分筛选。无评分的节点会被排除，豁免节点除外。
+    <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="按风险评分筛选">
+      IPPure 限流且没有可用评分时，系统会尝试使用 IPQuery 备用评分（节点名称中标为 Q）。默认排除无评分（?%）的节点，豁免节点除外。
     </OptionRow>
     <div class="fields">
-      <label v-if="draft.purity_filter_enabled" class="field">纯净度预留上限（%）
+      <label v-if="draft.purity_filter_enabled" class="field">风险评分上限（%）
         <input v-model="draft.purity_threshold" name="purity_threshold" type="number" min="0" max="100" step="any" required />
         <small>保留评分小于或等于该值的节点。没有符合条件的节点时输出为空。</small>
       </label>
@@ -178,11 +176,11 @@ const modes = [
     </div>
   </section>
 
-  <!-- 3. 出口属性与运行模式（轨道 B） -->
+  <!-- 3. 出口属性与运行模式 -->
   <div v-show="tab === 'attributes'" class="space-y-5">
     <section class="panel block-panel">
       <h2><Icon name="nodes" />运行模式与缓存周期</h2>
-      <fieldset class="mt-4 space-y-2.5" aria-label="双轨运行模式">
+      <fieldset class="mt-4 space-y-2.5">
         <legend class="text-sm font-medium text-[var(--ink-soft)] mb-2">选择运行模式</legend>
         <label
           v-for="item in modes"
@@ -192,7 +190,7 @@ const modes = [
         >
           <input v-model="draft.purity_attr_mode" type="radio" name="purity_attr_mode" :value="item.value" />
           <div class="min-w-0">
-            <strong class="block text-sm">{{ item.title }}</strong>
+            <strong class="block text-sm">{{ modeLabel(item.value) }}</strong>
             <small class="mt-0.5">{{ item.desc }}</small>
           </div>
         </label>
@@ -206,17 +204,17 @@ const modes = [
     </section>
 
     <section class="panel block-panel">
-      <h2><Icon name="filter" />出口属性筛选（IPPure 轨道 B）</h2>
+      <h2><Icon name="filter" />出口 IP 属性筛选</h2>
       <p class="hint mt-2">
-        基于 IPPure 单次响应白名单解析的住宅与广播属性，与纯净度（轨道 A）独立筛选；字段缺失保持「未知」，绝不自动推断为「非住宅」或「非广播」。
+        可根据 IPPure 返回的住宅、广播属性单独筛选节点。缺失的属性显示为「未知」。
       </p>
       <div v-if="draft.purity_attr_mode !== 'dual_track'" class="info mt-4">
-        当前处于「{{ draft.purity_attr_mode === 'shadow' ? '旁路对照' : '仅出口' }}」模式：下方开关已可保存并前往「规则与转换」执行策略差异预览，切换为「双轨正式生效」后参与正式发布。
+        当前为「{{ modeLabel(draft.purity_attr_mode) }}」。保存后可在「规则与转换」中预览效果。选择「{{ modeLabel('dual_track') }}」后，下方设置会用于发布订阅。
       </div>
       <div v-if="draft.purity_attr_mode === 'dual_track' && draft.attribute_filter_enabled && !draft.purity_enabled" class="alert mt-4" role="alert">
-        当前在「IPPure 纯净度」中关闭了纯净度检测；双轨正式生效模式下启用出口属性筛选时，必须同时开启 IPPure 纯净度检测。
+        请先在「IPPure 评分」中开启「查询 IPPure 评分」，以获取住宅和广播属性。
       </div>
-      <OptionRow v-model="draft.attribute_filter_enabled" name="attribute_filter_enabled" label="启用独立出口属性筛选">
+      <OptionRow v-model="draft.attribute_filter_enabled" name="attribute_filter_enabled" label="按出口 IP 属性筛选">
         在同出口择优之前执行资格过滤（先筛选、再择优）。豁免节点沿用连通性豁免规则。
       </OptionRow>
       <OptionRow

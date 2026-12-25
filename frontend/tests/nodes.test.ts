@@ -356,12 +356,47 @@ describe('#nodes 节点与出口工作区', () => {
     const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
     await flushPromises()
     expect(wrapper.find('[data-testid="nodes-empty-no-runs"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('执行一次检测后即可在此查看每个节点的出口观测、双轨属性与去留原因')
+    expect(wrapper.text()).toContain('每个节点的风险评分、出口 IP 属性和去留原因')
     expect(wrapper.get('a[href="#overview"]').text()).toContain('前往运行概览')
     wrapper.unmount()
   })
 
-  it('传递服务端筛选参数，严格将 null 布尔渲染为「未知」，双轨物理分栏且无未设计字段', async () => {
+  it('按实际来源显示 IPPure 和 IPQuery 评分，在窄屏继续区分备用评分', async () => {
+    const items = [
+      sampleNodes.items[0],
+      { ...sampleNodes.items[1], purity_source: 'ipquery_fallback', purity_score: 0 },
+      { ...sampleNodes.items[0], config_id: 'c'.repeat(64), purity_source: null, purity_score: 17 }
+    ]
+    request.mockImplementation((url: string) => {
+      if (url.startsWith('/api/runs')) return json(sampleRuns)
+      if (url.startsWith('/api/nodes/')) return json({
+        ...sampleDetail,
+        purity: { ...sampleDetail.purity, source: 'ipquery_fallback', fraud_score: 0 }
+      })
+      return json({ ...sampleNodes, items, total: items.length })
+    })
+    const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
+    await flushPromises()
+    const rows = wrapper.findAll('tr.node-row')
+    expect(rows[0].text()).toContain('IPPure 评分')
+    expect(rows[1].text()).toContain('IPQuery 备用评分')
+    expect(rows[2].text()).toContain('来源未记录')
+    expect(rows[2].text()).not.toMatch(/IPPure|IPQuery|无评分/)
+    await rows[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="track-a-purity"] h3').text()).toBe('IPQuery 备用评分')
+    expect(wrapper.text()).not.toMatch(/轨道|双轨/)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    window.innerWidth = 390
+    window.dispatchEvent(new Event('resize'))
+    await nextTick()
+    const cards = wrapper.findAll('.mobile-card')
+    expect(cards[0].text()).toContain('IPPure 评分 8')
+    expect(cards[1].text()).toContain('IPQuery 备用评分 0')
+    wrapper.unmount()
+  })
+
+  it('传递服务端筛选参数，严格将 null 布尔渲染为「未知」，评分与属性分栏显示', async () => {
     request.mockImplementation((url: string) => {
       if (url.startsWith('/api/runs')) return json(sampleRuns)
       if (url.startsWith(`/api/nodes/${'b'.repeat(64)}`)) return json(sampleDetail)
@@ -402,14 +437,14 @@ describe('#nodes 节点与出口工作区', () => {
     await rows[1].trigger('click')
     await flushPromises()
 
-    // 验证物理分栏双轨卡片
+    // 评分和出口属性分别展示
     expect(wrapper.text()).toContain('备用 · www.gstatic.com')
     expect(wrapper.text()).toContain('HTTP 成功状态未确认 × 3')
     const trackA = wrapper.get('[data-testid="track-a-purity"]')
     const trackB = wrapper.get('[data-testid="track-b-attributes"]')
-    expect(trackA.text()).toContain('IPPure 纯净度')
+    expect(trackA.text()).toContain('IPPure 评分')
     expect(trackA.text()).toContain('无评分')
-    expect(trackB.text()).toContain('出口属性（IPPure）')
+    expect(trackB.text()).toContain('出口 IP 属性')
     expect(trackB.get('[data-testid="attr-residential"]').text()).toBe('未知')
     expect(trackB.get('[data-testid="attr-broadcast"]').text()).toBe('未知')
     expect(trackB.text()).toContain('AS13335')
@@ -464,7 +499,7 @@ describe('#nodes 节点与出口工作区', () => {
     expect(wrapper.text()).toContain('淘汰阶段：固定出口验证')
     expect(wrapper.text()).toContain('未启用')
 
-    // 切换至双轨模式验证 failed 渲染为「查询失败」
+    // 应用出口属性规则时，failed 渲染为「查询失败」
     const failedResponse: NodesListResponse = {
       ...sampleNodes,
       mode: 'dual_track',

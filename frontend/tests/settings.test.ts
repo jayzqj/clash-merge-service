@@ -126,11 +126,11 @@ describe('独立保存与草稿', () => {
 
   it('对互相依赖的开关、缺失凭据、超限 TTL 与保留批次数给出校验提示', () => {
     draft.purity_enabled = false
-    expect(() => prepareSave('detection', false, config)).toThrow(/同时启用/)
+    expect(() => prepareSave('detection', false, config)).toThrow(/按风险评分筛选时，请先开启「查询 IPPure 评分」/)
     draft.purity_filter_enabled = false
     draft.purity_attr_mode = 'dual_track'
     draft.attribute_filter_enabled = true
-    expect(() => prepareSave('detection', false, config)).toThrow(/同时开启 IPPure 纯净度检测/)
+    expect(() => prepareSave('detection', false, config)).toThrow(/请先开启「查询 IPPure 评分」/)
     expect(fieldTab(errorField('detection', '启用出口属性筛选时需要开启纯净度检测')!)).toBe('attributes')
     draft.attribute_filter_enabled = false
     draft.purity_attr_mode = 'shadow'

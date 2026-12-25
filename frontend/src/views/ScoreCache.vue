@@ -29,8 +29,8 @@ const showApi = ref(false)
 
 const columns = [
   { key: 'ip', label: '出口 IP / 订阅来源' },
-  { key: 'score', label: '纯净度（轨道 A）' },
-  { key: 'attributes', label: '出口属性（轨道 B）' },
+  { key: 'score', label: 'IPPure 评分' },
+  { key: 'attributes', label: '出口 IP 属性' },
   { key: 'updated', label: '最近更新' },
   { key: 'actions', label: '操作' }
 ]
@@ -87,7 +87,7 @@ async function load(target = page.value) {
     if (isBroadcast.value !== 'all') params.set('is_broadcast', isBroadcast.value)
     if (attrStatus.value) params.set('attr_status', attrStatus.value)
     if (threshold.value !== '') {
-      if (threshold.value < 0 || threshold.value > 100) throw new Error('纯净度筛选值需在 0 到 100 之间')
+      if (threshold.value < 0 || threshold.value > 100) throw new Error('IPPure 评分筛选值需在 0 到 100 之间')
       params.set('comparison', comparison.value)
       params.set('threshold', String(threshold.value))
     }
@@ -141,7 +141,7 @@ watch(() => props.running, (running, prevRunning) => {
 onUnmounted(() => window.clearTimeout(timer))
 void load()
 
-const titles = { add: '新增纯净度评分', edit: '编辑纯净度评分', remove: '删除出口缓存' }
+const titles = { add: '新增 IPPure 评分', edit: '编辑 IPPure 评分', remove: '删除出口缓存' }
 const mode = ref<keyof typeof titles>()
 const draft = ref<{ ip: string; score?: number | '' }>({ ip: '' })
 const editingHasScore = ref(false)
@@ -205,7 +205,7 @@ async function save() {
     const rawScore = draft.value.score
     const numeric = Number(rawScore)
     if (rawScore === '' || rawScore == null || !Number.isInteger(numeric) || numeric < 0 || numeric > 100) {
-      message.value = '纯净度评分须为 0 到 100 之间的整数'
+      message.value = 'IPPure 评分须为 0 到 100 之间的整数'
       return
     }
   }
@@ -219,7 +219,7 @@ async function save() {
       await api('score-cache', method, { ip, score: Number(draft.value.score) })
     }
     mode.value = undefined
-    notify(action === 'remove' ? '已删除该出口的纯净度、出口属性与节点历史' : '纯净度评分已保存，下次检测时生效')
+    notify(action === 'remove' ? '已删除该出口的 IPPure 评分、出口 IP 属性和节点历史' : 'IPPure 评分已保存，下次检测时生效')
     if (action === 'add') query.value = ''
     await load(action === 'add' ? 1 : page.value)
   } catch (error) {
@@ -239,12 +239,12 @@ async function save() {
       </button>
       <ClearScoreCache :running="running" @cleared="load(1)" />
       <button type="button" class="btn btn-primary" :disabled="busy || running" @click="open('add')">
-        <Icon name="plus" size="sm" />新增评分
+        <Icon name="plus" size="sm" />新增 IPPure 评分
       </button>
     </div>
   </div>
   <p class="hint mb-4">
-    同一精确出口 IP 的节点共享缓存；IPPure 纯净度（轨道 A）与出口属性（轨道 B）分表独立存储、分开筛选。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
+    使用同一出口 IP 的节点共享评分和属性。IPPure 评分越低，风险越低。无评分的记录排在最后。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
   </p>
   <SourceApi v-if="showApi && config" :config="config" scores-only @close="showApi = false" />
 
@@ -284,12 +284,12 @@ async function save() {
         <span v-if="asnInvalid" class="error-text text-xs">需正整数</span>
       </div>
       <div class="flex items-center gap-2">
-        <span class="text-sm text-[var(--muted)]">纯净度</span>
-        <select v-model="comparison" aria-label="纯净度比较方式">
+        <span class="text-sm text-[var(--muted)] whitespace-nowrap">IPPure 评分</span>
+        <select v-model="comparison" aria-label="IPPure 评分比较方式">
           <option value="lt">小于</option>
           <option value="gt">大于</option>
         </select>
-        <input v-model.number="threshold" type="number" min="0" max="100" step="any" aria-label="纯净度阈值" placeholder="不限" />
+        <input v-model.number="threshold" type="number" min="0" max="100" step="any" aria-label="IPPure 评分阈值" placeholder="不限" />
         <span class="text-xs text-[var(--muted)]">%</span>
       </div>
       <button v-if="hasFilters" type="button" class="text-link" @click="resetFilters">重置筛选</button>
@@ -320,10 +320,8 @@ async function save() {
         </div>
       </template>
       <template #cell-score="{ row }">
-        <div class="mono tabular font-semibold">
-          {{ row.score == null ? '—' : `${row.score}%` }}
-        </div>
-        <small>{{ row.score == null ? '无评分' : '越低越优' }}</small>
+        <span v-if="row.score == null" class="text-[var(--muted)]">无评分</span>
+        <span v-else class="mono tabular font-semibold">{{ row.score }}%</span>
       </template>
       <template #cell-attributes="{ row }">
         <div class="flex flex-wrap items-center gap-1">
@@ -359,15 +357,15 @@ async function save() {
   <BaseDialog :show="!!mode" :title="mode ? titles[mode] : ''" width="narrow" @close="!busy && (mode = undefined)">
     <form id="score-form" class="space-y-4" novalidate @submit.prevent="save">
       <template v-if="mode === 'remove'">
-        <p class="break-all">确认删除 <strong class="mono">{{ draft.ip }}</strong> 的全部纯净度、出口属性与节点历史？此操作无法撤销。</p>
+        <p class="break-all">确认删除 <strong class="mono">{{ draft.ip }}</strong> 的 IPPure 评分、出口 IP 属性和节点历史？此操作无法撤销。</p>
         <div v-if="removePreviewLoading" class="hint" role="status">正在计算影响范围…</div>
         <p v-else-if="removePreviewError" class="alert" role="alert">
           影响预览加载失败：{{ removePreviewError }}
           <button type="button" class="text-link ml-2" @click="loadRemovePreview(draft.ip)">重试预览</button>
         </p>
         <dl v-else-if="removePreview" class="impact-grid tabular" data-testid="row-delete-preview">
-          <div><dt>纯净度记录</dt><dd>{{ removePreview.affected_score_rows }}</dd></div>
-          <div><dt>出口属性</dt><dd>{{ removePreview.affected_attribute_rows }}</dd></div>
+          <div><dt>IPPure 评分</dt><dd>{{ removePreview.affected_score_rows }}</dd></div>
+          <div><dt>出口 IP 属性</dt><dd>{{ removePreview.affected_attribute_rows }}</dd></div>
           <div><dt>节点历史</dt><dd>{{ removePreview.affected_history_nodes }}</dd></div>
         </dl>
       </template>
@@ -375,7 +373,7 @@ async function save() {
         <label class="field">出口 IP
           <input v-model="draft.ip" name="ip" required maxlength="64" placeholder="精确 IPv4 或 IPv6" :disabled="busy || mode !== 'add'" />
         </label>
-        <label class="field">IPPure 纯净度评分（0–100 整数，越低越优）
+        <label class="field">IPPure 评分（0–100 的整数，分数越低风险越低）
           <input v-model.number="draft.score" type="number" name="score" required min="0" max="100" step="1" placeholder="填写 0–100 整数" :disabled="busy" />
         </label>
         <p class="hint">修改后的 IPPure 评分供同一出口 IP 的节点优先复用 24 小时。如需移除该出口缓存，请关闭弹窗后点击该行的「删除」。</p>

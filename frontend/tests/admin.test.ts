@@ -296,7 +296,7 @@ describe('运行概览与报告', () => {
     wrapper = mount(App, { attachTo: document.body })
     await flushPromises()
     const funnel = wrapper.get('[data-testid="overview-funnel"]')
-    expect(funnel.text()).toContain('双轨模式')
+    expect(funnel.text()).toContain('应用出口属性规则')
     expect(funnel.get('.funnel-list a[href="#nodes?role=rejected&reject_stage=fixed_exit&run_id=20261220-210000-funnel-1"]').text()).toContain('淘汰 15')
     expect(funnel.get('.funnel-list a[href="#nodes?role=standby&run_id=20261220-210000-funnel-1"]').text()).toContain('候补 10')
     expect(funnel.get('a[href="#nodes?role=winner&run_id=20261220-210000-funnel-1"]').text()).toContain('查看已发布主选')
@@ -467,7 +467,7 @@ describe('运行概览与报告', () => {
     expect(submit).toHaveBeenCalledWith('/api/dynamic-exits/clear', 'POST', { scope: 'node', id })
   })
 
-  it('双轨分页查看属性与评分缓存，无分属性行编辑发 POST，校验整数评分与删除前影响预览', async () => {
+  it('分页查看出口属性与 IPPure 评分，编辑无评分行发 POST，校验整数评分与删除前影响预览', async () => {
     const ip = '192.0.2.7'
     const attrOnlyIp = '192.0.2.8'
     const result = {
@@ -475,7 +475,7 @@ describe('运行概览与报告', () => {
       items: [
         {
           ip, ip_family: 'ipv4', country: 'JP', sources: ['订阅甲', '订阅乙'], names: ['节点七'],
-          score: 30, attr_status: 'partial', is_residential: true, is_broadcast: null,
+          score: 0, attr_status: 'partial', is_residential: true, is_broadcast: null,
           asn: 2516, as_organization: 'KDDI', updated: '2026-12-13T00:00:00'
         },
         {
@@ -488,6 +488,10 @@ describe('运行概览与报告', () => {
     request.mockImplementation((path: string, init: RequestInit) => init.method === 'GET'
       ? json(result) : submit(path, init.method, JSON.parse(String(init.body))))
     await visit('score-cache')
+    expect(wrapper.get('.scores thead').text()).toContain('IPPure 评分')
+    expect(wrapper.get('.scores thead').text()).toContain('出口 IP 属性')
+    expect(wrapper.findAll('td[data-label="IPPure 评分"]').map(cell => cell.text())).toEqual(['0%', '无评分'])
+    expect(wrapper.text()).not.toMatch(/轨道|双轨/)
     expect(wrapper.text()).toContain('节点七')
     expect(wrapper.text()).toContain('订阅甲、订阅乙')
     expect(wrapper.text()).toContain('住宅')
@@ -499,8 +503,8 @@ describe('运行概览与报告', () => {
     expect(request.mock.calls.at(-1)?.[0]).toContain('page=2')
     await wrapper.get('[aria-label="住宅属性筛选"]').setValue('true')
     await wrapper.get('[aria-label="国家或地区"]').setValue('JP')
-    await wrapper.get('[aria-label="纯净度阈值"]').setValue('0')
-    await wrapper.get('[aria-label="纯净度比较方式"]').setValue('gt')
+    await wrapper.get('[aria-label="IPPure 评分阈值"]').setValue('0')
+    await wrapper.get('[aria-label="IPPure 评分比较方式"]').setValue('gt')
     await flushPromises()
     const filteredUrl = String(request.mock.calls.at(-1)?.[0])
     expect(filteredUrl).toContain('country=JP')
@@ -523,7 +527,7 @@ describe('运行概览与报告', () => {
     input('[name=score]', '18')
     await click('保存评分')
     expect(submit).toHaveBeenCalledWith('/api/score-cache', 'POST', { ip: attrOnlyIp, score: 18 })
-    await click('新增评分')
+    await click('新增 IPPure 评分')
     input('[name=ip]', '::1')
     input('[name=score]', '12')
     await click('保存评分')
@@ -565,7 +569,7 @@ describe('运行概览与报告', () => {
     await click('确认清理全部')
     expect(submit).toHaveBeenCalledWith('/api/exit-attributes/clear', 'POST', { scope: 'all' })
     expect(document.querySelector('[role=dialog]')).toBeNull()
-    expect(toasts.value[0].message).toContain('6 条纯净度、5 条出口属性和 3 条节点历史')
+    expect(toasts.value[0].message).toContain('6 条 IPPure 评分、5 条出口 IP 属性和 3 条节点历史')
     expect(wrapper.text()).toContain('24 小时缓存命中节点7 个')
   })
 
@@ -635,7 +639,7 @@ describe('运行概览与报告', () => {
     expect(counts).toContain('改名后再次排除关键词3移除 1')
   })
 
-  it('按节点去重展示回退数量，仅保留 IPPure 纯净度缓存统计（无 CF/IG 残留）', async () => {
+  it('按节点去重展示回退数量，仅保留 IPPure 评分缓存统计（无 CF/IG 残留）', async () => {
     status.value = { ...idle(), last_run: {
       ok: true, started_at: '09:00', purity_enabled: true,
       cache_hit_nodes: 7, cache_fallback_nodes: 2, purity_cache_hit: 6, purity_cache_fallback: 0
@@ -645,7 +649,7 @@ describe('运行概览与报告', () => {
     expect(text).toContain('出口 IP 评分缓存')
     expect(text).toContain('24 小时缓存命中节点7 个')
     expect(text).toContain('失败回退节点2 个（按节点去重）')
-    expect(text).toContain('IPPure 纯净度24 小时缓存命中 6 · 失败回退 0')
+    expect(text).toContain('IPPure 评分24 小时缓存命中 6 · 失败回退 0')
     expect(text).not.toContain('CF 风险')
     expect(text).not.toContain('IG 风险')
     status.value = { ...idle(), last_run: { ok: true, started_at: '08:00' } }
@@ -665,7 +669,7 @@ describe('运行概览与报告', () => {
     expect(wrapper.findAll('.node-counts tbody tr').map(row => row.text())).toEqual([
       '总加载节点8000—', '国家或地区筛选后3000移除 5000', '去重后2000移除 1000',
       '排除关键词后1000移除 1000', '排除协议后500移除 500', '连通性筛选后350移除 150',
-      '纯净度过滤后0移除 350', '最终发布0—'
+      '风险评分筛选后0移除 350', '最终发布0—'
     ])
     status.value = { ...idle(), last_run: {
       ok: false, started_at: '09:00', included_countries: [], total_in: 4, country_kept: 4,
@@ -923,7 +927,7 @@ describe('配置视图', () => {
     expect(wrapper.text()).toContain('前置到后置链路（含重试）2 分 30 秒')
     expect(wrapper.text()).toContain('连通性采样15 分 20 秒')
     expect(wrapper.text()).toContain('查询出口 IP 和地区10 分 22 秒')
-    expect(wrapper.text()).toContain('IPPure 双轨实测11 分 20 秒')
+    expect(wrapper.text()).toContain('查询 IPPure 评分和出口属性11 分 20 秒')
     expect(wrapper.text()).not.toContain('CF（IPPure）实测')
     expect(wrapper.text()).not.toContain('IG Systems 实测')
     expect(wrapper.text()).toContain('耗时不能相加')
@@ -984,12 +988,14 @@ describe('配置视图', () => {
     expect(wrapper.find('nav [href="#detection"] .dirty-dot').exists()).toBe(true)
   })
 
-  it('检测策略四栏支持切换双轨运行模式，规则页移除 LinuxDo 并支持策略变更差异预览', async () => {
+  it('检测策略四栏支持切换出口属性规则，规则页移除 LinuxDo 并支持策略变更差异预览', async () => {
     await visit('detection')
     expect(wrapper.findAll('.tab-strip button').map(btn => btn.text())).toEqual([
-      '连通与出口验证', 'IPPure 纯净度', '出口属性与模式', '前置节点'
+      '连通与出口验证', 'IPPure 评分', '出口属性与模式', '前置节点'
     ])
     await click('出口属性与模式')
+    expect(wrapper.text()).not.toMatch(/轨道|双轨|dual_track/)
+    expect(wrapper.text()).toContain('应用出口属性规则')
     await wrapper.get('input[name=purity_attr_mode][value=dual_track]').setValue(true)
     await wrapper.get('[name=attribute_filter_enabled]').trigger('click')
     await wrapper.get('[name=attribute_require_residential]').trigger('click')

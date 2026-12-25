@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { api, type Config, type PolicyPreviewRequest, type PolicyPreviewResponse } from '@/api'
 import { busy, errorText, report, runTask, status } from '@/state'
 import { dirty, draft } from '@/settings'
+import { modeLabel } from '@/nodesMeta'
 import OptionRow from '@/components/OptionRow.vue'
 import Icon from '@/components/icons/Icon.vue'
 
@@ -116,7 +117,7 @@ watch([() => props.config.ini_url, () => report.value?.finished_at], () => void 
       </label>
     </div>
     <OptionRow v-model="draft.attribute_group_enabled" name="attribute_group_enabled" label="启用独立出口属性优选组（🏠 住宅非广播优选）">
-      双轨正式生效模式下，从非 HTTP 节点中筛选明确住宅且非广播的成员生成「🏠 住宅非广播优选」（空组回退 REJECT），自动挂载至「🚀 手动选择」与「🤖 国外AI」。
+      在「检测策略」选择「{{ modeLabel('dual_track') }}」后，系统会将住宅且非广播的非 HTTP 节点加入「🏠 住宅非广播优选」。该组会加入「🚀 手动选择」与「🤖 国外AI」，为空时使用 REJECT。
     </OptionRow>
   </section>
 

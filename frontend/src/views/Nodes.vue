@@ -22,11 +22,11 @@ import {
   formatTime,
   modeLabel,
   networkSourceLabel,
-  puritySourceLabel,
   rejectStageLabel,
   residentialBadge,
   roleBadge,
-  runKindLabel
+  runKindLabel,
+  scoreInfo
 } from '@/nodesMeta'
 import Icon from '@/components/icons/Icon.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -59,6 +59,7 @@ const size = ref(50)
 
 const activeRunId = ref<string | null>(null)
 const activeMode = ref<string | null>(null)
+const emptyScoreLabel = computed(() => activeMode.value === 'exit_only' ? '未启用评分' : '无评分')
 const items = ref<NodeListItem[]>([])
 const total = ref(0)
 const facets = ref<NodesFacets>({ by_role: {}, by_attr_status: {}, countries: [] })
@@ -473,7 +474,7 @@ onUnmounted(() => {
       <div class="empty-icon"><Icon name="nodes" size="xl" /></div>
       <h2 class="justify-center mt-3">暂无检测批次记录</h2>
       <p class="hint mt-2 max-w-lg mx-auto">
-        执行一次检测后即可在此查看每个节点的出口观测、双轨属性与去留原因。
+        运行检测后，可查看每个节点的风险评分、出口 IP 属性和去留原因。
       </p>
       <div class="flex flex-wrap justify-center gap-3 mt-5">
         <button type="button" class="btn btn-primary" :disabled="busy || running" @click="runTask('run')">
@@ -560,15 +561,15 @@ onUnmounted(() => {
             <span v-if="asnInvalid" class="error-text text-xs" role="status">ASN 需为正整数</span>
           </div>
 
-          <div class="score-range" aria-label="IPPure 纯净度区间">
-            <span class="text-xs text-[var(--muted)] whitespace-nowrap">纯净度</span>
+          <div class="score-range" aria-label="风险评分区间">
+            <span class="text-xs text-[var(--muted)] whitespace-nowrap">风险评分</span>
             <input
               v-model.number="scoreMin"
               type="number"
               min="0"
               max="100"
               class="filter-input score-input tabular"
-              aria-label="纯净度下限"
+              aria-label="风险评分下限"
               placeholder="0"
               :disabled="unscoredOnly"
             />
@@ -579,13 +580,13 @@ onUnmounted(() => {
               min="0"
               max="100"
               class="filter-input score-input tabular"
-              aria-label="纯净度上限"
+              aria-label="风险评分上限"
               placeholder="100"
               :disabled="unscoredOnly"
             />
           </div>
 
-          <label class="protocol">
+          <label class="protocol" title="仅显示 IPPure 评分和 IPQuery 备用评分都为空的节点">
             <input v-model="unscoredOnly" type="checkbox" name="unscored_only" />
             <span>仅看未评分</span>
           </label>
@@ -652,8 +653,8 @@ onUnmounted(() => {
                 <tr>
                   <th>节点 / 协议 / 延迟</th>
                   <th>实测出口</th>
-                  <th>纯净度（轨道 A）</th>
-                  <th>出口属性（轨道 B）</th>
+                  <th>风险评分</th>
+                  <th>出口 IP 属性</th>
                   <th>去留结论</th>
                 </tr>
               </thead>
@@ -690,10 +691,12 @@ onUnmounted(() => {
                     </div>
                   </td>
                   <td>
-                    <div class="mono font-semibold text-sm text-[var(--ink)]">
-                      {{ row.purity_score != null ? row.purity_score : '—' }}
-                    </div>
-                    <small>{{ puritySourceLabel(row.purity_source, activeMode) }}</small>
+                    <template v-if="row.purity_score != null">
+                      {{ scoreInfo(row.purity_source).label }}
+                      <strong class="tabular text-sm text-[var(--ink)]">{{ row.purity_score }}</strong>
+                      <small>{{ scoreInfo(row.purity_source).note }}</small>
+                    </template>
+                    <small v-else>{{ emptyScoreLabel }}</small>
                   </td>
                   <td>
                     <div class="flex flex-wrap items-center gap-1">
@@ -752,7 +755,10 @@ onUnmounted(() => {
               </div>
               <div class="flex flex-wrap items-center gap-1.5 mt-2.5">
                 <NodeDelay :run-id="activeRunId" :node="row" />
-                <span class="chip mono tabular">纯净度 {{ row.purity_score != null ? row.purity_score : '—' }}</span>
+                <span class="chip tabular">
+                  <template v-if="row.purity_score != null">{{ scoreInfo(row.purity_source).label }} {{ row.purity_score }}</template>
+                  <template v-else>{{ emptyScoreLabel }}</template>
+                </span>
                 <span class="badge" :class="residentialBadge(row.is_residential, isAttrDisabled(row)).tone">
                   {{ residentialBadge(row.is_residential, isAttrDisabled(row)).label }}
                 </span>

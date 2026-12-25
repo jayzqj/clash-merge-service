@@ -128,7 +128,7 @@ async function clearCache() {
     emit('cleared')
     const totalCleared = (result.cleared_scores ?? 0) + (result.cleared_attributes ?? 0) + (result.cleared_history ?? 0)
     if (totalCleared > 0) {
-      notify(`已清除 ${result.cleared_scores} 条纯净度、${result.cleared_attributes} 条出口属性和 ${result.cleared_history} 条节点历史。`)
+      notify(`已清除 ${result.cleared_scores} 条 IPPure 评分、${result.cleared_attributes} 条出口 IP 属性和 ${result.cleared_history} 条节点历史。`)
     } else {
       notify('没有匹配的缓存记录。', 'info')
     }
@@ -142,7 +142,7 @@ async function clearCache() {
 
 <template>
   <button type="button" class="btn btn-secondary ml-auto" :disabled="busy || running" @click="open"
-    :title="running ? '任务结束后可清理缓存' : '按范围预览并清理纯净度、出口属性和历史记录'">
+    :title="running ? '任务结束后可清理缓存' : '按范围预览并清理 IPPure 评分、出口 IP 属性和历史记录'">
     <Icon name="delete" size="sm" />清理缓存
   </button>
   <BaseDialog :show="show" title="清理属性与评分缓存" width="narrow" @close="!busy && (show = false)">
@@ -166,12 +166,12 @@ async function clearCache() {
       </p>
       <dl v-else-if="preview" class="impact-grid tabular" data-testid="clear-cache-preview">
         <div><dt>影响出口</dt><dd>{{ preview.affected_exits }}</dd></div>
-        <div><dt>纯净度记录</dt><dd>{{ preview.affected_score_rows }}</dd></div>
-        <div><dt>出口属性</dt><dd>{{ preview.affected_attribute_rows }}</dd></div>
+        <div><dt>IPPure 评分</dt><dd>{{ preview.affected_score_rows }}</dd></div>
+        <div><dt>出口 IP 属性</dt><dd>{{ preview.affected_attribute_rows }}</dd></div>
         <div><dt>节点历史</dt><dd>{{ preview.affected_history_nodes }}</dd></div>
       </dl>
 
-      <p class="hint">当前订阅与执行计划保持不变。清理后将在下次完整检测时重新采集 IPPure 纯净度与出口属性。</p>
+      <p class="hint">下次完整检测时会重新获取已清理的 IPPure 评分和出口 IP 属性。</p>
       <p v-if="running || failure" class="alert" role="alert">{{ running ? '任务执行中，请在结束后清理缓存' : failure }}</p>
     </div>
     <template #footer>
