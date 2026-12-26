@@ -4,7 +4,8 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -15,6 +16,8 @@ from fastapi.testclient import TestClient
 from app import notify, pipeline, runtime, web
 from app.config import Config, DEFAULTS
 from app.node_links import parse_link
+from app.schedule import now_cst
+from app.score_cache import ScoreCache
 from app.v2rayn import export_subscription, share_link
 
 
@@ -229,6 +232,12 @@ class SubscriptionTests(unittest.TestCase):
         path.write_text(yaml.safe_dump({"proxies": nodes}, allow_unicode=True), encoding="utf-8")
         return path
 
+    def cache_expired_scores(self, scores):
+        with patch("app.score_cache.now_cst", return_value=now_cst() - timedelta(days=2)), \
+                closing(ScoreCache(self.root)) as cache:
+            for ip, score in scores.items():
+                cache._write(ip, "score", {"score": score})
+
     def test_download_uses_current_publication(self):
         self.publish([node(), node(name="fronted", **{"dialer-proxy": "front"})])
         response = self.client.get(self.path)
@@ -238,6 +247,7 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(response.headers["x-subscription-nodes"], "1")
         self.assertEqual(response.headers["x-subscription-skipped"], "1")
         self.assertEqual(base64.b64decode(response.content).decode(), share_link(node(name="?% 🇯🇵 日本01 ❓")))
+        self.cache_expired_scores({"192.0.2.1": 3})
         self.publish([node(name="3% 🇹🇼 台湾 ⚠️ 频道 192.0.2.1")])
         self.assertEqual(base64.b64decode(self.client.get(self.path).content).decode(),
                          share_link(node(name="3% 🇹🇼 台湾01 ⚠️ 192.0.2.1")))
@@ -246,8 +256,9 @@ class SubscriptionTests(unittest.TestCase):
         front = "0% 【本轮前置-1】 🇺🇸 美国 RackNerd · VLESS Reality 192.0.2.1"
         back = "2% 🇺🇸 美国 静态31 192.0.2.2"
         other = "3% 🇯🇵 日本 🔄 @channel 2001:db8::1"
-        nodes = [node(name=front), node(name=back, **{"dialer-proxy": front}), node(name=other),
-                 node(name="4% 🇺🇸 美国 静态32 192.0.2.3", **{"dialer-proxy": front})]
+        self.cache_expired_scores({"192.0.2.1": 0, "192.0.2.2": 2, "2001:db8::1": 3, "192.0.2.3": 4})
+        nodes = [node(name=front), node(name=back, port=444, **{"dialer-proxy": front}), node(name=other, port=445),
+                 node(name="4% 🇺🇸 美国 静态32 192.0.2.3", port=446, **{"dialer-proxy": front})]
         group = {"name": "🎯 纯净优选", "type": "select", "proxies": [other, back, "DIRECT"]}
         path = self.publish(nodes)
         original = yaml.safe_dump({"proxies": nodes, "proxy-groups": [group]}, allow_unicode=True)

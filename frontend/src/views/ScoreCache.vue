@@ -244,7 +244,7 @@ async function save() {
     </div>
   </div>
   <p class="hint mb-4">
-    IPPure 评分越低，风险越低。相同出口 IP 的评分自采集起 24 小时内有效，过期记录仅供参考。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
+    IPPure 评分越低，风险越低。采集后 24 小时内直接复用，过期后检测时重新查询。未取得新分时，沿用同一出口 IP 的过期评分。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
   </p>
   <SourceApi v-if="showApi && config" :config="config" scores-only @close="showApi = false" />
 

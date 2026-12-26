@@ -341,7 +341,7 @@ export interface NodeListItem {
   exit_status: string
   country_code: string | null
   purity_score: number | null
-  purity_source: 'current' | 'daily' | 'history' | 'none' | string | null
+  purity_source: 'current' | 'daily' | 'history' | 'expired_cache' | 'ipquery_fallback' | 'none' | string | null
   cached_score?: CachedScore
   attr_status: AttrStatus | string | null
   is_residential: boolean | null
@@ -460,7 +460,7 @@ export interface NodeDetailResponse {
   }
   purity: {
     fraud_score: number | null
-    source: 'current' | 'daily' | 'history' | 'none' | string | null
+    source: NodeListItem['purity_source']
     cached_score?: CachedScore
     in_low_purity_group: boolean
     threshold: number | null

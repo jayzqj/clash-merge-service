@@ -491,6 +491,7 @@ describe('运行概览与报告', () => {
     await visit('score-cache')
     expect(wrapper.get('.scores thead').text()).toContain('IPPure 评分')
     expect(wrapper.get('.scores thead').text()).toContain('出口 IP 属性')
+    expect(wrapper.text()).toContain('沿用同一出口 IP 的过期评分')
     const scoreCells = wrapper.findAll('td[data-label="IPPure 评分"]')
     expect(scoreCells[0].text()).toContain('0%')
     expect(scoreCells[0].text()).toContain('已过期')

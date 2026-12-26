@@ -309,7 +309,7 @@ def prefix_purity_names(proxies: list[dict], purity: dict, *, settings=None, res
             source = "Q" if rec.get("score_source") == "ipquery_fallback" else ""
             node["name"] = f"{source}{purity_score}% {node.get('name', '')}"
             stats["purity_prefixed"] += 1
-            if rec.get("score_source") == "history":
+            if rec.get("score_source") in ("history", "expired_cache"):
                 stats["purity_reused"] += 1
         elif show_purity:
             stats["unmeasured_kept"] += 1

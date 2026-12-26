@@ -1,4 +1,4 @@
-"""Node history for verified scores within the 24-hour cache window.
+"""Verified node history and exact-exit IPPure score fallback.
 
 Keys hash the full connection identity, so renames keep history but
 changed credentials do not. No proxy credentials are stored here.
@@ -201,30 +201,50 @@ def load_history(cfg) -> dict:
         return {}
 
 
+def _scores_by_exit(cfg) -> tuple[dict, dict]:
+    """Keep expired scores separate so only a known exit can use them after a refresh fails."""
+    fresh, expired = {}, {}
+    allow_expired = cfg.data.get("purity_enabled", True) and cfg.data.get("purity_attr_mode") != "exit_only"
+    for row in list_ip_scores(cfg.path.parent):
+        age = score_cache.score_age(row["updated"])
+        if "score" not in row or age is None:
+            continue
+        if age < score_cache.SCORE_TTL:
+            fresh[_exit_hash(row["ip"])] = row
+        elif allow_expired:
+            expired[_exit_hash(row["ip"])] = row
+    return fresh, expired
+
+
+def _cached_result(row: dict, source: str) -> dict:
+    return {"score": row["score"], "score_source": source, "measured": False,
+            "purity_measured_at": row["updated"]}
+
+
 def published_scores(cfg, proxies):
     """Read validated node history without changing scores or measurement dates."""
     history = load_history(cfg)
-    fresh = {row["ip"]: row for row in list_ip_scores(cfg.path.parent)
-             if "score" in row and score_cache.score_fresh(row["updated"])}
+    fresh, expired = _scores_by_exit(cfg)
     results = {}
     for proxy in proxies:
         name = proxy.get("name", "")
         ip = normalized_ip(name.rpartition(" ")[2])
         entry = history.get(_key(proxy), {})
-        if ip and entry.get("exit_hash") != _exit_hash(ip):
+        exit_hash = _exit_hash(ip) if ip else None
+        if ip and entry.get("exit_hash") != exit_hash:
             entry = {}
         prefix = SCORE_PREFIX.match(name)
-        if ip in fresh:
-            record = {"score": fresh[ip]["score"], "score_source": "daily",
-                      "purity_measured_at": fresh[ip]["updated"]}
-            country = valid_country_code(fresh[ip].get("country") or entry.get("country"))
+        if exit_hash in fresh:
+            record = _cached_result(fresh[exit_hash], "daily")
+            country = valid_country_code(fresh[exit_hash].get("country") or entry.get("country"))
             if country:
                 record["country"] = country
+        elif score_cache.score_fresh(entry.get("purity_measured_at")):
+            record = dict(entry, score_source="history", measured=False)
+        elif exit_hash in expired:
+            record = _cached_result(expired[exit_hash], "expired_cache")
         elif prefix and prefix.group("ipquery"):
             record = {"score": parse_score(name), "score_source": "ipquery_fallback"}
-        elif (score_cache.score_fresh(entry.get("purity_measured_at"))
-              and (not ip or entry.get("exit_hash") == _exit_hash(ip))):
-            record = dict(entry, score_source="history", measured=False)
         else:
             record = {}
         if ip:
@@ -247,8 +267,7 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
     purity_enabled = bool(cfg.data.get("purity_enabled", True))
     history = load_history(cfg)
     now = score_cache.now_cst().isoformat()
-    fresh = {_exit_hash(row["ip"]): row for row in list_ip_scores(cfg.path.parent)
-             if "score" in row and score_cache.score_fresh(row["updated"])}
+    fresh, expired = _scores_by_exit(cfg)
     results = {k: dict(v) for k, v in purity.items()}
     for proxy in proxies:
         key = dedup_key(proxy)
@@ -259,26 +278,24 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
             continue
         cached = history.get(cached_key, {})
         exit_ip = normalized_ip(rec.get("exit_ip"))
-        if exit_ip:
-            exit_hash = _exit_hash(exit_ip)
-            if cached.get("exit_hash") != exit_hash:
-                # Reapply reads node history without the current probe's mismatch flag.
-                history.pop(cached_key, None)
-                cached = {"exit_hash": exit_hash}
+        exit_hash = _exit_hash(exit_ip) if exit_ip else None
+        if exit_ip and cached.get("exit_hash") != exit_hash:
+            cached = {"exit_hash": exit_hash}
         if rec.get("purity_ip_mismatch") or rec.get("purity_mismatch_ip"):
+            # Discard the other IP's response. The verified exit can still have its own score.
             rec.update(score=None, score_source="none", measured=False)
-            continue
+            rec.pop("purity_measured_at", None)
+            if not exit_ip:
+                continue
         # Stage 1: maintain fraudScore Track A only (CF/IG retired from main flow).
         rec.pop("cf_score", None)
         rec.pop("ig_score", None)
         source = "score_source"
         if rec.get(source) == "ipquery_fallback":
             rec.update(score=None, score_source="none", measured=False)
-        cached_score = fresh.get(_exit_hash(exit_ip) if exit_ip else cached.get("exit_hash"))
-        if cached_score and not rec.get("measured"):
-            rec.update(score=cached_score["score"], measured=False,
-                       score_source="daily" if purity_enabled and exit_ip else "history",
-                       purity_measured_at=cached_score["updated"])
+        cached_score = fresh.get(exit_hash or cached.get("exit_hash"))
+        if cached_score and not (rec.get("measured") and valid_score("score", rec.get("score"))):
+            rec.update(_cached_result(cached_score, "daily" if purity_enabled and exit_ip else "history"))
         valid = valid_score("score", rec.get("score"))
         if valid and (rec.get("measured") or rec.get(source) in ("daily", "history")):
             if rec.get("measured"):
@@ -290,9 +307,10 @@ def apply_history(cfg, proxies: list[dict], purity: dict, source_ids=None) -> di
                 cached["purity_measured_at"] = now
         elif (valid_score("score", cached.get("score"))
               and score_cache.score_fresh(cached.get("purity_measured_at"))):
-            rec["score"] = cached["score"]
-            rec[source] = "history"
-            rec["purity_measured_at"] = cached["purity_measured_at"]
+            rec.update(score=cached["score"], score_source="history", measured=False,
+                       purity_measured_at=cached["purity_measured_at"])
+        elif exit_hash in expired:
+            rec.update(_cached_result(expired[exit_hash], "expired_cache"))
         else:
             rec.update(score=None, score_source="none", measured=False)
             if purity_enabled and score_rate_limited(rec):

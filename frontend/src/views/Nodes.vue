@@ -762,7 +762,10 @@ onUnmounted(() => {
               <div class="flex flex-wrap items-center gap-1.5 mt-2.5">
                 <NodeDelay :run-id="activeRunId" :node="row" />
                 <span class="chip tabular">
-                  <template v-if="row.purity_score != null">{{ scoreInfo(row.purity_source).label }} {{ row.purity_score }}</template>
+                  <template v-if="row.purity_score != null">
+                    {{ scoreInfo(row.purity_source).label }} {{ row.purity_score }}
+                    <small v-if="row.purity_source === 'expired_cache'"> · {{ scoreInfo(row.purity_source).note }}</small>
+                  </template>
                   <template v-else>{{ emptyScoreLabel }}</template>
                 </span>
                 <span v-if="row.attr_status === 'ip_mismatch'" class="badge danger">出口不匹配</span>

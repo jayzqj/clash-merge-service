@@ -547,14 +547,17 @@ async def reapply_rules(cfg: Config, state: ServiceState) -> dict:
         step_timer.start(step)
         async with make_client(timeout=60, cfg=cfg) as client:
             ini_text, ini = await _fetch_ini(cfg, client, report)
-            records = published_scores(cfg, proxies)
-            stripped = [dict(proxy, name=strip_score_prefix(proxy["name"])) for proxy in proxies]
+            # Standalone RackNerd nodes also participate in the subscription's score refresh.
+            all_proxies = proxies + racknerd
+            records = published_scores(cfg, all_proxies)
+            stripped = [dict(proxy, name=strip_score_prefix(proxy["name"])) for proxy in all_proxies]
             prefix_settings = (
                 {**cfg.data, "purity_enabled": False}
                 if cfg.purity_attr_mode == "exit_only" else cfg.data
             )
-            renamed, stats = prefix_purity_names(stripped, records, settings=prefix_settings,
-                                                  reserved={group.name for group in ini.groups})
+            prefixed, stats = prefix_purity_names(stripped, records, settings=prefix_settings,
+                                                   reserved={group.name for group in ini.groups})
+            renamed, racknerd = prefixed[:len(proxies)], prefixed[len(proxies):]
             report.update(stats)
             mapping = {old["name"]: new["name"] for old, new in zip(proxies, renamed)}
             original_keys = {p["name"]: dedup_key(p) for p in proxies}

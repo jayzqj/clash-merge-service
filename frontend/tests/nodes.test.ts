@@ -365,7 +365,8 @@ describe('#nodes 节点与出口工作区', () => {
     const items = [
       sampleNodes.items[0],
       { ...sampleNodes.items[1], purity_source: 'ipquery_fallback', purity_score: 0 },
-      { ...sampleNodes.items[0], config_id: 'c'.repeat(64), purity_source: null, purity_score: 17 }
+      { ...sampleNodes.items[0], config_id: 'c'.repeat(64), purity_source: null, purity_score: 17 },
+      { ...sampleNodes.items[0], config_id: 'd'.repeat(64), purity_source: 'expired_cache', purity_score: 95 }
     ]
     request.mockImplementation((url: string) => {
       if (url.startsWith('/api/runs')) return json(sampleRuns)
@@ -382,6 +383,7 @@ describe('#nodes 节点与出口工作区', () => {
     expect(rows[1].text()).toContain('IPQuery 备用评分')
     expect(rows[2].text()).toContain('来源未记录')
     expect(rows[2].text()).not.toMatch(/IPPure|IPQuery|无评分/)
+    expect(rows[3].text()).toContain('过期缓存兜底')
     await rows[1].trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="track-a-purity"] h3').text()).toBe('IPQuery 备用评分')
@@ -393,6 +395,8 @@ describe('#nodes 节点与出口工作区', () => {
     const cards = wrapper.findAll('.mobile-card')
     expect(cards[0].text()).toContain('IPPure 评分 8')
     expect(cards[1].text()).toContain('IPQuery 备用评分 0')
+    expect(cards[3].text()).toContain('IPPure 评分 95')
+    expect(cards[3].text()).toContain('过期缓存兜底')
     wrapper.unmount()
   })
 

@@ -159,7 +159,7 @@ const modes = [
   <section v-show="tab === 'purity'" class="panel block-panel">
     <h2><Icon name="shield" />IPPure 评分</h2>
     <OptionRow v-model="draft.purity_enabled" name="purity_enabled" label="查询 IPPure 评分">
-      IPPure 评分为 0–100，分数越低，风险越低。同一出口 IP 优先复用 24 小时内的评分。「🎯 纯净优选」只采用 IPPure 评分，默认上限为 15。
+      IPPure 评分为 0–100，分数越低，风险越低。同一出口 IP 的评分在 24 小时内直接复用，过期后重新查询。未取得新分时，沿用该出口的过期评分参与筛选和发布。「🎯 纯净优选」只采用 IPPure 评分，默认上限为 15。
     </OptionRow>
     <OptionRow v-model="draft.purity_filter_enabled" name="purity_filter_enabled" label="按风险评分筛选">
       IPPure 限流且没有可用评分时，系统会尝试使用 IPQuery 备用评分（节点名称中标为 Q）。默认排除无评分（?%）的节点，豁免节点除外。

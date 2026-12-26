@@ -84,6 +84,7 @@ export function scoreInfo(source?: string | null) {
     case 'current': return { label: 'IPPure 评分', note: '本次实测' }
     case 'daily': return { label: 'IPPure 评分', note: '24 小时缓存' }
     case 'history': return { label: 'IPPure 评分', note: '历史记录' }
+    case 'expired_cache': return { label: 'IPPure 评分', note: '过期缓存兜底' }
     case 'ipquery_fallback': return { label: 'IPQuery 备用评分', note: 'IPPure 无评分' }
     default: return { label: '风险评分', note: '来源未记录' }
   }

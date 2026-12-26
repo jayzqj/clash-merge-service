@@ -1,4 +1,4 @@
-"""Persist successful scores by exact exit IP. IPPure scores live for 24 hours."""
+"""Persist scores by exact exit IP and retry IPPure after 24 hours."""
 from __future__ import annotations
 
 import ipaddress
@@ -15,6 +15,7 @@ from app.schedule import now_cst
 
 log = logging.getLogger(__name__)
 SCORE_DB = "ip_scores.sqlite3"
+SCORE_TTL = timedelta(hours=24)
 IG_SCORE_METHOD = f"ig-bot-v1-{CF_SCORE_METHOD}"
 METRICS = {
     "score": ("purity", "measured", "exit_ip", "fraud-v1"),
@@ -35,14 +36,20 @@ def normalized_ip(value: object) -> str | None:
     return str(address)
 
 
-def score_fresh(stamp: str | None) -> bool:
+def score_age(stamp: str | None) -> timedelta | None:
+    """Only dated, non-future measurements are eligible for reuse."""
     if not isinstance(stamp, str):
-        return False
+        return None
     try:
         age = now_cst() - datetime.fromisoformat(stamp)
     except (ValueError, TypeError, OverflowError):
-        return False
-    return timedelta(0) <= age < timedelta(hours=24)
+        return None
+    return age if age >= timedelta(0) else None
+
+
+def score_fresh(stamp: str | None) -> bool:
+    age = score_age(stamp)
+    return age is not None and age < SCORE_TTL
 
 
 def valid_score(field: str, value: object) -> bool:
@@ -236,9 +243,9 @@ class ScoreCache:
 def cache_counts(config, records: dict) -> dict:
     enabled = bool(config.data.get("purity_enabled", True))
     counts = {}
-    for source, label in (("daily", "hit"), ("history", "fallback")):
-        nodes = {key for key, record in records.items()
-                 if enabled and record.get("connected") and record.get("score_source") == source}
-        counts[f"purity_cache_{label}"] = len(nodes)
-        counts[f"cache_{label}_nodes"] = len(nodes)
+    for label, sources in (("hit", ("daily",)), ("fallback", ("history", "expired_cache"))):
+        count = sum(1 for record in records.values()
+                    if enabled and record.get("connected") and record.get("score_source") in sources)
+        counts[f"purity_cache_{label}"] = count
+        counts[f"cache_{label}_nodes"] = count
     return counts
