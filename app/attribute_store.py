@@ -26,6 +26,7 @@ from app.ippure_parser import (
 from app.names import valid_country_code
 from app.purity_history import _replace_history
 from app.schedule import now_cst
+from app.score_cache import score_fresh, valid_score
 
 log = logging.getLogger(__name__)
 SCORE_DB = "ip_scores.sqlite3"
@@ -324,8 +325,10 @@ def list_merged_exit_attributes(
                     "sources": [],
                     "names": [],
                 })
-                if type(score) is int and 0 <= score <= 100:
+                if valid_score("score", score):
                     item["score"] = score
+                    item["score_checked_at"] = checked_at
+                    item["score_fresh"] = score_fresh(checked_at)
                 if not item["country"]:
                     item["country"] = valid_country_code(s_country)
                 if not item["updated"] or (checked_at and checked_at > item["updated"]):

@@ -1,4 +1,4 @@
-import type { DecisionRole } from './api'
+import type { CachedScore, DecisionRole } from './api'
 
 export type Tone = 'good' | 'amber' | 'danger' | 'blue' | 'neutral'
 
@@ -73,6 +73,10 @@ export function broadcastBadge(value: boolean | null | undefined, disabled = fal
   if (value === true) return { label: '广播', tone: 'amber' }
   if (value === false) return { label: '非广播', tone: 'good' }
   return { label: '未知', tone: 'amber' }
+}
+
+export function cachedScoreLabel(cache: CachedScore) {
+  return `IPPure 缓存 ${cache.score}% · ${cache.fresh ? '当前有效' : '已过期'}`
 }
 
 export function scoreInfo(source?: string | null) {

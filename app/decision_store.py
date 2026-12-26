@@ -947,12 +947,24 @@ def _source_summary(conn: sqlite3.Connection, run_id: str, config_id: str) -> tu
     return len(distinct_sources), has_mcii
 
 
+# Earlier runs cleared the mismatch status along with the rejected IPPure data.
+# Recover it only from the same probe, including when filtering before pagination.
+_NODE_DECISIONS = """(
+    SELECT p.*, COALESCE(p.attr_status, (
+        SELECT o.status FROM exit_observations o
+        WHERE o.run_id = p.run_id AND o.probe_id = p.probe_id
+          AND o.source_group = 'ippure' AND o.status = 'ip_mismatch'
+        LIMIT 1
+    )) AS evidence_status
+    FROM publish_decisions p
+)"""
+
 _ROLE_CONDITIONS = {
     "winner": "d.decision_role = 'winner'",
     "standby": "d.decision_role = 'standby'",
     "rejected": "d.decision_role = 'rejected'",
-    "ip_mismatch": "d.attr_status = 'ip_mismatch'",
-    "attr_incomplete": "(d.attr_status IS NULL OR d.attr_status IN ('partial', 'failed', 'expired'))",
+    "ip_mismatch": "d.evidence_status = 'ip_mismatch'",
+    "attr_incomplete": "(d.evidence_status IS NULL OR d.evidence_status IN ('partial', 'failed', 'expired'))",
 }
 
 
@@ -998,7 +1010,8 @@ def query_nodes(
         mode = run_row["mode"] if run_row else None
 
         attr_rows = conn.execute(
-            "SELECT COALESCE(attr_status, 'unknown') AS st, COUNT(*) AS cnt FROM publish_decisions WHERE run_id = ? GROUP BY st",
+            "SELECT COALESCE(evidence_status, 'unknown') AS st, COUNT(*) AS cnt "
+            f"FROM {_NODE_DECISIONS} WHERE run_id = ? GROUP BY st",
             (resolved,),
         ).fetchall()
         by_attr_status = {r["st"]: r["cnt"] for r in attr_rows}
@@ -1016,7 +1029,7 @@ def query_nodes(
             clauses.append("d.reject_stage = ?")
             params.append(reject_stage)
         if attr_status:
-            clauses.append("d.attr_status = ?")
+            clauses.append("d.evidence_status = ?")
             params.append(attr_status)
         for col, val in (("d.is_residential", is_residential), ("d.is_broadcast", is_broadcast)):
             if val == "true":
@@ -1053,7 +1066,7 @@ def query_nodes(
         # Count each configuration once per source, even with multiple aliases.
         counts = ", ".join(f"COUNT(CASE WHEN {condition} THEN 1 END) AS {key}"
                            for key, condition in _ROLE_CONDITIONS.items())
-        base = "publish_decisions d LEFT JOIN config_identities ci ON ci.config_id = d.config_id"
+        base = f"{_NODE_DECISIONS} d LEFT JOIN config_identities ci ON ci.config_id = d.config_id"
         by_source = [dict(row) for row in conn.execute(
             f"""SELECT sr.source_id, COUNT(*) AS 'all', {counts}
                 FROM {base}
@@ -1086,8 +1099,7 @@ def query_nodes(
                         WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id) AS source_count,
                        (SELECT MAX(CASE WHEN sr.source_origin = 'upstream_mcii' THEN 1 ELSE 0 END)
                         FROM source_refs sr WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id) AS has_mcii
-                FROM publish_decisions d
-                LEFT JOIN config_identities ci ON ci.config_id = d.config_id
+                FROM {base}
                 LEFT JOIN chain_probes cp ON cp.probe_id = d.probe_id
                 WHERE {where}
                 ORDER BY
@@ -1118,7 +1130,7 @@ def query_nodes(
                 "country_code": r["country_code"],
                 "purity_score": r["purity_score"],
                 "purity_source": r["purity_source"],
-                "attr_status": r["attr_status"],
+                "attr_status": r["evidence_status"],
                 "is_residential": _int_bool(r["is_residential"]),
                 "is_broadcast": _int_bool(r["is_broadcast"]),
                 "asn": r["asn"],
@@ -1166,8 +1178,8 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
         threshold = policy.get("purity_threshold", default_threshold)
 
         row = conn.execute(
-            """SELECT d.*, ci.exit_identity_id, ci.server_masked, ci.transport, ci.norm_version
-               FROM publish_decisions d
+            f"""SELECT d.*, ci.exit_identity_id, ci.server_masked, ci.transport, ci.norm_version
+               FROM {_NODE_DECISIONS} d
                LEFT JOIN config_identities ci ON ci.config_id = d.config_id
                WHERE d.run_id = ? AND d.config_id = ?""",
             (resolved, config_id),
@@ -1278,8 +1290,8 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
                 "threshold": threshold,
             },
             "attributes": {
-                "source": "ippure" if row["attr_status"] not in (None, "disabled") else None,
-                "status": row["attr_status"],
+                "source": "ippure" if row["evidence_status"] not in (None, "disabled") else None,
+                "status": row["evidence_status"],
                 "is_residential": _int_bool(row["is_residential"]),
                 "is_broadcast": _int_bool(row["is_broadcast"]),
                 "asn": row["asn"],

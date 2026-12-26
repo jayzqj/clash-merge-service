@@ -17,6 +17,7 @@ import { busy, errorText, routeQuery, runTask } from '@/state'
 import {
   attrStatusBadge,
   broadcastBadge,
+  cachedScoreLabel,
   countryDisplay,
   exitStatusBadge,
   formatTime,
@@ -696,7 +697,12 @@ onUnmounted(() => {
                       <strong class="tabular text-sm text-[var(--ink)]">{{ row.purity_score }}</strong>
                       <small>{{ scoreInfo(row.purity_source).note }}</small>
                     </template>
-                    <small v-else>{{ emptyScoreLabel }}</small>
+                    <template v-else>
+                      <small>{{ emptyScoreLabel }}</small>
+                      <small v-if="row.cached_score" class="block" :title="formatTime(row.cached_score.checked_at)">
+                        {{ cachedScoreLabel(row.cached_score) }}
+                      </small>
+                    </template>
                   </td>
                   <td>
                     <div class="flex flex-wrap items-center gap-1">
@@ -759,6 +765,8 @@ onUnmounted(() => {
                   <template v-if="row.purity_score != null">{{ scoreInfo(row.purity_source).label }} {{ row.purity_score }}</template>
                   <template v-else>{{ emptyScoreLabel }}</template>
                 </span>
+                <span v-if="row.attr_status === 'ip_mismatch'" class="badge danger">出口不匹配</span>
+                <span v-if="row.cached_score" class="text-xs text-[var(--muted)]">{{ cachedScoreLabel(row.cached_score) }}</span>
                 <span class="badge" :class="residentialBadge(row.is_residential, isAttrDisabled(row)).tone">
                   {{ residentialBadge(row.is_residential, isAttrDisabled(row)).label }}
                 </span>

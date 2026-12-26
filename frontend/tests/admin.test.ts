@@ -475,7 +475,8 @@ describe('运行概览与报告', () => {
       items: [
         {
           ip, ip_family: 'ipv4', country: 'JP', sources: ['订阅甲', '订阅乙'], names: ['节点七'],
-          score: 0, attr_status: 'partial', is_residential: true, is_broadcast: null,
+          score: 0, score_fresh: false, score_checked_at: '2026-12-11T21:43:00+08:00',
+          attr_status: 'partial', is_residential: true, is_broadcast: null,
           asn: 2516, as_organization: 'KDDI', updated: '2026-12-13T00:00:00'
         },
         {
@@ -490,7 +491,11 @@ describe('运行概览与报告', () => {
     await visit('score-cache')
     expect(wrapper.get('.scores thead').text()).toContain('IPPure 评分')
     expect(wrapper.get('.scores thead').text()).toContain('出口 IP 属性')
-    expect(wrapper.findAll('td[data-label="IPPure 评分"]').map(cell => cell.text())).toEqual(['0%', '无评分'])
+    const scoreCells = wrapper.findAll('td[data-label="IPPure 评分"]')
+    expect(scoreCells[0].text()).toContain('0%')
+    expect(scoreCells[0].text()).toContain('已过期')
+    expect(scoreCells[0].text()).toContain('2026-12-11 21:43:00 采集')
+    expect(scoreCells[1].text()).toBe('无评分')
     expect(wrapper.text()).not.toMatch(/轨道|双轨/)
     expect(wrapper.text()).toContain('节点七')
     expect(wrapper.text()).toContain('订阅甲、订阅乙')

@@ -30,10 +30,29 @@ from app.merge import config_id as proxy_id
 from app.pipeline import GUARD_MIN_PREVIOUS, GUARD_MIN_RATIO, _published_proxy_count
 from app.purity import retest_node
 from app.review import restriction
-from app.score_cache import normalized_ip
+from app.score_cache import list_ip_scores, normalized_ip, score_fresh
 from app.v2rayn import UnsupportedNode, share_link
 
 log = logging.getLogger(__name__)
+
+
+def _attach_cached_scores(directory: Path, entries: list[tuple[str | None, dict]]) -> None:
+    """Show the current exact-IP cache alongside missing batch scores."""
+    targets = [(ip, row) for value, row in entries if (ip := normalized_ip(value))]
+    if not targets:
+        return
+    try:
+        scores = list_ip_scores(directory, ips={ip for ip, _ in targets})
+    except (OSError, sqlite3.Error) as exc:
+        log.warning("Node score cache unavailable: %s", type(exc).__name__)
+        return
+    cached = {
+        item["ip"]: {"score": item["score"], "checked_at": item["updated"], "fresh": score_fresh(item["updated"])}
+        for item in scores if "score" in item
+    }
+    for ip, row in targets:
+        if ip in cached:
+            row["cached_score"] = cached[ip]
 
 
 def _snapshot_proxies(cfg, published):
@@ -189,8 +208,9 @@ def create_nodes_router(
         _user: str = Depends(check_auth),
     ):
         try:
-            return query_nodes(
-                _db_path(),
+            db_path = _db_path()
+            result = query_nodes(
+                db_path,
                 run_id=run_id,
                 role=role,
                 reject_stage=reject_stage.strip(),
@@ -207,6 +227,11 @@ def create_nodes_router(
                 page=page,
                 size=size,
             )
+            if result["mode"] != "exit_only":
+                _attach_cached_scores(db_path.parent, [
+                    (row["exit_ip"], row) for row in result["items"] if row["purity_score"] is None
+                ])
+            return result
         except (OSError, sqlite3.Error) as exc:
             log.warning("api_nodes failed: %s", type(exc).__name__)
             raise HTTPException(status_code=503, detail="读取节点列表失败，请检查决策库状态") from None
@@ -226,6 +251,8 @@ def create_nodes_router(
             raise HTTPException(status_code=503, detail="读取节点证据失败，请检查决策库状态") from None
         if result is None:
             raise HTTPException(status_code=404, detail="未找到指定节点决策记录")
+        if result["mode"] != "exit_only" and result["purity"]["fraud_score"] is None:
+            _attach_cached_scores(cfg.path.parent, [(result["exit"]["exit_ip"], result["purity"])])
         return result
 
     @router.post("/api/nodes/{config_id}/retest")

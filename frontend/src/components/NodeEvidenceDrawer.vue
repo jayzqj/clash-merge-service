@@ -5,6 +5,7 @@ import { copyText } from '@/state'
 import {
   attrStatusBadge,
   broadcastBadge,
+  cachedScoreLabel,
   countryDisplay,
   exitStatusBadge,
   formatTime,
@@ -36,6 +37,12 @@ const emit = defineEmits<{
 
 const networkSource = computed(() => networkSourceLabel(props.detail?.attributes.network_source))
 const score = computed(() => scoreInfo(props.detail?.purity.source))
+const ippureExit = computed(() => {
+  const exit = props.detail?.exit
+  return exit?.observations.find(item =>
+    item.source_group === 'ippure' && item.observed_ip && item.observed_ip !== exit.exit_ip
+  )?.observed_ip
+})
 
 const isDisabledAttr = computed(() => {
   const mode = props.detail?.mode
@@ -282,10 +289,20 @@ function shortSite(url: string) {
                 {{ detail.purity.fraud_score != null ? '分数越低，风险越低' : (detail.mode === 'exit_only' ? '未启用评分' : '无评分') }}
               </span>
             </div>
+            <p v-if="detail.attributes.status === 'ip_mismatch'" class="hint text-xs break-all">
+              IPPure 返回的 IP{{ ippureExit ? ' ' + ippureExit : '' }} 与实测出口 {{ detail.exit.exit_ip }} 不一致。
+            </p>
             <dl class="kv-list">
               <div v-if="detail.purity.fraud_score != null">
                 <dt>{{ detail.purity.source === 'ipquery_fallback' ? '备用原因' : '评分来源' }}</dt>
                 <dd>{{ score.note }}</dd>
+              </div>
+              <div v-if="detail.purity.cached_score">
+                <dt>同出口参考</dt>
+                <dd>
+                  {{ cachedScoreLabel(detail.purity.cached_score) }}
+                  <small class="block tabular">{{ formatTime(detail.purity.cached_score.checked_at) }} 采集</small>
+                </dd>
               </div>
               <div>
                 <dt>纯净优选组</dt>

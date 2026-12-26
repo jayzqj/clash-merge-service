@@ -18,11 +18,14 @@ import yaml
 from fastapi.testclient import TestClient
 
 from app import pipeline, web
+from app.attribute_store import ExitAttributeStore
 from app.config import Config, DEFAULTS
+from app.decision_store import DecisionRecorder
 from app.exit_probe import ExitProbeCoordinator
 from app.fixed_exit import ExitHistory
 from app.ig import IGRiskClient
 from app.ippure import CF_SCORE_METHOD, CloudflareIPMismatch
+from app.ippure_parser import parse_ippure_dual
 from app.merge import dedup_key
 from app.purity import MihomoChecker
 from app.purity_history import apply_history, clear_score_cache, filter_by_purity, load_history, published_scores
@@ -104,6 +107,7 @@ class CacheTests(Fixture, unittest.TestCase):
         self.assertEqual((record["exit_ip"], record["country"], record["asn"]), (ip, "JP", 13335))
         checker.exit_history.verify([proxy], {key: record})
         self.assertTrue(record["fixed_exit"])
+        self.assertEqual(record["attr_status"], "ip_mismatch")
         self.assertEqual(checker._backfill_purity({key: record}), 0)
         for item in (record, {"connected": True, "exit_unverified": True},
                      {"connected": True, "exit_local_only": True}):
@@ -225,6 +229,51 @@ class ClearCacheTests(Fixture, unittest.TestCase):
                 records[dedup_key(proxy)] = result
         apply_history(self.cfg, proxies, records)
         return proxies
+
+    def test_unscored_batch_shows_exact_exit_cache_and_recovers_old_mismatch_evidence(self):
+        with closing(ScoreCache(self.root)) as cache:
+            stamp = cache._write(self.ip, "score", {"score": 95})
+        self.clock.return_value += timedelta(hours=24)
+        with closing(ExitAttributeStore(self.root)) as attributes:
+            payload = parse_ippure_dual({"ip": self.ip, "isResidential": True, "isBroadcast": False})
+            self.assertTrue(attributes.upsert(payload.attributes))
+        cached = self.client.get("/api/exit-attributes").json()["items"][0]
+        self.assertEqual(cached["score_checked_at"], stamp)
+        self.assertFalse(cached["score_fresh"])
+        self.assertEqual(cached["attr_status"], "valid")
+
+        recorder = DecisionRecorder(self.cfg)
+        for port in (443, 444, 445):
+            proxy = node(port=port)
+            recorder.register_proxy(proxy, source_id="test")
+            # Old batches only kept the mismatch in the probe observations.
+            record = {"exit_ip": self.ip, "dynamic_exit_passed": True, "purity_ip_mismatch": port != 445}
+            recorder.record_probe(proxy, record)
+            recorder.record_winner(proxy, record)
+        self.assertTrue(recorder.flush({}, ok=True))
+        url = "/api/nodes?role=ip_mismatch&unscored_only=true&size=1"
+        result = self.client.get(url).json()
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["facets"]["by_role"]["attr_incomplete"], 1)
+        self.assertEqual(result["facets"]["by_source"][0]["ip_mismatch"], 2)
+        self.assertEqual(result["facets"]["by_attr_status"]["ip_mismatch"], 2)
+        self.assertEqual(self.client.get("/api/nodes?attr_status=ip_mismatch").json()["total"], 2)
+        row = result["items"][0]
+        self.assertEqual(row["attr_status"], "ip_mismatch")
+        self.assertIsNone(row["purity_score"])
+        self.assertEqual(row["cached_score"], {"score": 95, "checked_at": stamp, "fresh": False})
+        detail = self.client.get("/api/nodes/" + row["config_id"]).json()
+        self.assertEqual(detail["purity"]["cached_score"], row["cached_score"])
+        self.assertEqual(detail["attributes"]["status"], "ip_mismatch")
+        self.assertIsNone(detail["purity"]["fraud_score"])
+
+        with closing(ScoreCache(self.root)) as cache:
+            cache._write(self.ip, "score", {"score": 0})
+        updated = self.client.get(url).json()["items"][0]
+        self.assertIsNone(updated["purity_score"])
+        self.assertEqual(updated["cached_score"]["score"], 0)
+        self.assertTrue(updated["cached_score"]["fresh"])
+        self.assertEqual(self.client.get("/api/nodes?score_max=100").json()["total"], 0)
 
     def test_external_ippure_score_ingest_accepts_single_and_batch_and_checks_auth(self):
         self.stack.enter_context(patch.object(web, "now_cst", self.clock))

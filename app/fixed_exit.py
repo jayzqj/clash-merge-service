@@ -732,6 +732,9 @@ class ExitHistory:
                         'ip_family', 'rate_limited', 'score_cooldown', 'score_failures',
                     ):
                         record.pop(stale_key, None)
+                    if mismatch:
+                        # The response belongs to another exit, but the reason is still valid.
+                        record['attr_status'] = 'ip_mismatch'
                 combined = self.history_ips(self.entries.get(identity)) | set(observed)
                 if previous == 'changed' or len(combined) > len({':' in ip for ip in combined}):
                     record['dynamic_exit_passed'] = True

@@ -234,6 +234,8 @@ export interface ExitAttributeRow {
   ip: string
   ip_family?: 'ipv4' | 'ipv6' | null
   score?: number | null
+  score_checked_at?: string | null
+  score_fresh?: boolean
   country?: string | null
   attr_status?: AttrStatus | string | null
   is_residential?: boolean | null
@@ -321,6 +323,12 @@ export type NodeRoleFilter = 'all' | DecisionRole | 'ip_mismatch' | 'attr_incomp
 export type TriStateFilter = 'all' | 'true' | 'false' | 'unknown'
 export type AttrStatus = 'valid' | 'partial' | 'expired' | 'failed' | 'disabled' | 'ip_mismatch'
 
+export interface CachedScore {
+  score: number
+  checked_at: string
+  fresh: boolean
+}
+
 export interface NodeListItem {
   delay_ms?: number | null
   connectivity_passed?: boolean | null
@@ -334,6 +342,7 @@ export interface NodeListItem {
   country_code: string | null
   purity_score: number | null
   purity_source: 'current' | 'daily' | 'history' | 'none' | string | null
+  cached_score?: CachedScore
   attr_status: AttrStatus | string | null
   is_residential: boolean | null
   is_broadcast: boolean | null
@@ -452,6 +461,7 @@ export interface NodeDetailResponse {
   purity: {
     fraud_score: number | null
     source: 'current' | 'daily' | 'history' | 'none' | string | null
+    cached_score?: CachedScore
     in_low_purity_group: boolean
     threshold: number | null
   }

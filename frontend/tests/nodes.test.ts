@@ -396,6 +396,41 @@ describe('#nodes 节点与出口工作区', () => {
     wrapper.unmount()
   })
 
+  it('出口不匹配时在列表和详情标明过期缓存，保留批次的无评分状态', async () => {
+    const cached_score = { score: 95, checked_at: '2026-12-24T21:43:00+08:00', fresh: false }
+    const row = { ...sampleNodes.items[1], attr_status: 'ip_mismatch', cached_score }
+    const observed = { ...sampleDetail.exit.observations[0], source_group: 'ippure', observed_ip: '2001:db8::9' }
+    request.mockImplementation((url: string) => {
+      if (url.startsWith('/api/runs')) return json(sampleRuns)
+      if (url.startsWith('/api/nodes/')) return json({
+        ...sampleDetail,
+        exit: { ...sampleDetail.exit, observations: [observed] },
+        attributes: { ...sampleDetail.attributes, status: 'ip_mismatch' },
+        purity: { ...sampleDetail.purity, cached_score }
+      })
+      return json({ ...sampleNodes, items: [row], total: 1 })
+    })
+    const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
+    await flushPromises()
+    const item = wrapper.get('tr.node-row')
+    expect(item.text()).toContain('出口不匹配')
+    expect(item.text()).toContain('无评分')
+    expect(item.text()).toContain('IPPure 缓存 95% · 已过期')
+    await item.trigger('click')
+    await flushPromises()
+    const card = wrapper.get('[data-testid="track-a-purity"]')
+    expect(card.get('.track-score').text()).toBe('—')
+    expect(card.text()).toContain('2001:db8::9')
+    expect(card.text()).toContain('2026-12-24 21:43:00 采集')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    window.innerWidth = 390
+    window.dispatchEvent(new Event('resize'))
+    await nextTick()
+    expect(wrapper.get('.mobile-card').text()).toContain('IPPure 缓存 95% · 已过期')
+    expect(wrapper.get('.mobile-card').text()).toContain('出口不匹配')
+    wrapper.unmount()
+  })
+
   it('传递服务端筛选参数，严格将 null 布尔渲染为「未知」，评分与属性分栏显示', async () => {
     request.mockImplementation((url: string) => {
       if (url.startsWith('/api/runs')) return json(sampleRuns)

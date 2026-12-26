@@ -244,7 +244,7 @@ async function save() {
     </div>
   </div>
   <p class="hint mb-4">
-    使用同一出口 IP 的节点共享评分和属性。IPPure 评分越低，风险越低。无评分的记录排在最后。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
+    IPPure 评分越低，风险越低。相同出口 IP 的评分自采集起 24 小时内有效，过期记录仅供参考。{{ running ? '检测中，结束后可修改或清理缓存。' : '' }}
   </p>
   <SourceApi v-if="showApi && config" :config="config" scores-only @close="showApi = false" />
 
@@ -321,7 +321,11 @@ async function save() {
       </template>
       <template #cell-score="{ row }">
         <span v-if="row.score == null" class="text-[var(--muted)]">无评分</span>
-        <span v-else class="mono tabular font-semibold">{{ row.score }}%</span>
+        <template v-else>
+          <span class="mono tabular font-semibold">{{ row.score }}%</span>
+          <span v-if="row.score_fresh === false" class="badge amber ml-1">已过期</span>
+          <small v-if="row.score_checked_at" class="block tabular">{{ formatTime(row.score_checked_at) }} 采集</small>
+        </template>
       </template>
       <template #cell-attributes="{ row }">
         <div class="flex flex-wrap items-center gap-1">

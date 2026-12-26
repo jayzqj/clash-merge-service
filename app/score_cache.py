@@ -53,19 +53,22 @@ class CacheConflict(Exception):
     pass
 
 
-def list_ip_scores(directory: Path) -> list[dict]:
+def list_ip_scores(directory: Path, *, ips: set[str] | None = None) -> list[dict]:
     path = directory / SCORE_DB
-    if not path.exists():
+    if not path.exists() or (ips is not None and not ips):
         return []
+    query = ("SELECT ip, score, country, checked_at FROM scores "
+             "WHERE metric='score' AND method='fraud-v1'")
+    params = tuple(ips or ())
+    if params:
+        query += " AND ip IN (" + ",".join("?" for _ in params) + ")"
     rows = {}
     with closing(sqlite3.connect(path, timeout=5)) as database:
         database.execute("PRAGMA journal_mode=WAL;")
         database.execute("PRAGMA busy_timeout=5000;")
         if not database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scores'").fetchone():
             return []
-        for ip, field, method, score, country, stamp in database.execute(
-                "SELECT ip, metric, method, score, country, checked_at FROM scores "
-                "WHERE metric='score' AND method='fraud-v1' ORDER BY checked_at DESC, ip"):
+        for ip, score, country, stamp in database.execute(query + " ORDER BY checked_at DESC, ip", params):
             row = rows.setdefault(ip, {"ip": ip, "updated": stamp, "names": []})
             if valid_score("score", score):
                 row["score"] = score
