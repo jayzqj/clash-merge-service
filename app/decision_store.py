@@ -950,7 +950,7 @@ def _source_summary(conn: sqlite3.Connection, run_id: str, config_id: str) -> tu
 # Earlier runs cleared the mismatch status along with the rejected IPPure data.
 # Recover it only from the same probe, including when filtering before pagination.
 _NODE_DECISIONS = """(
-    SELECT p.*, COALESCE(p.attr_status, (
+    SELECT p.*, p.run_id AS evidence_run_id, COALESCE(p.attr_status, (
         SELECT o.status FROM exit_observations o
         WHERE o.run_id = p.run_id AND o.probe_id = p.probe_id
           AND o.source_group = 'ippure' AND o.status = 'ip_mismatch'
@@ -958,6 +958,44 @@ _NODE_DECISIONS = """(
     )) AS evidence_status
     FROM publish_decisions p
 )"""
+
+
+def _node_decisions(conn: sqlite3.Connection, kind: str) -> str:
+    """Reapplying scores updates the publication without probing the routes again."""
+    if kind != "reapply":
+        return _NODE_DECISIONS
+
+    # Older databases can be read before the first post-upgrade migration.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(publish_decisions)")}
+    fields = ("probe_id", "country_code", "is_residential", "is_broadcast", "asn", "as_organization",
+              "attr_checked_at", "attr_expires_at", "attr_error_reason", "network_source")
+    evidence = ", ".join(f"COALESCE(m.{key}, p.{key}) AS {key}" for key in fields if key in columns)
+
+    # Pick the preceding successful scan first. Never search farther back for a matching IP.
+    return f"""(
+        SELECT p.run_id, p.config_id, p.display_name, p.protocol, p.exit_ip, p.ip_family,
+               p.purity_score, p.purity_source, p.assigned_groups, p.decision_role, p.standby_rank,
+               p.winner_config_id, p.reject_stage, p.reject_reason, p.tie_break_basis,
+               p.front_config_id, p.exit_group_key,
+               COALESCE(m.run_id, p.run_id) AS evidence_run_id,
+               COALESCE(m.evidence_status, p.evidence_status) AS evidence_status,
+               CASE WHEN m.run_id IS NOT NULL THEN m.exit_status
+                    WHEN p.probe_id IS NULL THEN 'not_probed' ELSE p.exit_status END AS exit_status,
+               {evidence}
+        FROM {_NODE_DECISIONS} p
+        JOIN runs r ON r.run_id = p.run_id
+        LEFT JOIN {_NODE_DECISIONS} m
+          ON m.run_id = (
+              SELECT run_id FROM runs
+              WHERE ok = 1 AND kind IN ('full', 'exit_only') AND rowid < r.rowid
+                AND started_at <= r.started_at
+              ORDER BY started_at DESC, rowid DESC LIMIT 1
+          )
+         AND p.probe_id IS NULL AND p.attr_status IS NULL AND r.mode != 'exit_only'
+         AND m.decision_role = 'winner' AND m.config_id = p.config_id
+         AND m.front_config_id IS p.front_config_id AND m.exit_ip = p.exit_ip
+    )"""
+
 
 _ROLE_CONDITIONS = {
     "winner": "d.decision_role = 'winner'",
@@ -1006,18 +1044,19 @@ def query_nodes(
         resolved = _resolve_run_id(conn, run_id)
         if not resolved:
             return empty
-        run_row = conn.execute("SELECT mode FROM runs WHERE run_id = ?", (resolved,)).fetchone()
+        run_row = conn.execute("SELECT mode, kind FROM runs WHERE run_id = ?", (resolved,)).fetchone()
         mode = run_row["mode"] if run_row else None
+        decisions = _node_decisions(conn, run_row["kind"] if run_row else "")
 
         attr_rows = conn.execute(
             "SELECT COALESCE(evidence_status, 'unknown') AS st, COUNT(*) AS cnt "
-            f"FROM {_NODE_DECISIONS} WHERE run_id = ? GROUP BY st",
+            f"FROM {decisions} WHERE run_id = ? GROUP BY st",
             (resolved,),
         ).fetchall()
         by_attr_status = {r["st"]: r["cnt"] for r in attr_rows}
         country_rows = conn.execute(
             "SELECT COALESCE(country_code, 'unknown') AS cc, COUNT(*) AS cnt "
-            "FROM publish_decisions WHERE run_id = ? GROUP BY cc ORDER BY cnt DESC, cc ASC",
+            f"FROM {decisions} WHERE run_id = ? GROUP BY cc ORDER BY cnt DESC, cc ASC",
             (resolved,),
         ).fetchall()
         countries = [{"code": r["cc"], "count": r["cnt"]} for r in country_rows]
@@ -1064,21 +1103,20 @@ def query_nodes(
             params.extend([like] * 6)
 
         # Count each configuration once per source, even with multiple aliases.
-        counts = ", ".join(f"COUNT(CASE WHEN {condition} THEN 1 END) AS {key}"
+        counts = ", ".join(f"COUNT(DISTINCT CASE WHEN {condition} THEN d.config_id END) AS {key}"
                            for key, condition in _ROLE_CONDITIONS.items())
-        base = f"{_NODE_DECISIONS} d LEFT JOIN config_identities ci ON ci.config_id = d.config_id"
+        base = f"{decisions} d LEFT JOIN config_identities ci ON ci.config_id = d.config_id"
         by_source = [dict(row) for row in conn.execute(
-            f"""SELECT sr.source_id, COUNT(*) AS 'all', {counts}
+            f"""SELECT sr.source_id, COUNT(DISTINCT d.config_id) AS 'all', {counts}
                 FROM {base}
-                JOIN (SELECT DISTINCT config_id, source_id FROM source_refs WHERE run_id = ?) sr
-                  ON sr.config_id = d.config_id
+                JOIN source_refs sr ON sr.run_id = d.evidence_run_id AND sr.config_id = d.config_id
                 WHERE {" AND ".join(clauses)}
-                GROUP BY sr.source_id ORDER BY COUNT(*) DESC, sr.source_id""",
-            [resolved, *params],
+                GROUP BY sr.source_id ORDER BY COUNT(DISTINCT d.config_id) DESC, sr.source_id""",
+            params,
         )]
         if source_id:
             clauses.append(
-                "EXISTS (SELECT 1 FROM source_refs sr WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id AND sr.source_id = ?)"
+                "EXISTS (SELECT 1 FROM source_refs sr WHERE sr.run_id = d.evidence_run_id AND sr.config_id = d.config_id AND sr.source_id = ?)"
             )
             params.append(source_id)
         by_role = dict(conn.execute(
@@ -1096,9 +1134,9 @@ def query_nodes(
                        CASE WHEN cp.exit_only = 0 AND cp.connectivity_skipped = 0 AND cp.attempts > 0
                             THEN cp.connected END AS connectivity_passed,
                        (SELECT COUNT(DISTINCT sr.source_id) FROM source_refs sr
-                        WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id) AS source_count,
+                        WHERE sr.run_id = d.evidence_run_id AND sr.config_id = d.config_id) AS source_count,
                        (SELECT MAX(CASE WHEN sr.source_origin = 'upstream_mcii' THEN 1 ELSE 0 END)
-                        FROM source_refs sr WHERE sr.run_id = d.run_id AND sr.config_id = d.config_id) AS has_mcii
+                        FROM source_refs sr WHERE sr.run_id = d.evidence_run_id AND sr.config_id = d.config_id) AS has_mcii
                 FROM {base}
                 LEFT JOIN chain_probes cp ON cp.probe_id = d.probe_id
                 WHERE {where}
@@ -1172,14 +1210,17 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
         resolved = _resolve_run_id(conn, run_id)
         if not resolved:
             return None
-        run_row = conn.execute("SELECT mode, policy_snapshot FROM runs WHERE run_id = ?", (resolved,)).fetchone()
+        run_row = conn.execute("SELECT mode, kind, policy_snapshot FROM runs WHERE run_id = ?", (resolved,)).fetchone()
         mode = run_row["mode"] if run_row else None
+        decisions = _node_decisions(conn, run_row["kind"] if run_row else "")
         policy = json.loads(run_row["policy_snapshot"]) if run_row and run_row["policy_snapshot"] else {}
         threshold = policy.get("purity_threshold", default_threshold)
 
         row = conn.execute(
-            f"""SELECT d.*, ci.exit_identity_id, ci.server_masked, ci.transport, ci.norm_version
-               FROM {_NODE_DECISIONS} d
+            f"""SELECT d.*, ci.exit_identity_id, ci.server_masked, ci.transport, ci.norm_version,
+                      evidence.started_at AS evidence_started_at
+               FROM {decisions} d
+               JOIN runs evidence ON evidence.run_id = d.evidence_run_id
                LEFT JOIN config_identities ci ON ci.config_id = d.config_id
                WHERE d.run_id = ? AND d.config_id = ?""",
             (resolved, config_id),
@@ -1223,17 +1264,17 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
             obs_rows = conn.execute(
                 "SELECT site_url, source_group, round_no, observed_ip, ip_family, status, error_detail, observed_at "
                 "FROM exit_observations WHERE run_id = ? AND probe_id = ? ORDER BY id ASC",
-                (resolved, row["probe_id"]),
+                (row["evidence_run_id"], row["probe_id"]),
             ).fetchall()
             observations = [dict(o) for o in obs_rows]
 
         peers = []
         if row["exit_group_key"]:
             peer_rows = conn.execute(
-                """SELECT d.config_id, d.display_name, d.decision_role, d.standby_rank,
+                f"""SELECT d.config_id, d.display_name, d.decision_role, d.standby_rank,
                           d.tie_break_basis, d.purity_score, d.reject_reason,
                           p.attempts, p.successes, p.delay_ms, p.exit_elapsed_ms
-                   FROM publish_decisions d
+                   FROM {decisions} d
                    LEFT JOIN chain_probes p ON p.probe_id = d.probe_id
                    WHERE d.run_id = ? AND d.exit_group_key = ?
                    ORDER BY COALESCE(d.standby_rank, 999) ASC, d.display_name ASC""",
@@ -1248,7 +1289,7 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
         src_rows = conn.execute(
             f"""SELECT source_id, source_type, source_origin, alias_name, upstream_exit_ip, imported_at, {role_column}
                FROM source_refs WHERE run_id = ? AND config_id = ? ORDER BY imported_at ASC""",
-            (resolved, config_id),
+            (row["evidence_run_id"], config_id),
         ).fetchall()
         sources = [dict(s, requires_front=_int_bool(s["requires_front"])) for s in src_rows]
 
@@ -1260,6 +1301,7 @@ def get_node_detail(db_path: Path, config_id: str, *, run_id: str = "latest",
         return {
             "run_id": resolved,
             "mode": mode,
+            "evidence_started_at": row["evidence_started_at"] if row["evidence_run_id"] != resolved else None,
             "node": {
                 "config_id": row["config_id"],
                 "exit_identity_id": row["exit_identity_id"],

@@ -446,6 +446,7 @@ export interface NodeRetest {
 export interface NodeDetailResponse {
   run_id: string
   mode: string
+  evidence_started_at?: string | null
   node: NodeListItem & {
     winner_config_id?: string | null
     front_config_id?: string | null

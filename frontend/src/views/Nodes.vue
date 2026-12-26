@@ -446,24 +446,29 @@ onUnmounted(() => {
         <span class="hint">批次编号</span>
         <span class="mono text-xs font-medium">{{ activeRun.run_id }}</span>
       </div>
-      <div class="run-strip-item">
-        <span class="hint">唯一出口 IP</span>
-        <strong class="tabular">{{ runMetrics?.uniqueExitIps ?? '—' }}</strong>
-      </div>
-      <div class="run-strip-item">
-        <span class="hint">IPPure 请求</span>
-        <strong class="tabular">{{ runMetrics?.ippureRequests ?? '—' }}</strong>
-      </div>
-      <div class="run-strip-item">
-        <span class="hint">单飞合并</span>
-        <strong class="tabular">{{ runMetrics?.coalesced ?? '—' }}</strong>
-      </div>
-      <div class="run-strip-item">
-        <span class="hint">429 限流</span>
-        <strong class="tabular" :class="{ 'error-text': (runMetrics?.rateLimited ?? 0) > 0 }">
-          {{ runMetrics?.rateLimited ?? 0 }}
-        </strong>
-      </div>
+      <span v-if="activeRun.kind === 'reapply'" class="hint">
+        本批次重新应用了规则。出口、属性和延迟取自上次检测中节点、前置和出口 IP 均相同的记录。
+      </span>
+      <template v-else>
+        <div class="run-strip-item">
+          <span class="hint">唯一出口 IP</span>
+          <strong class="tabular">{{ runMetrics?.uniqueExitIps ?? '—' }}</strong>
+        </div>
+        <div class="run-strip-item">
+          <span class="hint">IPPure 请求</span>
+          <strong class="tabular">{{ runMetrics?.ippureRequests ?? '—' }}</strong>
+        </div>
+        <div class="run-strip-item">
+          <span class="hint">单飞合并</span>
+          <strong class="tabular">{{ runMetrics?.coalesced ?? '—' }}</strong>
+        </div>
+        <div class="run-strip-item">
+          <span class="hint">429 限流</span>
+          <strong class="tabular" :class="{ 'error-text': (runMetrics?.rateLimited ?? 0) > 0 }">
+            {{ runMetrics?.rateLimited ?? 0 }}
+          </strong>
+        </div>
+      </template>
     </div>
 
     <div v-if="runsError" class="alert mb-4" role="alert">

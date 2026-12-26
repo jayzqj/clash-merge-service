@@ -384,6 +384,63 @@ class DecisionStoreAndNodesApiTests(unittest.IsolatedAsyncioTestCase):
         detail = get_node_detail(telemetry_path(self.cfg.path), config_id(back))
         self.assertEqual(detail["node"]["front_config_id"], config_id(front))
 
+    def test_reapplied_scores_show_the_preceding_scan_only_for_the_same_route_and_exit(self):
+        db = telemetry_path(self.cfg.path)
+        nodes = [dict(name=f"JP {port}", type="vless", server="test.invalid", port=port)
+                 for port in range(443, 447)]
+        ip = "104.28.165.132"
+        scan = DecisionRecorder(self.cfg, run_id="scan")
+        scan.started_at = "2026-12-26T13:36:35+08:00"
+        scan.record_source_refs([("test", nodes + [dict(nodes[0], name="alias")])])
+        for index, proxy in enumerate(nodes):
+            rec = dict(exit_ip=ip, connected=True, delay_ms=12, dynamic_exit_passed=True,
+                       country="US", purity_ip_mismatch=True, connectivity_attempts=3)
+            if index == 1:
+                rec.update(purity_ip_mismatch=False, attr_status="valid", score=17,
+                           is_residential=True, is_broadcast=False, asn=12345, network_source="ippure")
+            scan.record_probe(proxy, rec)
+            scan.record_winner(proxy, rec)
+        self.assertTrue(scan.flush({}, ok=True))
+        for name in ("reapply1", "reapply2"):
+            refresh = DecisionRecorder(self.cfg, kind="reapply", run_id=name)
+            refresh.started_at = "2026-12-26T16:19:08+08:00"
+            for index, proxy in enumerate(nodes):
+                rec = dict(exit_ip="104.28.165.133" if index == 2 else ip, score=95, score_source="expired_cache")
+                refresh.record_winner(dict(proxy, name="95% " + proxy["name"]), rec,
+                                      assigned_groups=["new"], front_config_id="different" if index == 3 else None)
+            self.assertTrue(refresh.flush({}, ok=True))
+
+        later = DecisionRecorder(self.cfg, run_id="later")
+        later.started_at = "2026-12-26T17:00:00+08:00"
+        later.record_winner(nodes[0], {"exit_ip": ip, "fixed_exit": True, "attr_status": "valid"})
+        self.assertTrue(later.flush({}, ok=True))
+
+        rows = query_nodes(db, run_id=refresh.run_id, role="ip_mismatch", score_min=95, source_id="test")
+        self.assertEqual(rows["total"], 1)
+        self.assertEqual(rows["facets"]["by_source"][0]["all"], 2)
+        self.assertEqual(rows["facets"]["by_role"]["attr_incomplete"], 0)
+        item, = rows["items"]
+        self.assertEqual((item["exit_status"], item["delay_ms"], item["source_count"]), ("dynamic", 12, 1))
+        self.assertEqual((item["purity_source"], item["purity_score"]), ("expired_cache", 95))
+        detail = get_node_detail(db, config_id(nodes[0]), run_id=refresh.run_id)
+        self.assertEqual(detail["evidence_started_at"], scan.started_at)
+        self.assertEqual(detail["attributes"]["status"], "ip_mismatch")
+        self.assertEqual(detail["exit"]["observations"][-1]["status"], "ip_mismatch")
+        self.assertEqual(detail["node"]["assigned_groups"], ["new"])
+        self.assertEqual(detail["purity"]["fraud_score"], 95)
+        self.assertEqual(len(detail["sources"]), 2)
+        valid = query_nodes(db, run_id=refresh.run_id, is_residential="true", country="US", asn=12345)
+        self.assertEqual(valid["total"], 1)
+        self.assertEqual(valid["items"][0]["purity_score"], 95)
+        for proxy in nodes[2:]:
+            other = get_node_detail(db, config_id(proxy), run_id=refresh.run_id)
+            self.assertIsNone(other["evidence_started_at"])
+            self.assertIsNone(other["probe"])
+            self.assertIsNone(other["attributes"]["status"])
+            self.assertEqual(other["exit"]["exit_status"], "not_probed")
+            self.assertEqual(other["sources"], [])
+        self.assertIsNone(get_node_detail(db, config_id(nodes[0]), run_id=scan.run_id)["purity"]["fraud_score"])
+
     def test_retest_isolated_median_fallback_failure_and_cleanup(self):
         node = {"name": "JP", "type": "anytls", "server": "jp.example.com", "port": 443}
         self.cfg.data.update(connectivity_rounds=3, connectivity_enabled=False)

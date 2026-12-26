@@ -146,6 +146,9 @@ function shortSite(url: string) {
           </span>
         </div>
 
+        <p v-if="detail.evidence_started_at" class="hint text-xs mt-2">
+          出口、属性和延迟来自 {{ formatTime(detail.evidence_started_at) }} 开始的检测。
+        </p>
         <div class="conclusion-box mt-3">
           <div v-if="detail.node.decision_role === 'rejected'" class="space-y-1">
             <div class="text-xs text-[var(--muted)]">

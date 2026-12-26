@@ -400,6 +400,31 @@ describe('#nodes 节点与出口工作区', () => {
     wrapper.unmount()
   })
 
+  it('重应用规则时同时展示过期缓存评分和之前检测的出口不匹配证据', async () => {
+    const row = { ...sampleNodes.items[0], purity_source: 'expired_cache', purity_score: 95, attr_status: 'ip_mismatch' }
+    request.mockImplementation((url: string) => {
+      if (url.startsWith('/api/runs')) return json({ items: [{ ...sampleRuns.items[0], kind: 'reapply' }] })
+      if (url.startsWith('/api/nodes/')) return json({
+        ...sampleDetail,
+        evidence_started_at: '2026-12-20T13:36:35+08:00',
+        attributes: { ...sampleDetail.attributes, status: 'ip_mismatch' },
+        purity: { ...sampleDetail.purity, source: 'expired_cache', fraud_score: 95 }
+      })
+      return json({ ...sampleNodes, items: [row], total: 1 })
+    })
+    const wrapper = mount(Nodes, { props: { config: fixture(), running: false } })
+    await flushPromises()
+    expect(wrapper.get('.run-strip').text()).toContain('重新应用了规则')
+    await wrapper.get('tr.node-row').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('2026-12-20 13:36:35 开始的检测')
+    const card = wrapper.get('[data-testid="track-a-purity"]')
+    expect(card.get('.track-score').text()).toBe('95')
+    expect(card.text()).toContain('过期缓存兜底')
+    expect(card.text()).toContain('与实测出口')
+    wrapper.unmount()
+  })
+
   it('出口不匹配时在列表和详情标明过期缓存，保留批次的无评分状态', async () => {
     const cached_score = { score: 95, checked_at: '2026-12-24T21:43:00+08:00', fresh: false }
     const row = { ...sampleNodes.items[1], attr_status: 'ip_mismatch', cached_score }
